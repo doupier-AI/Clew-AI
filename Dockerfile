@@ -1,8 +1,14 @@
 FROM node:24.16.0-bookworm-slim AS build
 WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY packages/capture-contracts/package.json packages/capture-contracts/package.json
+COPY packages/markdown-projection/package.json packages/markdown-projection/package.json
+COPY packages/model-gateway/package.json packages/model-gateway/package.json
+RUN npm ci --no-audit --no-fund
 COPY . .
-RUN npm ci --no-audit --no-fund \
-    && node node_modules/typescript/bin/tsc -b packages/model-gateway apps/api \
+RUN node node_modules/typescript/bin/tsc -b packages/markdown-projection packages/capture-contracts packages/model-gateway apps/api \
     && npm run build -w @clew/web \
     && npm prune --omit=dev --no-audit --no-fund
 
