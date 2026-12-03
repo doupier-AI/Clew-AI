@@ -1,0 +1,11 @@
+{
+  "name": "@clew/tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@clew/answer-quality-evals": "0.1.0",
+    "@clew/api": "0.1.0",
+    "@clew/capture-contracts": "0.1.0",
+    "@clew/model-gateway": "0.1.0"
+  }
+}

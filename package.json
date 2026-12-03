@@ -1,0 +1,56 @@
+{
+  "name": "clew",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Online AI learning & deep-reading workspace with node-tree exploration, weak-mark explanations, interactive 2D/3D visualizations, research map, and 3D brain cloud.",
+  "homepage": "https://github.com/doupier-AI/Clew-AI#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/doupier-AI/Clew-AI.git"
+  },
+  "bugs": {
+    "url": "https://github.com/doupier-AI/Clew-AI/issues"
+  },
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "prebuild": "node scripts/worktree-safety.mjs dependencies",
+    "build": "tsc -b && npm run build -w @clew/web",
+    "test": "npm run build && node --test dist-tests/website-*.test.js dist-tests/local-session-http.test.js dist-tests/restored-baseline.test.js dist-tests/direct-chat.test.js dist-tests/stage-t1-core.test.js dist-tests/communication-language.test.js dist-tests/personalization.test.js dist-tests/feature-guides.test.js dist-tests/direct-chat-http.test.js dist-tests/direct-chat-web-search.test.js dist-tests/web-search-adapters.test.js dist-tests/streaming-providers.test.js dist-tests/chatgpt-plan.test.js dist-tests/chatgpt-plan-connection.test.js dist-tests/provider-credentials-store.test.js dist-tests/provider-profile-http.test.js dist-tests/ai-configuration-mode.test.js dist-tests/session-management-contracts.test.js dist-tests/session-management-store.test.js dist-tests/session-management-http.test.js dist-tests/chat-run-records.test.js dist-tests/sqlite-store.test.js dist-tests/research-node-deletion.test.js dist-tests/research-import.test.js dist-tests/document-parsing.test.js dist-tests/document-reading.test.js dist-tests/document-translation-batch.test.js dist-tests/research-selection-contracts.test.js dist-tests/research-selection.test.js dist-tests/research-later-contracts.test.js dist-tests/research-later.test.js dist-tests/markdown-position-regression.test.js dist-tests/markdown-document-projection.test.js dist-tests/semantic-search-projector.test.js dist-tests/research-semantic-search-http.test.js scripts/*.test.mjs && npm run test -w @clew/web -- src/features/auth/local-session.test.tsx src/app/production-surface.test.ts src/components/RichMarkdownBlocks.test.tsx src/features/guides/FeatureGuidePlayer.test.tsx src/features/guides/FeatureGuideProvider.test.tsx src/features/chat-composer/direct-chat-composer.test.tsx src/features/chat-composer/turn-submitter.test.ts src/features/research-session/start-page.test.tsx src/features/research-session/direct-chat-page.test.tsx src/features/research-session/fragment-locator.test.ts src/features/research-session/useResearchNode-preferences.test.tsx src/features/research-session/marks-page.test.tsx src/features/imports/research-imports.test.tsx src/features/imports/attachment-split-reader.test.tsx src/features/imports/ReadingBlocks.test.tsx src/features/imports/import-file.test.ts src/features/selection/SelectionSurface.test.tsx src/features/selection/CitationCards.test.tsx src/features/selection/MarkNoteEditor.test.tsx src/features/selection/useSelectionCitation.test.tsx src/features/selection/useSelectionMark.test.tsx src/features/selection/selection-highlight.test.ts src/features/selection/selection-scroll.test.ts src/features/research-session/AnswerProcessDisclosure.test.tsx src/features/research-session/native-web-citations.test.ts src/features/research-session/ModelStatusIndicator.test.tsx src/features/navigation/session-list.test.tsx src/features/navigation/chat-sidebar.test.tsx src/features/navigation/ResearchMapSearch.test.tsx src/features/trash/trash-page.test.tsx src/features/run-records/chat-run-records-page.test.tsx src/features/settings/AiModelSettingsPage.test.tsx src/features/settings/ChatGptPlanSettingsSection.test.tsx src/features/settings/CodexSettingsSection.test.tsx src/features/settings/PersonalizationSettingsPage.test.tsx src/features/settings/SettingsModal.test.tsx src/features/settings/VisualizationSettings.test.tsx src/api/client.test.ts src/api/task-events.test.ts src/api/import-events.test.ts",
+    "posttest": "node --test dist-tests/research-term-marker-extraction.test.js dist-tests/production-surface-http.test.js",
+    "start": "node scripts/start-website.mjs",
+    "launch": "node scripts/start-website.mjs --build",
+    "start:website:isolated": "node scripts/start-website.mjs --isolated",
+    "dev:web": "npm run dev -w @clew/web",
+    "test:web": "npm run test -w @clew/web",
+    "test:e2e": "npm run build && node scripts/run-e2e.mjs functional local-session.spec.ts direct-chat-shell.spec.ts direct-chat-isolation.spec.ts node-deletion.spec.ts personalization.spec.ts feature-guides.spec.ts web-search-toggle.spec.ts settings-ai-model.spec.ts production-surface.spec.ts r1-workspace-management.spec.ts r2-reading-content.spec.ts && npm exec -w @clew/web -- playwright test --config playwright.website.config.ts",
+    "test:e2e:sentinel": "npm run build && node scripts/run-e2e.mjs functional direct-chat-shell.spec.ts --project=chromium --repeat-each=2",
+    "test:e2e:functional": "npm run build && node scripts/run-e2e.mjs functional",
+    "test:e2e:special": "npm run build && node scripts/run-e2e.mjs special",
+    "test:e2e:visual": "npm run build && node scripts/run-e2e.mjs visual",
+    "check": "powershell -ExecutionPolicy Bypass -File scripts/check-project.ps1",
+    "gate": "node scripts/gate.mjs",
+    "gate:fast": "node scripts/gate.mjs fast",
+    "gate:e2e": "node scripts/gate.mjs e2e",
+    "clean": "node scripts/clean.mjs",
+    "worktree:prepare": "node scripts/worktree-safety.mjs prepare",
+    "worktree:remove": "node scripts/worktree-safety.mjs remove",
+    "run:logged": "node scripts/run-logged.mjs",
+    "visual:diff": "node scripts/visual-review.mjs",
+    "dev:website": "node scripts/dev-website.mjs",
+    "test:website": "npm run build && node --test dist-tests/website-*.test.js scripts/website-backup.test.mjs scripts/website-deploy.test.mjs scripts/start-website.test.mjs",
+    "test:e2e:website": "npm run build && npm exec -w @clew/web -- playwright test --config playwright.website.config.ts",
+    "check:open-source": "node scripts/check-open-source.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "pdf-lib": "^1.17.1",
+    "pixelmatch": "^7.2.0",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.3"
+  },
+  "license": "MIT"
+}

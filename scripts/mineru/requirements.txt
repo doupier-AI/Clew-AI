@@ -1,0 +1,4 @@
+mineru==4.2.3
+docvortex==0.6.26
+mineru-llama-cpp==0.2.3
+onnxruntime-directml==1.24.4; sys_platform == 'win32'

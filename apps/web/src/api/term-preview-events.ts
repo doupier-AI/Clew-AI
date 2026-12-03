@@ -1,0 +1,267 @@
+import {
+  applyIdempotentTextDelta,
+  type ResearchDocumentExplanationEvent,
+  type ResearchDocumentExplanationRecord,
+  type ResearchTermPreviewEvent,
+  type ResearchTermPreviewRecord,
+} from "@clew/capture-contracts";
+import {
+  connectSseTransport,
+  type EventSourceFactory,
+  type SseStreamHandle,
+  type SseStreamMode,
+  type TimerHandle,
+} from "./sse-transport";
+
+export interface ExplanationStreamState {
+  status: ResearchTermPreviewRecord["status"];
+  expanding?: ResearchTermPreviewRecord["expanding"];
+}
+
+export function isExplanationStreamActive(record: ExplanationStreamState | undefined): boolean {
+  if (!record) return false;
+  return record.status === "queued"
+    || record.status === "running"
+    || record.expanding?.status === "queued"
+    || record.expanding?.status === "running";
+}
+
+export interface TermPreviewEventStreamOptions {
+  taskId: string;
+  createEventSource?: EventSourceFactory;
+  getTask: (taskId: string) => Promise<ResearchTermPreviewRecord>;
+  onEvent: (event: ResearchTermPreviewEvent) => void;
+  onTask: (task: ResearchTermPreviewRecord) => void;
+  onConnected?: () => void;
+  onReconnecting?: (attempt: number) => void;
+  onFallbackToPolling?: () => void;
+  onError?: (error: unknown) => void;
+  maxReconnectAttempts?: number;
+  reconnectNoticeDelayMs?: number;
+  watchdogTimeoutMs?: number;
+  sseRetryIntervalMs?: number;
+  healthyActivityWindowMs?: number;
+  reconnectDelayMs?: (attempt: number) => number;
+  pollIntervalMs?: number;
+  setTimer?: (handler: () => void, ms: number) => TimerHandle;
+  clearTimer?: (handle: TimerHandle) => void;
+}
+
+export interface DocumentExplanationEventStreamOptions {
+  taskId: string;
+  createEventSource?: EventSourceFactory;
+  getTask: (taskId: string) => Promise<ResearchDocumentExplanationRecord>;
+  onEvent: (event: ResearchDocumentExplanationEvent) => void;
+  onTask: (task: ResearchDocumentExplanationRecord) => void;
+  onConnected?: () => void;
+  onReconnecting?: (attempt: number) => void;
+  onFallbackToPolling?: () => void;
+  onError?: (error: unknown) => void;
+  maxReconnectAttempts?: number;
+  reconnectNoticeDelayMs?: number;
+  watchdogTimeoutMs?: number;
+  sseRetryIntervalMs?: number;
+  healthyActivityWindowMs?: number;
+  reconnectDelayMs?: (attempt: number) => number;
+  pollIntervalMs?: number;
+  setTimer?: (handler: () => void, ms: number) => TimerHandle;
+  clearTimer?: (handle: TimerHandle) => void;
+}
+
+export type TermPreviewEventStreamMode = SseStreamMode;
+export type TermPreviewEventStream = SseStreamHandle;
+
+export interface ExplanationEventApplyResult<TRecord> {
+  record: TRecord | undefined;
+  gap: boolean;
+}
+
+const EVENT_TYPES = ["snapshot", "delta", "thinking_delta", "reset_body", "completed", "failed"] as const;
+
+function isValidLightweightDelta(parsed: Record<string, unknown>, idField: "previewId" | "explanationId"): boolean {
+  return typeof parsed[idField] === "string"
+    && (parsed.target === "primary" || parsed.target === "expanding")
+    && typeof parsed.delta === "string"
+    && typeof parsed.offset === "number"
+    && Number.isSafeInteger(parsed.offset)
+    && parsed.offset >= 0
+    && typeof parsed.updatedAt === "string";
+}
+
+function parseTermPreviewEvent(raw: Event): ResearchTermPreviewEvent | undefined {
+  const data = (raw as MessageEvent<string>).data;
+  if (typeof data !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    if (!parsed || typeof parsed.type !== "string") return undefined;
+    if (parsed.type === "delta" || parsed.type === "thinking_delta") {
+      return isValidLightweightDelta(parsed, "previewId") ? parsed as unknown as ResearchTermPreviewEvent : undefined;
+    }
+    if (typeof parsed.preview !== "object" || parsed.preview === null) return undefined;
+    if (
+      parsed.type === "snapshot" &&
+      (typeof parsed.snapshotSeq !== "number" || !Number.isSafeInteger(parsed.snapshotSeq) || parsed.snapshotSeq < 0)
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as ResearchTermPreviewEvent;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseDocumentExplanationEvent(raw: Event): ResearchDocumentExplanationEvent | undefined {
+  const data = (raw as MessageEvent<string>).data;
+  if (typeof data !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    if (!parsed || typeof parsed.type !== "string") return undefined;
+    if (parsed.type === "delta" || parsed.type === "thinking_delta") {
+      return isValidLightweightDelta(parsed, "explanationId")
+        ? parsed as unknown as ResearchDocumentExplanationEvent
+        : undefined;
+    }
+    if (typeof parsed.explanation !== "object" || parsed.explanation === null) return undefined;
+    if (
+      parsed.type === "snapshot" &&
+      (typeof parsed.snapshotSeq !== "number" || !Number.isSafeInteger(parsed.snapshotSeq) || parsed.snapshotSeq < 0)
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as ResearchDocumentExplanationEvent;
+  } catch {
+    return undefined;
+  }
+}
+
+interface ExplanationDeltaTargetRecord {
+  id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  content: string;
+  reasoning?: string;
+  updatedAt: string;
+  expanding?: {
+    status: "queued" | "running";
+    content: string;
+    reasoning?: string;
+    updatedAt: string;
+  };
+}
+
+function applyExplanationDelta<TRecord extends ExplanationDeltaTargetRecord>(
+  current: TRecord | undefined,
+  targetId: string,
+  event: {
+    type: "delta" | "thinking_delta";
+    target: "primary" | "expanding";
+    delta: string;
+    offset: number;
+    updatedAt: string;
+  },
+): ExplanationEventApplyResult<TRecord> {
+  if (!current || current.id !== targetId) {
+    return { record: current, gap: true };
+  }
+  if (event.target === "expanding") {
+    if (!current.expanding) {
+      return { record: current, gap: true };
+    }
+    const baseText = event.type === "thinking_delta"
+      ? (current.expanding.reasoning ?? "")
+      : current.expanding.content;
+    const applied = applyIdempotentTextDelta(baseText, event.offset, event.delta);
+    if (applied.gap) {
+      return { record: current, gap: true };
+    }
+    const nextStatus = current.expanding.status === "queued" ? "running" : current.expanding.status;
+    if (!applied.changed && nextStatus === current.expanding.status) {
+      return { record: current, gap: false };
+    }
+    return {
+      record: {
+        ...current,
+        expanding: {
+          ...current.expanding,
+          status: nextStatus,
+          ...(event.type === "thinking_delta" ? { reasoning: applied.text } : { content: applied.text }),
+          updatedAt: event.updatedAt,
+        },
+        updatedAt: event.updatedAt,
+      },
+      gap: false,
+    };
+  }
+  if (current.status === "completed" || current.status === "failed") {
+    return { record: current, gap: false };
+  }
+  const baseText = event.type === "thinking_delta" ? (current.reasoning ?? "") : current.content;
+  const applied = applyIdempotentTextDelta(baseText, event.offset, event.delta);
+  if (applied.gap) {
+    return { record: current, gap: true };
+  }
+  const nextStatus = current.status === "queued" ? "running" : current.status;
+  if (!applied.changed && nextStatus === current.status) {
+    return { record: current, gap: false };
+  }
+  return {
+    record: {
+      ...current,
+      status: nextStatus,
+      ...(event.type === "thinking_delta" ? { reasoning: applied.text } : { content: applied.text }),
+      updatedAt: event.updatedAt,
+    },
+    gap: false,
+  };
+}
+
+/** 幂等归约词条解释弹窗事件；权威事件整包覆盖，delta/thinking_delta 按偏移拼接并上报 gap。 */
+export function applyTermPreviewEvent(
+  current: ResearchTermPreviewRecord | undefined,
+  event: ResearchTermPreviewEvent,
+): ExplanationEventApplyResult<ResearchTermPreviewRecord> {
+  if (event.type === "delta" || event.type === "thinking_delta") {
+    return applyExplanationDelta(current, event.previewId, event);
+  }
+  return { record: event.preview, gap: false };
+}
+
+/** 幂等归约文档划词解释事件；权威事件整包覆盖，delta/thinking_delta 按偏移拼接并上报 gap。 */
+export function applyDocumentExplanationEvent(
+  current: ResearchDocumentExplanationRecord | undefined,
+  event: ResearchDocumentExplanationEvent,
+): ExplanationEventApplyResult<ResearchDocumentExplanationRecord> {
+  if (event.type === "delta" || event.type === "thinking_delta") {
+    return applyExplanationDelta(current, event.explanationId, event);
+  }
+  return { record: event.explanation, gap: false };
+}
+
+export function connectTermPreviewEvents(options: TermPreviewEventStreamOptions): TermPreviewEventStream {
+  return connectSseTransport<ResearchTermPreviewRecord, ResearchTermPreviewEvent>({
+    ...options,
+    eventTypes: EVENT_TYPES,
+    eventsUrl: (after) => {
+      const base = `/v1/research-term-preview-tasks/${encodeURIComponent(options.taskId)}/events`;
+      return after > 0 ? `${base}?after=${after}` : base;
+    },
+    parseEvent: parseTermPreviewEvent,
+    isTerminalEvent: (event) =>
+      event.type !== "delta" && event.type !== "thinking_delta" && !isExplanationStreamActive(event.preview),
+    isTerminalTask: (task) => !isExplanationStreamActive(task),
+  });
+}
+
+export function connectDocumentExplanationEvents(options: DocumentExplanationEventStreamOptions): TermPreviewEventStream {
+  return connectSseTransport<ResearchDocumentExplanationRecord, ResearchDocumentExplanationEvent>({
+    ...options,
+    eventTypes: EVENT_TYPES,
+    eventsUrl: (after) => {
+      const base = `/v1/document-explanations/${encodeURIComponent(options.taskId)}/events`;
+      return after > 0 ? `${base}?after=${after}` : base;
+    },
+    parseEvent: parseDocumentExplanationEvent,
+    isTerminalEvent: (event) =>
+      event.type !== "delta" && event.type !== "thinking_delta" && !isExplanationStreamActive(event.explanation),
+    isTerminalTask: (task) => !isExplanationStreamActive(task),
+  });
+}

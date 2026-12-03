@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "types": ["node"] },
+  "references": [{ "path": "../../packages/capture-contracts" }, { "path": "../../packages/model-gateway" }],
+  "include": ["src/**/*.ts"]
+}

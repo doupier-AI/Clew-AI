@@ -1,0 +1,230 @@
+/* Clew S6 — Research Map Search Panel (Container-Scoped Dark Graphite via .surface-dark) */
+
+.map-search {
+  padding: 14px 16px 16px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.map-search__form,
+.map-search__result-summary,
+.map-search__status,
+.map-search__node {
+  display: flex;
+  align-items: center;
+}
+
+.map-search__lead,
+.map-search__group > p,
+.map-search__result-summary span {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.map-search__group > p {
+  margin-top: 4px;
+}
+
+.map-search__group h3 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.map-search__form {
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.map-search__input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  font-size: 13px;
+}
+
+.map-search__status {
+  justify-content: space-between;
+  gap: 10px;
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.map-search__status--error {
+  color: var(--danger);
+}
+
+.map-search__results {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.map-search__result-summary {
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.map-search__group {
+  margin-top: 14px;
+}
+
+.map-search__group h3 {
+  font-size: 13.5px;
+}
+
+.map-search__group ul {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.map-search__result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.map-search__result--selected {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.map-search__node {
+  min-width: 0;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.map-search__node-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.map-search__node strong {
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.map-search__fork-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--fork-accent-line);
+  border-radius: 999px;
+  background: var(--fork-accent-soft);
+  color: var(--fork-accent);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.map-search__locate {
+  flex: none;
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.map-search__node:hover .map-search__locate {
+  color: var(--accent);
+}
+
+.map-search__node:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.map-search__matches {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.map-search__matches button {
+  display: grid;
+  gap: 2px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s var(--ease-ui), color 0.15s var(--ease-ui), background 0.15s var(--ease-ui);
+}
+
+.map-search__match-action {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.map-search__match-preview {
+  overflow: hidden;
+  color: var(--muted);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-search__matches button:hover {
+  color: var(--ink);
+  border-color: var(--accent-focus);
+  background: var(--surface);
+}
+
+.map-search__matches button:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 1px;
+}
+
+@media (max-width: 899px) {
+  .map-search {
+    padding: 12px 14px 14px;
+  }
+
+  .map-search__form {
+    flex-wrap: wrap;
+  }
+
+  .map-search__input {
+    flex-basis: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-search__matches button {
+    transition: none;
+  }
+}

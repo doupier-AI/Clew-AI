@@ -1,0 +1,945 @@
+/* ==========================================================================
+   Document Reading Workspace — Persistent Dual-Column Shell, Bidirectional
+   Three-State Fold (split | doc-only | chat-only), Center Hairline Split
+   Divider (380px bilateral guardrail), Left-Pane [主文档 | 附件 ×] Tabs,
+   and <1160px Top Segmented Switcher ([文档 | 问答])
+   ========================================================================== */
+
+/* Fill AppShell main slot cleanly */
+.app-shell--direct-chat .app-main > .doc-deck-viewport {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  overflow: hidden;
+}
+
+.is-pane-hidden {
+  display: none !important;
+}
+
+/* ==========================================================================
+   Desktop Dual-Column Split Stage (>= 1160px)
+   ========================================================================== */
+
+.folder-deck-viewport.folder-deck-viewport--doc-split {
+  padding: 12px 86px 0 62px;
+}
+
+.deck-split-stage.is-doc-split {
+  justify-content: stretch;
+  --doc-split-ratio: 0.5;
+}
+
+.deck-split-stage.is-doc-split.is-split-dragging,
+.deck-split-stage.is-doc-split.is-split-dragging * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Left Column: Pure Reading & Materials Area */
+.doc-reading-column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.doc-reading-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.deck-split-stage.is-doc-split > .doc-reading-column {
+  flex: 0 0 clamp(380px, calc((100% - 1px) * var(--doc-split-ratio, 0.5)), calc(100% - 381px));
+  min-width: 380px;
+  max-width: calc(100% - 381px);
+  padding-top: 22px;
+}
+
+/* Center Hairline Split Divider */
+.doc-split-divider {
+  position: relative;
+  flex: 0 0 1px;
+  width: 1px;
+  margin-top: 22px;
+  background: var(--line-strong);
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  z-index: var(--z-panel);
+  transition: background 0.14s ease;
+}
+
+.doc-split-divider::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  right: -6px;
+}
+
+.doc-split-divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: -1px;
+  width: 3px;
+  height: 44px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.doc-split-divider:hover,
+.doc-split-divider:focus-visible,
+.doc-split-divider.is-dragging {
+  background: var(--accent);
+}
+
+.doc-split-divider:hover::after,
+.doc-split-divider:focus-visible::after,
+.doc-split-divider.is-dragging::after {
+  background: var(--accent);
+}
+
+.doc-split-divider:focus-visible::after {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-focus) 32%, transparent);
+}
+
+/* Right Column: Pure Node Folder-Card Deck */
+.deck-split-stage.is-doc-split > .doc-chat-column {
+  flex: 1 1 380px;
+  min-width: 380px;
+  max-width: none;
+  width: auto;
+  padding-top: 22px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  transition: none;
+}
+
+.deck-split-stage.is-doc-split > .doc-chat-column > .deck-stage {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  overflow: visible;
+}
+
+.deck-split-stage.is-doc-split > .doc-chat-column > .deck-turn-rail {
+  display: none;
+}
+
+/* G9: Pure vertical parent peek in dual-column split (no -12px horizontal shift crossing the divider) */
+.deck-split-stage.is-doc-split .folder-card--parent {
+  transform: translate(0, -18px) scale(0.99);
+}
+
+.deck-split-stage.is-doc-split .folder-card--active .folder-body {
+  border-left: 0;
+  box-shadow: 0 1px 2px rgba(31, 34, 35, 0.04);
+}
+
+.deck-split-stage.is-doc-split > .mini-tree {
+  left: calc(100% + 14px);
+  top: 50%;
+  z-index: var(--z-panel);
+}
+
+.deck-split-stage.is-doc-split > .mini-tree:hover,
+.deck-split-stage.is-doc-split > .mini-tree:focus-within {
+  z-index: var(--z-popover);
+}
+
+/* G10: Tightened dual-column padding, compact 16px trapezoid wings & strictly single-line composer */
+.deck-split-stage.is-doc-split .doc-reading-scroll .reading-sheet {
+  padding: 20px 26px 64px;
+  font-size: 15px;
+  line-height: 1.82;
+}
+
+.deck-split-stage.is-doc-split .doc-reading-scroll .reading__table th,
+.deck-split-stage.is-doc-split .doc-reading-scroll .reading__table td {
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+
+.deck-split-stage.is-doc-split .doc-reading-scroll .markdown-content .katex-display {
+  padding: 10px 12px;
+}
+
+.deck-split-stage.is-doc-split .folder-tab--compact .folder-tab__wing {
+  width: 16px;
+}
+
+.deck-split-stage.is-doc-split .folder-tab--compact .folder-tab__core {
+  padding: 0 5px;
+  gap: 4px;
+}
+
+.deck-split-stage.is-doc-split .folder-tab--compact .folder-tab__prefix {
+  display: none;
+}
+
+.deck-split-stage.is-doc-split .folder-card .card-header {
+  padding: 12px 16px 10px;
+  gap: 10px;
+}
+
+.deck-split-stage.is-doc-split .folder-card .card-header__title {
+  font-size: 18px;
+}
+
+.deck-split-stage.is-doc-split .folder-card .card-thread {
+  padding: 10px 6px 176px;
+}
+
+.deck-split-stage.is-doc-split .folder-card .direct-chat__composer-wrap.composer-dock,
+.deck-split-stage.is-doc-split .composer-dock {
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
+}
+
+.deck-split-stage.is-doc-split .composer-box {
+  padding: 8px 10px;
+}
+
+.deck-split-stage.is-doc-split .composer-bar {
+  gap: 6px;
+}
+
+.deck-split-stage.is-doc-split .composer-tools {
+  flex-wrap: nowrap;
+  gap: 3px;
+}
+
+.deck-split-stage.is-doc-split .model-status-wrap--compact {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.deck-split-stage.is-doc-split .model-status-wrap--compact .composer-model-btn .model-status__label {
+  max-width: 96px;
+}
+
+.deck-split-stage.is-doc-split .tool-select-chip {
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+/* ==========================================================================
+   Solo Modes (doc-only & chat-only): Centered Card + Bilateral Width Handles
+   ========================================================================== */
+
+.doc-reading-column--solo {
+  display: flex;
+  flex-direction: column;
+}
+
+.doc-reading-column--solo .doc-reading-scroll .reading-sheet {
+  padding: 28px 46px 72px;
+}
+
+.doc-solo-width-pill {
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+/* ==========================================================================
+   Left Reading & Materials Pane Surface, Header & [主文档 | 附件 ×] Tabs
+   ========================================================================== */
+
+.doc-reading-pane {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.doc-reading-pane__surface {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-bottom: 0;
+  box-shadow: var(--shadow-card);
+}
+
+.deck-split-stage.is-doc-split .doc-reading-pane__surface {
+  border-right: 0;
+  box-shadow: 0 1px 2px rgba(31, 34, 35, 0.04);
+}
+
+.doc-reading-pane__panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.doc-reading-pane__panel.is-hidden {
+  display: none;
+}
+
+/* Lightweight Left-Pane Tabs: [主文档 | 附件/历史快照 ×] */
+.doc-left-tabs {
+  flex-shrink: 0;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+}
+
+.doc-left-tabs__spacer {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.doc-pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.doc-pane-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.doc-pane-tab.is-active {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.doc-pane-tab--attachment {
+  padding: 0 4px 0 0;
+  gap: 2px;
+  max-width: 240px;
+  cursor: default;
+}
+
+.doc-pane-tab__trigger {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 4px 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.doc-pane-tab__label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-pane-tab__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--meta);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.doc-pane-tab__close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* Clean Left Document Header */
+.doc-pane-header {
+  flex-shrink: 0;
+  padding: 12px 20px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  user-select: none;
+}
+
+.doc-pane-header__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.doc-card-crumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.doc-pane-header__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+/* Per-Document Persisted 译文 / 双语 / 原文 Segmented Control */
+.doc-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--canvas);
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.doc-mode-seg__btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.doc-mode-seg__btn:hover {
+  color: var(--ink);
+}
+
+.doc-mode-seg__btn.is-active {
+  background: var(--surface);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(31, 34, 35, 0.08);
+}
+
+.tool-icon-btn.doc-header-icon-btn {
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+}
+
+.tool-icon-btn.doc-header-icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.tool-chip-btn.doc-pane-expand-btn {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-subtle);
+  color: var(--ink-body);
+  padding: 0 8px;
+  gap: 5px;
+}
+
+.tool-chip-btn.doc-pane-expand-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.doc-translate-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.doc-translate-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: var(--z-popover);
+  width: 164px;
+  padding: 5px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.doc-translate-popover__item,
+.doc-translate-popover__link {
+  width: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  padding: 6px 8px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--ink-body);
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.doc-translate-popover__item:hover:not(:disabled),
+.doc-translate-popover__link:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.doc-translate-popover__item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Streamlined Status Banners inside Left Document Pane */
+.doc-status-stack {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 20px 0;
+  background: var(--surface);
+}
+
+.doc-status-stack:empty {
+  display: none;
+}
+
+.doc-status-banner {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-left: 2.5px solid var(--accent);
+  border-radius: 0 4px 4px 0;
+  background: var(--surface-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-body);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.doc-status-banner p {
+  margin: 0;
+}
+
+.doc-status-banner--error {
+  border-left-color: var(--danger);
+  background: #fdf6f4;
+  color: var(--danger);
+}
+
+.doc-status-banner__btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.doc-status-banner__btn:hover {
+  text-decoration: underline;
+}
+
+/* Main Reading Scroll Surface & Directional Origin Peek Viewport */
+.doc-reading-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.doc-reading-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+  background: var(--surface);
+  transition: box-shadow 0.25s ease;
+}
+
+/* D5 / G12: Directional plain-text context peek (3-4 lines max, zero rich DOM cloning) */
+.doc-origin-peek {
+  position: absolute;
+  left: 16px;
+  right: 22px;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 10px 9px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  box-shadow: 0 8px 22px rgba(31, 34, 35, 0.11);
+  user-select: none;
+  -webkit-user-select: none;
+  animation: docOriginPeekIn 0.16s ease-out both;
+}
+
+.doc-origin-peek--top {
+  top: 10px;
+}
+
+.doc-reading-viewport:has(.reading-chapter-anchor) .doc-origin-peek--top {
+  left: 34px;
+}
+
+.doc-origin-peek--bottom {
+  bottom: 12px;
+}
+
+.doc-origin-peek__body {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--ink-body);
+}
+
+.doc-origin-peek__body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.doc-origin-peek__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--accent-ink);
+}
+
+.doc-origin-peek__arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: var(--selection);
+  color: var(--accent-ink);
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.doc-origin-peek__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-origin-peek__excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  font-family: var(--font-serif);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-body);
+  word-break: break-word;
+}
+
+.doc-origin-peek__mark {
+  background: var(--selection);
+  color: var(--ink);
+  padding: 0 2px;
+  border-radius: 2px;
+  font-weight: 600;
+}
+
+.doc-origin-peek:hover {
+  border-color: var(--accent);
+}
+
+.doc-origin-peek__close {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--meta);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.doc-origin-peek__close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+@keyframes docOriginPeekIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-origin-peek {
+    animation: none;
+  }
+}
+
+.doc-reading-scroll.is-doc-focus-pulse {
+  box-shadow: inset 0 0 0 2px rgba(231, 121, 59, 0.42);
+}
+
+.doc-reading-scroll .reading-unit-shell {
+  border: 0;
+  border-radius: 0;
+}
+
+.doc-reading-scroll .reading-sheet {
+  padding: 24px 36px 72px;
+}
+
+/* Bilingual aligned source paragraph (outside [data-block-text] and non-selectable) */
+.reading__bilingual-orig {
+  margin: 7px 0 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--line-strong);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--muted);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.reading__bilingual-orig--heading {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--meta);
+}
+
+/* Return highlight amber pulse */
+[data-selection-mark].is-return-flash {
+  background: var(--selection);
+  box-shadow: 0 0 0 3px var(--selection);
+  border-radius: 3px;
+  transition: background 0.35s ease, box-shadow 0.35s ease;
+}
+
+/* ==========================================================================
+   Compact / Narrow (< 1160px) Top Segmented Switcher [文档 | 问答] & G10 Orb Guard
+   ========================================================================== */
+
+.doc-segmented-bar {
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  user-select: none;
+}
+
+.doc-segmented-bar__tab {
+  min-width: 96px;
+  height: 30px;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.doc-segmented-bar__tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.doc-segmented-bar__tab.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.folder-deck-viewport--doc-segmented {
+  padding: 0;
+}
+
+.folder-deck-viewport--doc-segmented .deck-split-stage {
+  padding: 28px 78px 0 62px;
+}
+
+.doc-reading-column--segmented {
+  width: 100%;
+  max-width: min(820px, 100%);
+  flex: 1;
+  min-height: 0;
+}
+
+.doc-chat-column--segmented {
+  max-width: min(820px, 100%);
+}
+
+@media (max-width: 1159px) {
+  /* G10: Prevent .brain-orb-dock (z-index 60) from covering composer send button in <1160px segmented mode */
+  .app-shell:has(.doc-deck-viewport[data-doc-segmented="true"]) .brain-orb-dock {
+    display: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .app-shell--direct-chat .app-main > .doc-deck-viewport {
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+
+  .folder-deck-viewport--doc-segmented .deck-split-stage {
+    padding: 0;
+  }
+
+  .doc-reading-column--segmented {
+    max-width: 100%;
+    padding: 0;
+  }
+
+  .doc-reading-column--segmented .doc-reading-pane__surface {
+    border-left: 0;
+    border-right: 0;
+    border-top: 0;
+    box-shadow: none;
+  }
+
+  .doc-segmented-bar {
+    padding: 6px 12px;
+  }
+
+  .doc-segmented-bar__tab {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+  }
+
+  .doc-pane-header {
+    padding: 10px 14px;
+  }
+
+  .doc-pane-header__title {
+    font-size: 17px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .doc-status-stack {
+    padding: 8px 14px 0;
+  }
+
+  .doc-reading-scroll .reading-sheet {
+    padding: 18px 16px 48px;
+  }
+
+  .doc-reading-scroll .reading-unit-body:has(.reading-chapter-anchor) .reading-sheet {
+    padding-left: 34px;
+    padding-right: 16px;
+  }
+
+  .doc-origin-peek {
+    left: 10px;
+    right: 10px;
+    padding: 8px 8px 8px 10px;
+  }
+}

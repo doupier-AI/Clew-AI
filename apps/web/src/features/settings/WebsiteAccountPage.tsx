@@ -1,0 +1,477 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useLocation } from "react-router-dom";
+import { useWebsiteAccount } from "../auth/WebsiteSession";
+import { websiteApi, WEBSITE_USAGE_EVENT } from "../auth/website-session";
+import { IconButton, PageHeader, SegmentedControl, StatusBadge } from "../../components/ui";
+import { AiModelSettingsPage } from "./AiModelSettingsPage";
+
+interface Usage {
+  grantedCny: number;
+  spentCny: number;
+  reservedCny: number;
+  availableCny: number;
+  reconciliationPending: boolean;
+  platformAvailable: boolean;
+}
+
+interface Provider {
+  configured: boolean;
+  source: "platform" | "personal";
+  model?: string;
+}
+
+const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+
+const USAGE_NOTICE_DISMISSED_KEY = "clew:website-usage-notice-dismissed";
+const USAGE_FOCUS_TTL_MS = 15_000;
+
+export function WebsiteUsageNotice() {
+  const account = useWebsiteAccount();
+  const location = useLocation();
+  const [usage, setUsage] = useState<Usage>();
+  const [provider, setProvider] = useState<Provider>();
+  const providerRef = useRef<Provider | undefined>(provider);
+  providerRef.current = provider;
+  const lastFetchedAtRef = useRef(0);
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return typeof sessionStorage !== "undefined" && sessionStorage.getItem(USAGE_NOTICE_DISMISSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (!account || dismissed) return;
+    let live = true;
+    const refresh = () => {
+      lastFetchedAtRef.current = Date.now();
+      void Promise.all([
+        websiteApi<Usage>("/v1/account/usage"),
+        websiteApi<Provider>("/v1/account/provider"),
+      ])
+        .then(([u, p]) => {
+          if (live) {
+            setUsage(u);
+            setProvider(p);
+          }
+        })
+        .catch(() => undefined);
+    };
+    const onFocus = () => {
+      if (providerRef.current?.source === "personal") return;
+      if (Date.now() - lastFetchedAtRef.current < USAGE_FOCUS_TTL_MS) return;
+      refresh();
+    };
+    refresh();
+    window.addEventListener("focus", onFocus);
+    window.addEventListener(WEBSITE_USAGE_EVENT, refresh);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener(WEBSITE_USAGE_EVENT, refresh);
+    };
+  }, [account?.user.id, dismissed]);
+
+  if (!account || !usage || provider?.source === "personal" || dismissed) return null;
+  const unavailable = !usage.platformAvailable || usage.availableCny <= 0;
+  if (!unavailable) return null;
+
+  const isSettings = location.pathname === "/settings" || location.pathname.startsWith("/settings/");
+  return (
+    <div className="website-usage" role="status">
+      <span className="website-usage__dot" aria-hidden="true" />
+      <span className="website-usage__text">
+        平台免费额度暂不可用，已保存内容仍可阅读。{" "}
+        <Link
+          to="/settings/providers"
+          state={isSettings ? location.state : { backgroundLocation: location }}
+        >
+          配置个人 API Key 继续使用
+        </Link>
+      </span>
+      <IconButton
+        icon="close"
+        size="sm"
+        aria-label="关闭额度提示"
+        onClick={() => {
+          setDismissed(true);
+          try {
+            sessionStorage.setItem(USAGE_NOTICE_DISMISSED_KEY, "1");
+          } catch {
+            // 忽略禁用 sessionStorage 的环境
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+/** 设置弹窗「免费额度」面板（网站模式专属）。 */
+export function WebsiteQuotaPanel() {
+  const account = useWebsiteAccount();
+  const [usage, setUsage] = useState<Usage>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!account) return;
+    let live = true;
+    void websiteApi<Usage>("/v1/account/usage")
+      .then((value) => {
+        if (live) setUsage(value);
+      })
+      .catch((cause) => {
+        if (live) setError(cause instanceof Error ? cause.message : "无法读取免费额度。");
+      });
+    return () => {
+      live = false;
+    };
+  }, [account?.user.id]);
+
+  if (!account) return null;
+
+  const total = Math.max(usage?.grantedCny ?? 0, 0.000001);
+  const spentPct = usage ? Math.min(100, (usage.spentCny / total) * 100) : 0;
+  const reservedPct = usage ? Math.min(100 - spentPct, (usage.reservedCny / total) * 100) : 0;
+
+  return (
+    <div className="settings-stack">
+      <section className="settings-card" aria-label="免费体验额度">
+        <div className="settings-card__head">
+          <div>
+            <h3 className="settings-card__title">免费体验额度</h3>
+            <p className="settings-card__desc">
+              聊天、划词解释、章节、记忆和搜索共用额度。达到额度时会停止平台调用，已保存内容仍可阅读。
+            </p>
+          </div>
+          {usage ? (
+            <StatusBadge tone={usage.platformAvailable && usage.availableCny > 0 ? "success" : "danger"} dot>
+              {usage.platformAvailable && usage.availableCny > 0 ? "可用" : "暂不可用"}
+            </StatusBadge>
+          ) : null}
+        </div>
+
+        {error ? (
+          <p className="settings-banner settings-banner--error" role="alert">{error}</p>
+        ) : !usage ? (
+          <p className="settings-note" role="status">正在读取额度……</p>
+        ) : (
+          <>
+            <div className="settings-kpi-grid">
+              <div className="settings-kpi-card">
+                <span className="settings-kpi-card__label">一次性赠送</span>
+                <span className="settings-kpi-card__value">¥{amount(usage.grantedCny)}</span>
+              </div>
+              <div className="settings-kpi-card">
+                <span className="settings-kpi-card__label">已使用</span>
+                <span className="settings-kpi-card__value">¥{amount(usage.spentCny)}</span>
+              </div>
+              <div className="settings-kpi-card">
+                <span className="settings-kpi-card__label">当前可用</span>
+                <span className="settings-kpi-card__value">¥{amount(usage.availableCny)}</span>
+              </div>
+            </div>
+
+            <div className="settings-quota-track" aria-hidden="true">
+              <span className="settings-quota-track__spent" style={{ width: `${spentPct}%` }} />
+              <span className="settings-quota-track__reserved" style={{ width: `${reservedPct}%` }} />
+            </div>
+
+            {usage.reservedCny > 0 ? (
+              <p className="settings-banner">¥{amount(usage.reservedCny)} 正在调用或等待费用核对。</p>
+            ) : null}
+            {usage.reconciliationPending ? (
+              <p className="settings-note">部分请求的费用待核对，仅保留这些请求的预留，剩余额度仍可使用。</p>
+            ) : null}
+            {!usage.platformAvailable ? (
+              <p className="settings-banner settings-banner--error">平台免费调用当前未开放或全站预算已用完。</p>
+            ) : null}
+          </>
+        )}
+
+        <p className="settings-note">绑定邮箱不会重新发放额度；配置个人 API Key 后将直接使用个人连接。</p>
+      </section>
+    </div>
+  );
+}
+
+/** 设置弹窗「账号与数据」面板（网站模式专属）。 */
+export function WebsiteAccountPanel() {
+  const account = useWebsiteAccount();
+  const [confirmation, setConfirmation] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  if (!account) return null;
+
+  async function action(run: () => Promise<void>) {
+    setBusy(true);
+    setMessage("");
+    setError("");
+    try {
+      await run();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const deletionConfirmation = account.user.email ?? "删除";
+
+  return (
+    <div className="settings-stack">
+      <section className="settings-card" aria-label="当前身份">
+        <div className="settings-card__head">
+          <div>
+            <h3 className="settings-card__title">当前身份</h3>
+            <p className="settings-card__desc">
+              {account.user.guest ? "正在以访客身份体验，记录保存在当前浏览器会话关联的访客空间中。" : `已登录邮箱：${account.user.email}`}
+            </p>
+          </div>
+          <StatusBadge tone={account.user.guest ? "muted" : "success"} dot={!account.user.guest}>
+            {account.user.guest ? "访客身份" : account.user.role === "admin" ? "管理员账号" : "已绑定邮箱"}
+          </StatusBadge>
+        </div>
+
+        {!account.user.guest ? (
+          <div className="settings-row__inline">
+            <button
+              type="button"
+              className="clew-ui-btn clew-ui-btn--secondary"
+              disabled={busy}
+              onClick={() =>
+                void action(async () => {
+                  await websiteApi("/v1/auth/sign-out", "POST", {});
+                  account.leave();
+                })
+              }
+            >
+              退出登录，返回访客体验
+            </button>
+          </div>
+        ) : null}
+      </section>
+
+      {account.user.guest ? <WebsiteEmailAccess /> : null}
+
+      <section className="settings-card settings-card--danger" aria-label={account.user.guest ? "删除访客数据" : "注销账号"}>
+        <div className="settings-card__head">
+          <div>
+            <h3 className="settings-card__title">{account.user.guest ? "永久删除访客数据" : "永久注销账号"}</h3>
+            <p className="settings-card__desc">
+              删除会停止后台处理，移除聊天、材料、记忆、索引和个人 Key。备份中的副本最多保留 7 天，恢复时会重新应用删除记录。
+            </p>
+          </div>
+        </div>
+        <form
+          className="settings-stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void action(async () => {
+              await websiteApi("/v1/me", "DELETE", { confirmation });
+              account.leave();
+            });
+          }}
+        >
+          <div className="settings-row">
+            <div className="settings-row__meta">
+              <label className="settings-row__label" htmlFor="account-delete-confirm">
+                {account.user.guest ? "输入“删除”确认" : "输入账号邮箱确认注销"}
+              </label>
+              <p className="settings-row__hint">此操作不可撤销。</p>
+            </div>
+            <div className="settings-row__control">
+              <div className="settings-row__inline">
+                <input
+                  id="account-delete-confirm"
+                  className="settings-input"
+                  style={{ flex: "1 1 200px" }}
+                  type={account.user.guest ? "text" : "email"}
+                  value={confirmation}
+                  placeholder={deletionConfirmation}
+                  autoComplete="off"
+                  onChange={(event) => setConfirmation(event.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="clew-ui-btn clew-ui-btn--danger"
+                  disabled={busy || confirmation !== deletionConfirmation}
+                >
+                  {account.user.guest ? "永久删除访客数据" : "永久注销账号"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </form>
+        {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
+        {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
+      </section>
+    </div>
+  );
+}
+
+const ACCESS_MODE_OPTIONS = [
+  { value: "bind", label: "注册并保存当前记录" },
+  { value: "login", label: "登录已有账号" },
+] as const;
+
+function WebsiteEmailAccess() {
+  const account = useWebsiteAccount()!;
+  const [mode, setMode] = useState<"bind" | "login">("bind");
+  const [email, setEmail] = useState("");
+  const [otp, setOtp] = useState("");
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      if (!sent) {
+        await websiteApi(
+          mode === "bind" ? "/v1/auth/email-otp/request-email-change" : "/v1/auth/email-otp/send-verification-otp",
+          "POST",
+          mode === "bind" ? { newEmail: email } : { email, type: "sign-in" },
+        );
+        setSent(true);
+      } else {
+        await websiteApi(
+          mode === "bind" ? "/v1/auth/email-otp/change-email" : "/v1/auth/sign-in/email-otp",
+          "POST",
+          mode === "bind" ? { newEmail: email, otp } : { email, otp },
+        );
+        account.refresh();
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="settings-card" aria-label="邮箱注册与登录">
+      <div className="settings-card__head">
+        <div>
+          <h3 className="settings-card__title">保存记录，跨设备使用</h3>
+          <p className="settings-card__desc">
+            无需注册即可体验；绑定邮箱后会保留当前聊天、材料、个人 Key 和剩余额度，避免清除浏览器数据后丢失。
+          </p>
+        </div>
+      </div>
+
+      {!account.user.emailAvailable ? (
+        <p className="settings-banner" role="status">邮箱注册和登录暂未开放，可以继续在此浏览器体验。</p>
+      ) : (
+        <>
+          <SegmentedControl
+            value={mode}
+            options={ACCESS_MODE_OPTIONS}
+            ariaLabel="账号操作方式"
+            disabled={busy}
+            onChange={(next) => {
+              setMode(next);
+              setSent(false);
+              setOtp("");
+              setError("");
+            }}
+          />
+          {mode === "login" ? (
+            <p className="settings-note">
+              登录后切换到该账号的记录。当前访客记录不会自动合并；如需保存，请先为它绑定其他邮箱。
+            </p>
+          ) : null}
+
+          <form className="settings-stack" onSubmit={(event) => void submit(event)}>
+            <div className="settings-rows">
+              <div className="settings-row">
+                <div className="settings-row__meta">
+                  <label className="settings-row__label" htmlFor="website-email-input">邮箱</label>
+                </div>
+                <div className="settings-row__control">
+                  <input
+                    id="website-email-input"
+                    className="settings-input"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={email}
+                    disabled={busy || sent}
+                    onChange={(event) => setEmail(event.target.value)}
+                  />
+                </div>
+              </div>
+
+              {sent ? (
+                <div className="settings-row">
+                  <div className="settings-row__meta">
+                    <label className="settings-row__label" htmlFor="website-otp-input">邮箱验证码</label>
+                    <p className="settings-row__hint" role="status">
+                      {mode === "bind" ? "验证码已发送，请查看邮箱。" : "如果该邮箱已注册，验证码将发送到该邮箱。"}
+                    </p>
+                  </div>
+                  <div className="settings-row__control">
+                    <input
+                      id="website-otp-input"
+                      className="settings-input settings-input--mono"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      required
+                      value={otp}
+                      onChange={(event) => setOtp(event.target.value)}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
+
+            <div className="settings-foot">
+              <div className="settings-foot__actions">
+                {sent ? (
+                  <button
+                    type="button"
+                    className="clew-ui-btn clew-ui-btn--secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      setSent(false);
+                      setOtp("");
+                    }}
+                  >
+                    修改邮箱或重新发送
+                  </button>
+                ) : null}
+                <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={busy}>
+                  {busy
+                    ? "请稍候……"
+                    : !sent
+                      ? "发送验证码"
+                      : mode === "bind"
+                        ? "绑定邮箱并保存记录"
+                        : "登录并切换记录"}
+                </button>
+              </div>
+            </div>
+          </form>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** 兼容导出：供旧直接挂载场景使用。 */
+export function WebsiteAccountPage() {
+  return (
+    <div className="settings-standalone">
+      <PageHeader eyebrow="网站账号" title="账号与模型" />
+      <WebsiteAccountPanel />
+      <WebsiteQuotaPanel />
+      <AiModelSettingsPage />
+    </div>
+  );
+}

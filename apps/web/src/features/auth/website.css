@@ -1,0 +1,15 @@
+.website-app { height: 100%; }
+.website-login { max-width: 480px; margin: 0 auto; padding: 24px; }
+.website-login h1 { margin-bottom: 12px; }
+.website-login p { margin: 10px 0; line-height: 1.7; }
+.website-login form, .website-settings form { display: grid; gap: 14px; }
+.website-login label, .website-settings label { display: grid; gap: 6px; }
+.website-login input, .website-settings input { padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: inherit; }
+.website-settings { max-width: 760px; margin: 0 auto; padding: 24px; }
+.website-settings section { padding: 24px 0; border-bottom: 1px solid var(--line); }
+.website-settings h2 { font-size: 18px; margin-bottom: 12px; }
+.website-settings p { margin: 10px 0; line-height: 1.7; }
+.website-settings button { justify-self: start; }
+.website-settings table { width: 100%; text-align: left; border-collapse: collapse; }
+.website-settings th, .website-settings td { padding: 8px; border-bottom: 1px solid var(--line); }
+.website-usage { padding: 10px 20px; font-size: 13px; background: var(--surface-subtle); }

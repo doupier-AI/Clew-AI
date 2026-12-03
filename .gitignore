@@ -1,0 +1,49 @@
+# Dependencies & caches
+node_modules/
+.npm-cache/
+
+# Build outputs
+dist/
+dist-tests/
+apps/web/dist/
+*.tsbuildinfo
+release/
+
+# Environment & secrets (never commit real credentials)
+.env
+.env.*
+!.env.example
+!.env.*.example
+deploy/*.private
+
+# Runtime data, backups & logs
+.clew-data/
+.clew-website-data/
+.runtime/
+backups/
+logs/
+*.log
+research-imports/
+
+# Local onboarding media & standalone video tooling
+apps/web/.local-onboarding-media/
+tools/demo-videos/
+
+# Test & Playwright artifacts
+test-results*/
+apps/web/test-results*/
+apps/web/playwright-report/
+e2e-artifacts/
+apps/web/e2e-artifacts/
+apps/web/e2e/.runtime/
+
+# Editor, local tooling & scratch files
+.vscode/
+.codex/
+.claude/
+.agents/
+.zcode/
+.scratch/
+.tmp/
+.mcp.json
+skills-lock.json

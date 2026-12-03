@@ -1,0 +1,39 @@
+/* Clew Status & Auth Gate Views (HomeRoute, NotFoundPage, LocalSession, WebsiteSession) */
+
+.status-view {
+  min-height: 60dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 24px 20px;
+}
+
+.website-login.status-view {
+  min-height: 100dvh;
+}
+
+.status-view__card {
+  width: min(440px, 100%);
+  margin: auto 0;
+  padding: 28px 30px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.status-view__eyebrow {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--meta);
+}
+
+.status-view__actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+}

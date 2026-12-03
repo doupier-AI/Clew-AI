@@ -1,0 +1,671 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { useWebsiteAccount } from "../auth/WebsiteSession";
+import { websiteApi } from "../auth/website-session";
+import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
+import { WebsiteModelAdmin } from "./WebsiteModelAdmin";
+import { WebsiteUsageAdmin, type UnknownBillingCall } from "./WebsiteUsageAdmin";
+
+interface DailyTrendPoint {
+  date: string;
+  requests: number;
+  spentCny: number;
+  userChargedCny: number;
+}
+
+interface AdminData {
+  configured: boolean;
+  model?: string;
+  connections?: Array<{ id: string; enabled: boolean; models: Array<{ modelId: string }> }>;
+  config: {
+    trialCny: number;
+    totalBudgetCny: number;
+    enabled: boolean;
+    allowOverrunLastTask?: boolean;
+    guestAccessEnabled?: boolean;
+  };
+  availableCny: number;
+  spentCny?: number;
+  dailyTrend?: DailyTrendPoint[];
+  accountSummary?: { total: number; active: number; disabled: number };
+  unknown: UnknownBillingCall[];
+}
+
+interface AdminUserRow {
+  userId: string;
+  email: string | null;
+  status: string;
+  role: string;
+  wallet?: {
+    grantedCny: number;
+    spentCny: number;
+    reservedCny: number;
+    availableCny: number;
+  };
+}
+
+type AdminTabId = "overview" | "models" | "usage" | "accounts";
+
+const ADMIN_TABS: Array<{ id: AdminTabId; label: string; icon: "bar-chart" | "server" | "receipt" | "users" }> = [
+  { id: "overview", label: "概览与预算", icon: "bar-chart" },
+  { id: "models", label: "平台模型与定价", icon: "server" },
+  { id: "usage", label: "费用与对账", icon: "receipt" },
+  { id: "accounts", label: "账号管理", icon: "users" },
+];
+
+const TREND_RANGE_OPTIONS = [
+  { value: "7", label: "近 7 天" },
+  { value: "30", label: "近 30 天" },
+] as const;
+
+const ACCOUNT_FILTER_OPTIONS = [
+  { value: "all", label: "全部" },
+  { value: "active", label: "正常" },
+  { value: "disabled", label: "已停用" },
+] as const;
+
+const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+
+function isAdminTab(value: string | null): value is AdminTabId {
+  return value === "overview" || value === "models" || value === "usage" || value === "accounts";
+}
+
+/**
+ * 独立管理员全屏工作台（/admin，无左侧聊天栏）：
+ * 普通用户与本地模式不可见，直接重定向首页。
+ */
+export function WebsiteAdminPage() {
+  const account = useWebsiteAccount();
+  const isAdmin = account?.user.role === "admin";
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab: AdminTabId = isAdminTab(searchParams.get("tab")) ? (searchParams.get("tab") as AdminTabId) : "overview";
+
+  const [data, setData] = useState<AdminData>();
+  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  // Tab 1: 趋势天数切换
+  const [trendRange, setTrendRange] = useState<"7" | "30">("7");
+  // Tab 3: 从概览 KPI 快捷跳转至「待核对」筛选
+  const [usageInitialMode, setUsageInitialMode] = useState<"all" | "pending">("all");
+  // Tab 4: 账号搜索与筛选 + 游标分页
+  const [accountQuery, setAccountQuery] = useState("");
+  const [debouncedAccountQuery, setDebouncedAccountQuery] = useState("");
+  const [accountFilter, setAccountFilter] = useState<"all" | "active" | "disabled">("all");
+  const [accountsTotal, setAccountsTotal] = useState<number>();
+  const [accountsNextCursor, setAccountsNextCursor] = useState<string | null>(null);
+  const [accountsHasMore, setAccountsHasMore] = useState(false);
+  const [accountsLoadingMore, setAccountsLoadingMore] = useState(false);
+  const accountsSeqRef = useRef(0);
+  const [toggleUserTarget, setToggleUserTarget] = useState<AdminUserRow | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedAccountQuery(accountQuery.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [accountQuery]);
+
+  const selectTab = (tab: AdminTabId) => {
+    setSearchParams(tab === "overview" ? {} : { tab }, { replace: true });
+    setMessage("");
+    setError("");
+  };
+
+  const loadAccounts = useCallback(async (options: { append?: boolean; cursor?: string | null } = {}) => {
+    if (!isAdmin) return;
+    const seq = ++accountsSeqRef.current;
+    const params = new URLSearchParams({ paginated: "1", limit: "50" });
+    if (accountFilter !== "all") params.set("status", accountFilter);
+    if (debouncedAccountQuery) params.set("query", debouncedAccountQuery);
+    if (options.cursor) params.set("cursor", options.cursor);
+    if (options.append) setAccountsLoadingMore(true);
+    try {
+      const page = await websiteApi<{
+        accounts: AdminUserRow[];
+        total: number;
+        nextCursor: string | null;
+        hasMore: boolean;
+      }>(`/v1/admin/accounts?${params}`);
+      if (accountsSeqRef.current !== seq) return;
+      setUsers((prev) => {
+        if (!options.append) return page.accounts;
+        const seen = new Set(prev.map((item) => item.userId));
+        return [...prev, ...page.accounts.filter((item) => !seen.has(item.userId))];
+      });
+      setAccountsTotal(page.total);
+      setAccountsNextCursor(page.nextCursor);
+      setAccountsHasMore(page.hasMore);
+      setError("");
+    } catch (cause) {
+      if (accountsSeqRef.current !== seq) return;
+      setError(cause instanceof Error ? cause.message : "读取账号列表失败。");
+    } finally {
+      if (options.append && accountsSeqRef.current === seq) {
+        setAccountsLoadingMore(false);
+      }
+    }
+  }, [isAdmin, accountFilter, debouncedAccountQuery]);
+
+  const refreshBilling = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const billing = await websiteApi<AdminData>("/v1/admin/billing");
+      setData(billing);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取管理数据失败。");
+    }
+  }, [isAdmin]);
+
+  const refresh = useCallback(async () => {
+    if (!isAdmin) return;
+    setError("");
+    await Promise.all([refreshBilling(), loadAccounts({ append: false })]);
+  }, [isAdmin, refreshBilling, loadAccounts]);
+
+  useEffect(() => {
+    if (isAdmin) void refreshBilling();
+  }, [isAdmin, refreshBilling]);
+
+  useEffect(() => {
+    if (isAdmin) void loadAccounts({ append: false });
+  }, [isAdmin, loadAccounts]);
+
+  const trendPoints = useMemo(() => {
+    const all = data?.dailyTrend ?? [];
+    const count = trendRange === "7" ? 7 : 30;
+    return all.slice(-count);
+  }, [data?.dailyTrend, trendRange]);
+
+  const trendSummary = useMemo(() => {
+    let requests = 0;
+    let spentCny = 0;
+    let userChargedCny = 0;
+    let maxSpent = 0;
+    for (const point of trendPoints) {
+      requests += point.requests;
+      spentCny += point.spentCny;
+      userChargedCny += point.userChargedCny;
+      if (point.spentCny > maxSpent) maxSpent = point.spentCny;
+    }
+    return { requests, spentCny, userChargedCny, maxSpent };
+  }, [trendPoints]);
+
+  const filteredUsers = useMemo(() => {
+    const q = accountQuery.trim().toLowerCase();
+    return users.filter((u) => {
+      if (accountFilter === "active" && u.status !== "active") return false;
+      if (accountFilter === "disabled" && u.status === "active") return false;
+      if (!q) return true;
+      return `${u.email ?? ""} ${u.userId}`.toLowerCase().includes(q);
+    });
+  }, [users, accountFilter, accountQuery]);
+
+  if (!isAdmin) {
+    return <Navigate to="/" replace />;
+  }
+
+  async function run(operation: () => Promise<unknown>, okText = "已保存。") {
+    setBusy(true);
+    setMessage("");
+    setError("");
+    try {
+      await operation();
+      await refresh();
+      setMessage(okText);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const openConnectionsCount = (data?.connections ?? []).filter((c) => c.enabled).length;
+  const openModelsCount = (data?.connections ?? [])
+    .filter((c) => c.enabled)
+    .reduce((sum, c) => sum + c.models.length, 0);
+  const totalBudget = Math.max(data?.config.totalBudgetCny ?? 0, 0.000001);
+  const spentCny = data?.spentCny ?? Math.max(0, (data?.config.totalBudgetCny ?? 0) - (data?.availableCny ?? 0));
+  const spentPct = data ? Math.min(100, (spentCny / totalBudget) * 100) : 0;
+  const activeCount = data?.accountSummary?.active ?? users.filter((u) => u.status === "active").length;
+  const disabledCount = data?.accountSummary?.disabled ?? users.filter((u) => u.status !== "active").length;
+
+  return (
+    <div className="admin-shell">
+      <header className="admin-topbar">
+        <div className="admin-topbar__inner">
+          <div className="admin-topbar__brand">
+            <Link to="/" className="admin-topbar__wordmark">Clew</Link>
+            <StatusBadge tone="accent">网站管理</StatusBadge>
+          </div>
+
+          <nav className="admin-tabs" aria-label="管理员工作台导航">
+            {ADMIN_TABS.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`admin-tab${isActive ? " is-active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={() => selectTab(tab.id)}
+                >
+                  <Icon name={tab.icon} size={14} />
+                  <span>{tab.label}</span>
+                  {tab.id === "usage" && (data?.unknown.length ?? 0) > 0 ? (
+                    <span className="admin-tab__badge">{data!.unknown.length}</span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="admin-topbar__actions">
+            <button
+              type="button"
+              className="clew-ui-btn clew-ui-btn--ghost"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              <Icon name="refresh" size={14} />
+              <span>刷新</span>
+            </button>
+            <Link to="/" className="clew-ui-btn clew-ui-btn--secondary">
+              <Icon name="arrow-left" size={14} />
+              <span>返回 Clew</span>
+            </Link>
+          </div>
+        </div>
+      </header>
+
+      <main className="admin-main">
+        {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
+        {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
+
+        {activeTab === "overview" ? (
+          data ? (
+            <>
+              {/* KPI 概览 */}
+              <div className="admin-kpi-grid">
+                <div className="admin-kpi-card">
+                  <span className="admin-kpi-card__label">平台免费服务</span>
+                  <div>
+                    <StatusBadge
+                      tone={data.config.enabled && data.configured ? "success" : "muted"}
+                      dot={data.config.enabled && data.configured}
+                    >
+                      {data.config.enabled && data.configured ? "已开放" : "未开放"}
+                    </StatusBadge>
+                  </div>
+                  <span className="admin-kpi-card__sub">
+                    开放连接 {openConnectionsCount} 个 · 模型 {openModelsCount} 个
+                  </span>
+                </div>
+
+                <div className="admin-kpi-card">
+                  <span className="admin-kpi-card__label">全站免费预算剩余</span>
+                  <span className="admin-kpi-card__value">¥{amount(data.availableCny)}</span>
+                  <div className="settings-quota-track" aria-hidden="true">
+                    <span className="settings-quota-track__spent" style={{ width: `${spentPct}%` }} />
+                  </div>
+                  <span className="admin-kpi-card__sub">
+                    已消耗 ¥{amount(spentCny)} / 总额 ¥{amount(data.config.totalBudgetCny)}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="admin-kpi-card admin-kpi-card--action"
+                  onClick={() => {
+                    setUsageInitialMode(data.unknown.length > 0 ? "pending" : "all");
+                    selectTab("usage");
+                  }}
+                >
+                  <span className="admin-kpi-card__label">待核对异常</span>
+                  <span className="admin-kpi-card__value">{data.unknown.length} 笔</span>
+                  <span className="admin-kpi-card__sub">
+                    {data.unknown.length > 0 ? "点击前往核对并结算" : "当前无挂账异常"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="admin-kpi-card admin-kpi-card--action"
+                  onClick={() => selectTab("accounts")}
+                >
+                  <span className="admin-kpi-card__label">网站账号</span>
+                  <span className="admin-kpi-card__value">{users.length}</span>
+                  <span className="admin-kpi-card__sub">
+                    正常 {activeCount} · 已停用 {disabledCount}
+                  </span>
+                </button>
+              </div>
+
+              {/* 每日消耗趋势 */}
+              <section className="settings-card" aria-label="平台消耗趋势">
+                <div className="settings-card__head">
+                  <div>
+                    <h2 className="settings-card__title">平台免费调用消耗趋势</h2>
+                    <p className="settings-card__desc">按自然日统计正式平台调用的支出与调用次数（测试调用单列，不计入）。</p>
+                  </div>
+                  <SegmentedControl
+                    value={trendRange}
+                    options={TREND_RANGE_OPTIONS}
+                    ariaLabel="趋势时间区间"
+                    onChange={setTrendRange}
+                  />
+                </div>
+
+                <div className="admin-trend-summary">
+                  <span>区间调用：<strong>{trendSummary.requests}</strong> 次</span>
+                  <span>平台支出：<strong>¥{amount(trendSummary.spentCny)}</strong></span>
+                  <span>用户扣减：<strong>¥{amount(trendSummary.userChargedCny)}</strong></span>
+                </div>
+
+                {trendPoints.length > 0 ? (
+                  <>
+                    <div className="admin-trend-chart" role="img" aria-label={`最近 ${trendRange} 天每日消耗柱状图`}>
+                      {trendPoints.map((point) => {
+                        const heightPct = trendSummary.maxSpent > 0
+                          ? Math.max(4, Math.round((point.spentCny / trendSummary.maxSpent) * 100))
+                          : 4;
+                        return (
+                          <div
+                            key={point.date}
+                            className="admin-trend-bar-col"
+                            title={`${point.date}：${point.requests} 次调用，支出 ¥${amount(point.spentCny)}`}
+                          >
+                            <div
+                              className={`admin-trend-bar${point.spentCny <= 0 ? " is-zero" : ""}`}
+                              style={{ height: `${point.spentCny > 0 ? heightPct : 4}%` }}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="admin-trend-axis">
+                      <span>{trendPoints[0]?.date}</span>
+                      <span>{trendPoints[Math.floor(trendPoints.length / 2)]?.date}</span>
+                      <span>{trendPoints[trendPoints.length - 1]?.date}</span>
+                    </div>
+                  </>
+                ) : (
+                  <p className="settings-note">暂无趋势数据。</p>
+                )}
+              </section>
+
+              {/* 额度与访问策略配置 */}
+              <section className="settings-card" aria-label="额度与预算策略">
+                <div className="settings-card__head">
+                  <div>
+                    <h2 className="settings-card__title">额度、防超额与访问策略</h2>
+                    <p className="settings-card__desc">
+                      管理访客赠送额度、全站免费总预算上限、超额截断策略与匿名访客入口。不提供其他用户的聊天或材料正文。
+                    </p>
+                  </div>
+                </div>
+                <form
+                  className="settings-stack"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void run(() => websiteApi("/v1/admin/billing", "PUT", data.config), "策略配置已保存。");
+                  }}
+                >
+                  <div className="admin-form-grid">
+                    <label className="admin-field">
+                      <span className="admin-field__label">每个新访客一次性额度（元）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={data.config.trialCny}
+                        onChange={(event) =>
+                          setData({ ...data, config: { ...data.config, trialCny: Number(event.target.value) } })
+                        }
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">全站累计免费预算（元）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={data.config.totalBudgetCny}
+                        onChange={(event) =>
+                          setData({ ...data, config: { ...data.config, totalBudgetCny: Number(event.target.value) } })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="settings-rows">
+                    <div className="settings-row settings-row--switch">
+                      <div className="settings-row__meta">
+                        <span className="settings-row__label">开放平台免费调用</span>
+                        <p className="settings-row__hint">
+                          关闭后不再放行平台模型调用，用户已保存内容仍可阅读，且可自行配置个人 API Key。
+                        </p>
+                      </div>
+                      <div className="settings-row__control settings-row__control--end">
+                        <Switch
+                          checked={data.config.enabled}
+                          ariaLabel="开放平台免费调用"
+                          disabled={!data.configured}
+                          onChange={(enabled) => setData({ ...data, config: { ...data.config, enabled } })}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="settings-row settings-row--switch">
+                      <div className="settings-row__meta">
+                        <span className="settings-row__label">允许超额完成最后一次任务</span>
+                        <p className="settings-row__hint">
+                          默认关闭（推荐）：启用三层严格防超额（事前拦截 + 物理封顶 + 流式兜底），余额不足立即停止，零超额损耗。
+                          开启后：当余额 &gt; 0 时允许完整完成最后一次对话或当前翻译批次，超额差额计入平台差额；后台静默辅助任务始终不允许超额。
+                        </p>
+                      </div>
+                      <div className="settings-row__control settings-row__control--end">
+                        <Switch
+                          checked={Boolean(data.config.allowOverrunLastTask)}
+                          ariaLabel="允许超额完成最后一次任务"
+                          onChange={(allowOverrunLastTask) =>
+                            setData({ ...data, config: { ...data.config, allowOverrunLastTask } })
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div className="settings-row settings-row--switch">
+                      <div className="settings-row__meta">
+                        <span className="settings-row__label">开放访客匿名体验</span>
+                        <p className="settings-row__hint">
+                          关闭后新访客无法创建匿名会话，需要邮箱登录后使用；已登录账号不受影响。
+                        </p>
+                      </div>
+                      <div className="settings-row__control settings-row__control--end">
+                        <Switch
+                          checked={data.config.guestAccessEnabled !== false}
+                          ariaLabel="开放访客匿名体验"
+                          onChange={(guestAccessEnabled) =>
+                            setData({ ...data, config: { ...data.config, guestAccessEnabled } })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="settings-foot">
+                    <div className="settings-foot__actions">
+                      <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={busy}>
+                        保存策略配置
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </section>
+            </>
+          ) : (
+            <div className="settings-card" role="status">
+              <p className="settings-note">正在读取网站管理数据…</p>
+            </div>
+          )
+        ) : null}
+
+        {activeTab === "models" ? (
+          <WebsiteModelAdmin onChanged={refresh} />
+        ) : null}
+
+        {activeTab === "usage" ? (
+          <WebsiteUsageAdmin
+            unknownCalls={data?.unknown ?? []}
+            initialViewMode={usageInitialMode}
+            onReconciled={refresh}
+          />
+        ) : null}
+
+        {activeTab === "accounts" ? (
+          <section className="settings-card" aria-label="账号管理">
+            <div className="settings-card__head">
+              <div>
+                <h2 className="settings-card__title">网站账号管理</h2>
+                <p className="settings-card__desc">
+                  查看注册用户与访客的免费额度消耗情况，停用或恢复访问权限（不可停用当前管理员自身）。
+                </p>
+              </div>
+            </div>
+
+            <div className="admin-filter-bar">
+              <SegmentedControl
+                value={accountFilter}
+                options={ACCOUNT_FILTER_OPTIONS}
+                ariaLabel="账号状态筛选"
+                onChange={setAccountFilter}
+              />
+              <div className="settings-search-box" style={{ minWidth: "240px", flex: "0 1 320px" }}>
+                <Icon name="search" size={14} className="settings-search-box__icon" />
+                <input
+                  type="search"
+                  className="settings-input settings-search-box__input"
+                  aria-label="搜索账号邮箱或 ID"
+                  placeholder="搜索邮箱或访客 ID…"
+                  value={accountQuery}
+                  onChange={(event) => setAccountQuery(event.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>角色</th>
+                    <th>状态</th>
+                    <th>免费额度（已用 / 赠送 / 剩余）</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={5}>暂无符合条件的账号记录。</td>
+                    </tr>
+                  ) : (
+                    filteredUsers.map((user) => (
+                      <tr key={user.userId}>
+                        <td>
+                          <div>{user.email ?? `访客 ${user.userId.slice(0, 12)}`}</div>
+                          <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>{user.userId}</div>
+                        </td>
+                        <td>{user.role === "admin" ? "管理员" : "普通用户"}</td>
+                        <td>
+                          <StatusBadge tone={user.status === "active" ? "success" : "danger"} dot>
+                            {user.status === "active" ? "正常" : "已停用"}
+                          </StatusBadge>
+                        </td>
+                        <td>
+                          {user.wallet ? (
+                            <>
+                              <div>
+                                已用 ¥{amount(user.wallet.spentCny)} / 赠送 ¥{amount(user.wallet.grantedCny)}
+                              </div>
+                              <div className="settings-note">
+                                剩余 ¥{amount(user.wallet.availableCny)}
+                                {user.wallet.reservedCny > 0 ? ` · 预留 ¥${amount(user.wallet.reservedCny)}` : ""}
+                              </div>
+                            </>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className={`clew-ui-btn ${user.status === "active" ? "clew-ui-btn--danger-outline" : "clew-ui-btn--secondary"}`}
+                            disabled={busy || user.userId === account.user.id}
+                            onClick={() => setToggleUserTarget(user)}
+                          >
+                            {user.status === "active" ? "停用" : "恢复"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="settings-row__inline" style={{ justifyContent: "space-between", marginTop: "12px" }}>
+              <span className="settings-note">
+                {accountsTotal !== undefined
+                  ? `共 ${accountsTotal} 个账号 · 已加载 ${users.length} 条`
+                  : `已加载 ${filteredUsers.length} 条`}
+              </span>
+              {accountsHasMore && accountsNextCursor ? (
+                <button
+                  type="button"
+                  className="clew-ui-btn clew-ui-btn--secondary"
+                  disabled={busy || accountsLoadingMore}
+                  onClick={() => void loadAccounts({ append: true, cursor: accountsNextCursor })}
+                >
+                  {accountsLoadingMore ? "加载中…" : "加载更多"}
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+      </main>
+
+      <ConfirmDialog
+        open={Boolean(toggleUserTarget)}
+        title={toggleUserTarget?.status === "active" ? "停用该网站账号？" : "恢复该网站账号？"}
+        description={
+          toggleUserTarget?.status === "active"
+            ? `停用后将立即中断「${toggleUserTarget.email ?? toggleUserTarget.userId}」的实时连接并禁止登录，已保存的数据不会删除。`
+            : `恢复后「${toggleUserTarget?.email ?? toggleUserTarget?.userId ?? ""}」可重新登录访问。`
+        }
+        confirmLabel={toggleUserTarget?.status === "active" ? "确认停用" : "确认恢复"}
+        cancelLabel="取消"
+        tone={toggleUserTarget?.status === "active" ? "danger" : "primary"}
+        busy={busy}
+        onCancel={() => setToggleUserTarget(null)}
+        onConfirm={() => {
+          const target = toggleUserTarget;
+          setToggleUserTarget(null);
+          if (!target) return;
+          void run(
+            () =>
+              websiteApi("/v1/admin/accounts", "PUT", {
+                userId: target.userId,
+                disabled: target.status === "active",
+              }),
+            target.status === "active" ? "账号已停用。" : "账号已恢复。",
+          );
+        }}
+      />
+    </div>
+  );
+}

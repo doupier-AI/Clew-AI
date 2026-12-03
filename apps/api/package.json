@@ -1,0 +1,21 @@
+{
+  "name": "@clew/api",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "dependencies": {
+    "@clew/capture-contracts": "0.1.0",
+    "@clew/markdown-projection": "0.1.0",
+    "@clew/model-gateway": "0.1.0",
+    "better-auth": "1.7.27",
+    "eld": "2.1.1",
+    "linkedom": "^0.18.12",
+    "jszip": "^3.10.1",
+    "nodemailer": "10.6.1",
+    "undici": "^7.28.0"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "8.0.2"
+  }
+}

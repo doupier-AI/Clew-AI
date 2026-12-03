@@ -1,0 +1,293 @@
+/* Clew Knowledge Memory & KnowledgeDialog (Light Paper & Dark Brain-Cloud Dual Surface) */
+
+.memory-page {
+  max-width: 56rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+.memory-page h1 {
+  margin: 4px 0;
+}
+
+.memory-page header p,
+.memory-source-state {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.memory-search {
+  display: grid;
+  gap: 8px;
+  margin: 24px 0;
+}
+
+.memory-search input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+}
+
+.memory-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.memory-list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.memory-list button {
+  width: 100%;
+  padding: 16px 0;
+  background: none;
+  color: inherit;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  display: grid;
+  gap: 6px;
+}
+
+.memory-list strong {
+  font-size: 1rem;
+}
+
+.memory-list span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--muted);
+}
+
+.memory-list small {
+  color: var(--muted);
+}
+
+.memory-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(46rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 3rem);
+  padding: 20px 22px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-popover);
+  outline: none;
+}
+
+.memory-dialog--floating {
+  position: fixed;
+  inset: 8rem 2rem auto auto;
+  margin: 0;
+  width: min(29rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 10rem);
+  z-index: var(--z-popover);
+}
+
+.memory-dialog__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.memory-dialog--floating .memory-dialog__header {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.memory-dialog--floating .memory-dialog__header:active {
+  cursor: grabbing;
+}
+
+.memory-dialog__title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.memory-dialog__drag-handle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: none;
+  padding: 0 0 6px;
+  color: var(--meta);
+  font-size: 12px;
+  cursor: grab;
+}
+
+.memory-dialog__drag-handle:active {
+  cursor: grabbing;
+}
+
+.memory-dialog__drag-handle:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.memory-dialog__title {
+  margin: 0 0 12px;
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  line-height: 1.3;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.memory-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.memory-dialog__error {
+  margin: 0 0 12px;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.memory-dialog__status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.memory-dialog__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.memory-dialog__return-btn {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Dark Brain-Cloud Surface Override */
+.brain-cloud .memory-dialog {
+  background: rgba(34, 38, 41, 0.94);
+  color: #eceff1;
+  border-color: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(12px);
+}
+
+.brain-cloud .memory-dialog__title {
+  color: #f4f6f7;
+}
+
+.brain-cloud .memory-dialog__drag-handle,
+.brain-cloud .memory-source-state,
+.brain-cloud .memory-dialog__status {
+  color: #a2a8ac;
+}
+
+.brain-cloud .memory-dialog__footer {
+  border-top-color: rgba(255, 255, 255, 0.1);
+}
+
+.brain-cloud .memory-dialog .clew-ui-icon-btn {
+  color: #a2a8ac;
+}
+
+.brain-cloud .memory-dialog .clew-ui-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+.memory-origin {
+  width: min(calc(100% - 3rem), 48rem);
+  padding: 10px 16px;
+  border-left: 2px solid var(--line-strong);
+  margin: 12px auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.direct-chat__composer-wrap {
+  position: relative;
+}
+
+.memory-notice {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(34rem, calc(100% - 1rem));
+  z-index: var(--z-sticky);
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-1dp);
+  animation: memory-appear 6.5s ease both;
+}
+
+.memory-notice button {
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.memory-notice small {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+@keyframes memory-appear {
+  0% { opacity: 0; transform: translate(-50%, 4px) scale(0.97); }
+  5%, 88% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, 4px) scale(0.97); }
+}
+
+.knowledge-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .memory-notice {
+    animation: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .memory-page { padding: 16px; }
+  .memory-dialog { padding: 16px; }
+}
+
+@media (max-width: 1023px) {
+  .memory-page { padding-top: 72px; }
+}
+
+@media (max-width: 767px) {
+  .memory-dialog--floating {
+    inset: auto 16px 16px 16px;
+    max-height: 68dvh;
+  }
+}

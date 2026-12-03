@@ -1,0 +1,515 @@
+import { DatabaseSync } from "node:sqlite";
+import { access, mkdir, rm, lstat } from "node:fs/promises";
+import { join, resolve, relative, isAbsolute } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_PROVIDER_REGISTRY, type ModelProvider, type ModelProviderRequest } from "@clew/model-gateway";
+import type { ProviderProfile } from "@clew/capture-contracts";
+import { SqliteStore, defaultDataPaths } from "../store.js";
+import { CaptureService } from "../service.js";
+import { LocalAuth } from "../auth.js";
+import { createApiHandler } from "../http.js";
+import { createKeywordSearchModule } from "../semantic-search/module.js";
+import { SemanticSearchSqliteStore } from "../semantic-search/store.js";
+import type { ResearchGenerationProvider } from "../research.js";
+import { WebsiteAccounts, WebsiteError, type WebsiteAccount } from "./accounts.js";
+import type { WebsiteSecrets } from "./crypto.js";
+import { WEBSITE_MODELS, type WebsiteConfig } from "./config.js";
+import { WebsiteBilling } from "./billing.js";
+import { WebsiteMeter } from "./meter.js";
+import { createHash } from "node:crypto";
+import { WebsiteConnections } from "./connections.js";
+import { websiteModelNetwork } from "./network.js";
+import { createDocumentParserFromEnvironment } from "../document-parser.js";
+import { meterDocumentParser } from "./parser-meter.js";
+
+/** One owner-bound service graph, including every background worker, cache and index. */
+export class WebsiteUserRuntime {
+  readonly requests = new WeakSet<IncomingMessage>();
+  readonly responses = new Set<ServerResponse>();
+  readonly lifetime = new AbortController();
+  private calls = 0;
+  private handlers = 0;
+  private closing = false;
+  private closingPromise?: Promise<void>;
+  private lastAccessedAt = Date.now();
+  private lastAccessSeq = 0;
+  private static nextAccessSeq = 0;
+  constructor(readonly account: WebsiteAccount, readonly root: string, readonly store: SqliteStore,
+    readonly service: CaptureService, readonly searchDatabase: DatabaseSync,
+    readonly handle: ReturnType<typeof createApiHandler>, private readonly accounts: WebsiteAccounts, private readonly connections: WebsiteConnections) {}
+
+  touch(): void {
+    this.lastAccessedAt = Date.now();
+    this.lastAccessSeq = ++WebsiteUserRuntime.nextAccessSeq;
+  }
+
+  get lastAccessTime(): number {
+    return this.lastAccessedAt;
+  }
+
+  get accessOrder(): number {
+    return this.lastAccessSeq;
+  }
+
+  isIdle(): boolean {
+    return !this.closing
+      && this.calls === 0
+      && this.handlers === 0
+      && this.responses.size === 0
+      && this.service.isBackgroundIdle();
+  }
+
+  validateProfile(profile: ProviderProfile): AbortSignal {
+    this.accounts.requireActive(this.account.userId);
+    if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+    if (profile.id.startsWith("unsaved-test:")) return this.lifetime.signal;
+    const current = this.store.getProviderProfile(profile.id);
+    if (!current?.enabled || current.configurationVersion !== profile.configurationVersion) throw new WebsiteError(409, "credential_changed", "模型配置已变更，请重新提交。");
+    const managed = this.connections.get(profile.id);
+    if (managed && this.store.getSetting(profile.id === "website-platform" ? "website_platform_version" : `platform_version:${profile.id}`) !== managed.revision) throw new WebsiteError(409, "credential_changed", "平台连接已变更，请重新选择模型后提交。");
+    this.connections.assertAllowed(profile);
+    return this.lifetime.signal;
+  }
+
+  guard(provider: ModelProvider, profile: ProviderProfile): ModelProvider {
+    const owner = this;
+    const begin = (request: ModelProviderRequest): ModelProviderRequest => {
+      owner.validateProfile({ ...profile, model: request.model });
+      owner.calls += 1;
+      return { ...request, signal: request.signal ? AbortSignal.any([request.signal, owner.lifetime.signal]) : owner.lifetime.signal };
+    };
+    return new Proxy(provider, { get(target, property) {
+      if (["generateGroundedResearch", "agentChat"].includes(String(property)) && typeof Reflect.get(target, property) === "function") return async (...args: any[]) => {
+        const request: ModelProviderRequest = property === "agentChat" ? args[2]?.request ?? { prompt: "", model: args[2]?.model ?? profile.model } : args[0];
+        const input = begin(request);
+        try {
+          return property === "agentChat" ? await Reflect.get(target, property).call(target, args[0], args[1], { ...args[2], request: input, signal: input.signal })
+            : await Reflect.get(target, property).call(target, { ...args[0], ...input });
+        } finally { owner.calls -= 1; }
+      };
+      if (property === "complete") return async (request: ModelProviderRequest) => {
+        const input = begin(request);
+        try { return await target.complete(input); } finally { owner.calls -= 1; }
+      };
+      if (property === "completeStream" && target.completeStream) return async function* (request: ModelProviderRequest) {
+        const input = begin(request);
+        try { yield* target.completeStream!(input); } finally { owner.calls -= 1; }
+      };
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  }
+  async request(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    this.accounts.requireActive(this.account.userId);
+    if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+    this.touch();
+    this.requests.add(request); this.responses.add(response);
+    this.handlers += 1;
+    response.once("close", () => this.responses.delete(response));
+    try { await this.handle(request, response); } finally { this.requests.delete(request); this.handlers -= 1; this.touch(); }
+  }
+  async manage<T>(run: () => Promise<T>): Promise<T> {
+    this.accounts.requireActive(this.account.userId);
+    if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+    this.touch();
+    this.handlers += 1;
+    try { return await run(); } finally { this.handlers -= 1; this.touch(); }
+  }
+  async close(): Promise<void> {
+    this.closingPromise ??= this.drain();
+    return this.closingPromise;
+  }
+  private async drain(): Promise<void> {
+    this.closing = true;
+    this.lifetime.abort();
+    const draining = this.service.shutdown();
+    for (const response of this.responses) response.destroy();
+    for (const session of this.store.listResearchSessions()) {
+      for (const task of this.store.listResearchTasks(session.id)) {
+        if (["queued", "running", "streaming"].includes(task.status)) await this.service.research.stopTask(task.id).catch(() => undefined);
+      }
+    }
+    // Do not close a database underneath an upstream call that is still settling.
+    while (this.calls > 0 || this.handlers > 0) await delay(10);
+    await draining;
+    await this.service.chatGptPlan.shutdown();
+    this.searchDatabase.close(); this.store.close();
+  }
+}
+
+const DEFAULT_MAX_ACTIVE_RUNTIMES = 64;
+const DEFAULT_RUNTIME_IDLE_TTL_MS = 15 * 60_000;
+const DEFAULT_RECOVERY_CONCURRENCY = 4;
+
+function parsePositiveInt(raw: string | undefined): number | undefined {
+  if (!raw?.trim()) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export class WebsiteRuntimes {
+  private readonly runtimes = new Map<string, Promise<WebsiteUserRuntime>>();
+  private readonly loaded = new Map<string, WebsiteUserRuntime>();
+  private readonly closingUsers = new Map<string, Promise<void>>();
+  private readonly inGet = new Map<string, number>();
+  private closing = false;
+  private readonly network = websiteModelNetwork();
+  private readonly maxActiveRuntimes: number;
+  private readonly idleTtlMs: number;
+  private evictionTimer?: NodeJS.Timeout;
+  private activeEviction?: Promise<number>;
+  constructor(private readonly dataRoot: string, private readonly accounts: WebsiteAccounts, private readonly secrets: WebsiteSecrets,
+    private readonly validate: (request: IncomingMessage) => void,
+    private readonly billing: WebsiteBilling, private readonly connections: WebsiteConnections,
+    private readonly options: {
+      researchProvider?: ResearchGenerationProvider;
+      documentParser?: import("../document-parser.js").DocumentParser;
+      autoRunTasks?: boolean;
+      physicalProvider?: (profile: ProviderProfile) => ModelProvider;
+      maxActiveRuntimes?: number;
+      idleTtlMs?: number;
+      evictionIntervalMs?: number;
+    } = {}) {
+    this.maxActiveRuntimes = Math.max(
+      1,
+      Math.floor(options.maxActiveRuntimes ?? parsePositiveInt(process.env.CLEW_MAX_ACTIVE_RUNTIMES) ?? DEFAULT_MAX_ACTIVE_RUNTIMES),
+    );
+    this.idleTtlMs = options.idleTtlMs !== undefined
+      ? Math.max(0, options.idleTtlMs)
+      : (parsePositiveInt(process.env.CLEW_RUNTIME_IDLE_TTL_MS) ?? DEFAULT_RUNTIME_IDLE_TTL_MS);
+    const intervalMs = options.evictionIntervalMs !== undefined
+      ? Math.max(10, options.evictionIntervalMs)
+      : Math.max(10, Math.min(60_000, this.idleTtlMs > 0 ? Math.floor(this.idleTtlMs / 2) : 60_000));
+    this.evictionTimer = setInterval(() => {
+      void this.evictIdle().catch(() => undefined);
+    }, intervalMs);
+    this.evictionTimer.unref?.();
+  }
+  hasRuntime(userId: string): boolean {
+    return this.runtimes.has(userId) || this.loaded.has(userId);
+  }
+  activeRuntimeCount(): number {
+    return this.loaded.size;
+  }
+  directory(account: WebsiteAccount): string {
+    if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(account.dataKey)) throw new Error("Invalid account data key");
+    const parent = resolve(this.dataRoot, "users");
+    const directory = resolve(parent, account.dataKey);
+    const offset = relative(parent, directory);
+    if (!offset || offset.startsWith("..") || isAbsolute(offset)) throw new Error("Invalid account directory");
+    return directory;
+  }
+  async get(userId: string): Promise<WebsiteUserRuntime> {
+    if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+    this.inGet.set(userId, (this.inGet.get(userId) ?? 0) + 1);
+    try {
+      const inFlightClose = this.closingUsers.get(userId);
+      if (inFlightClose) await inFlightClose.catch(() => undefined);
+      if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+      const account = this.accounts.requireActive(userId);
+      let pending = this.runtimes.get(userId);
+      if (!pending) {
+        pending = this.create(account);
+        this.runtimes.set(userId, pending);
+        void pending.catch(() => { if (this.runtimes.get(userId) === pending) this.runtimes.delete(userId); });
+      }
+      const runtime = await pending;
+      await this.syncConnections(runtime);
+      runtime.touch();
+      if (this.loaded.size > this.maxActiveRuntimes) {
+        await this.evictIdle(userId);
+      }
+      return runtime;
+    } finally {
+      const count = (this.inGet.get(userId) ?? 1) - 1;
+      if (count <= 0) this.inGet.delete(userId);
+      else this.inGet.set(userId, count);
+    }
+  }
+  private async create(account: WebsiteAccount): Promise<WebsiteUserRuntime> {
+    const root = this.directory(account);
+    const existing = await lstat(root).catch(() => undefined);
+    if (existing?.isSymbolicLink()) throw new Error("Account directory cannot be a symbolic link");
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const paths = defaultDataPaths(root);
+    const store = new SqliteStore(paths.database, this.secrets.credentials(account.userId));
+    let service: CaptureService | undefined;
+    let searchDatabase: DatabaseSync | undefined;
+    let runtime: WebsiteUserRuntime | undefined;
+    try {
+      await store.init();
+      const owner = store.getSetting("website_owner_id");
+      if (owner && owner !== account.userId) throw new Error("Account database owner mismatch");
+      await store.saveSetting("website_owner_id", account.userId);
+      service = new CaptureService(store, paths.artifacts, undefined, {
+        subscriptionStorage: {
+          load: async channel => {
+            const value = store.getSetting(`subscription:${channel}`);
+            return value ? JSON.parse(this.secrets.credentials(account.userId).open(value, `subscription:${channel}`)) : undefined;
+          },
+          save: async (channel, value) => store.saveSetting(`subscription:${channel}`, this.secrets.credentials(account.userId).seal(JSON.stringify(value), `subscription:${channel}`)),
+        },
+        deferBackgroundRecovery: true,
+        researchProvider: this.options.researchProvider,
+        documentParser: meterDocumentParser(this.options.documentParser ?? createDocumentParserFromEnvironment(), this.billing, account.userId),
+        autoRunResearchTasks: this.options.autoRunTasks,
+        autoRunResearchImports: this.options.autoRunTasks,
+      });
+      searchDatabase = new DatabaseSync(paths.database);
+      searchDatabase.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1000; PRAGMA mmap_size=0");
+      const semanticSearch = createKeywordSearchModule({ reader: store, searchStore: new SemanticSearchSqliteStore(searchDatabase) });
+      const handle = createApiHandler(service, new LocalAuth(store), { semanticSearch,
+        websiteAccess: { validate: this.validate, authorized: request => runtime!.requests.has(request) } });
+      runtime = new WebsiteUserRuntime(account, root, store, service, searchDatabase, handle, this.accounts, this.connections);
+      const meter = new WebsiteMeter(this.billing, account.userId, profile => runtime!.validateProfile(profile), undefined, (profile, model) => ({
+        source: this.connections.get(profile.id) ? "platform" : "personal", prices: this.connections.prices(profile.id, model),
+        authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
+      }), (provider, version) => {
+        this.accounts.requireActive(account.userId);
+        runtime!.lifetime.signal.throwIfAborted();
+        if (store.getExternalServiceCredentialVersion(provider) !== version) throw new WebsiteError(409, "credential_changed", "搜索凭据已变更，请重新提交。");
+        return runtime!.lifetime.signal;
+      });
+      service.setWebsiteModelAccess(id => this.connections.get(id) ? this.connections.key(id) : store.getProviderCredential(id), (profile, context) => meter.search(profile, this.network.fetch, context), {
+        assertEditable: id => this.connections.assertEditable(id), assertAllowed: profile => this.connections.assertAllowed(profile), fetch: this.network.fetch,
+        discovery: profile => { const connection = this.connections.get(profile.id); return connection ? { ok: true, models: connection.enabled ? connection.models.map(item => item.modelId) : [], listSource: "provider" } : undefined; },
+      });
+      service.setProviderTransform((provider, profile) => runtime!.guard(meter.provider(this.options.physicalProvider?.(profile) ?? provider, profile), profile));
+      service.setTokenUsageExternalSource({
+        mode: "website",
+        listPhysicalRequests: () => this.billing.requests({ userId: account.userId }) as import("../token-usage.js").WebsitePhysicalUsageRecord[],
+        listPhysicalRequestsByRefs: (refs) => this.billing.requestsByRefs(account.userId, refs) as import("../token-usage.js").WebsitePhysicalUsageRecord[],
+        getQuota: () => this.billing.view(account.userId),
+      });
+      await this.syncConnections(runtime);
+      if (!this.connections.get("website-platform")) {
+        const profile = store.getProviderProfile("website-platform");
+        if (profile?.enabled) await store.saveProviderProfile({ ...profile, enabled: false, credentialConfigured: false, configurationVersion: profile.configurationVersion + 1 });
+      }
+      const personal = store.getProviderProfile("website-personal");
+      if (personal?.model === "deepseek-v4-flash") {
+        // Upgrade the old default without changing credentials or silently rerouting frozen tasks.
+        await store.saveProviderProfile({ ...personal, model: WEBSITE_MODELS[0],
+          configurationVersion: personal.configurationVersion + 1, updatedAt: new Date().toISOString() });
+      }
+      await service.restoreModelGateway();
+      this.accounts.requireActive(account.userId);
+      if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+      service.resumeBackgroundTasks();
+      this.loaded.set(account.userId, runtime);
+      runtime.touch();
+      return runtime;
+    } catch (error) {
+      if (runtime) await runtime.close();
+      else {
+        await service?.shutdown();
+        await service?.chatGptPlan.shutdown();
+        searchDatabase?.close();
+        store.close();
+      }
+      throw error;
+    }
+  }
+  private async syncConnections(runtime: WebsiteUserRuntime): Promise<void> {
+    let changedAny = false;
+    const activeIds = new Set<string>();
+    for (const connection of this.connections.list()) {
+      activeIds.add(connection.id);
+      const store = runtime.store;
+      const existing = store.getProviderProfile(connection.id);
+      const key = connection.id === "website-platform" ? "website_platform_version" : `platform_version:${connection.id}`;
+      const changed = store.getSetting(key) !== connection.revision;
+      if (existing && !changed && existing.managedBy === "platform" && existing.displayName === connection.displayName) continue;
+      const now = new Date().toISOString();
+      const openModelIds = connection.models.map(item => item.modelId);
+      await store.saveProviderProfile({ id: connection.id, managedBy: "platform", providerId: connection.providerId, displayName: connection.displayName, baseUrl: connection.baseUrl,
+        model: existing?.model && openModelIds.includes(existing.model) ? existing.model : connection.defaultModel,
+        enabledModels: openModelIds,
+        manualModels: [], enabled: connection.enabled, credentialConfigured: connection.credentialConfigured,
+        configurationVersion: (existing?.configurationVersion ?? 0) + (changed ? 1 : 0), createdAt: existing?.createdAt ?? now, updatedAt: now });
+      await store.saveSetting(key, connection.revision);
+      await store.saveSetting("ai_consent", "true"); await store.saveSetting("ai_configured", "true"); changedAny = true;
+    }
+    // Remove deleted platform connections cleanly from user runtime stores.
+    for (const existing of runtime.store.listProviderProfiles()) {
+      if (existing.managedBy === "platform" && !activeIds.has(existing.id)) {
+        await runtime.store.deleteProviderProfile(existing.id);
+        changedAny = true;
+      }
+    }
+    if (changedAny) await runtime.service.restoreModelGateway();
+  }
+  async setPersonalKey(userId: string, apiKey: string): Promise<void> {
+    if (typeof apiKey !== "string" || !apiKey.trim()) throw new WebsiteError(400, "invalid_key", "请填写 API Key。");
+    const runtime = await this.get(userId);
+    await runtime.manage(async () => {
+    const definition = DEFAULT_PROVIDER_REGISTRY.get("deepseek");
+    const existing = runtime.store.getProviderProfile("website-personal");
+    const now = new Date().toISOString();
+    runtime.store.replaceProviderCredential({ id: "website-personal", providerId: "deepseek", displayName: "我的 DeepSeek",
+      baseUrl: definition.defaultBaseUrl, model: WEBSITE_MODELS[0], enabled: true, credentialConfigured: true,
+      enabledModels: [...WEBSITE_MODELS],
+      manualModels: [...WEBSITE_MODELS],
+      configurationVersion: (existing?.configurationVersion ?? 0) + 1, createdAt: existing?.createdAt ?? now, updatedAt: now }, apiKey.trim());
+    await runtime.store.setModelPurposeRoute("chat", "website-personal", WEBSITE_MODELS[0]);
+    await runtime.store.saveSetting("ai_configured", "true");
+    await runtime.store.saveSetting("ai_consent", "true");
+    await runtime.service.restoreModelGateway();
+    });
+  }
+  async hasPendingRecoveryWork(account: WebsiteAccount): Promise<boolean> {
+    const dbPath = defaultDataPaths(this.directory(account)).database;
+    if (!(await access(dbPath).then(() => true, () => false))) return false;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const tables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
+          .map((row) => row.name),
+      );
+      const checks: Array<[string, string]> = [
+        ["research_tasks", "SELECT 1 FROM research_tasks WHERE status IN ('queued', 'running', 'streaming') LIMIT 1"],
+        ["research_import_tasks", "SELECT 1 FROM research_import_tasks WHERE status IN ('queued', 'running') LIMIT 1"],
+        ["research_document_translation_tasks", "SELECT 1 FROM research_document_translation_tasks WHERE status IN ('queued', 'running') LIMIT 1"],
+        ["research_document_marker_tasks", "SELECT 1 FROM research_document_marker_tasks WHERE status IN ('queued', 'running') LIMIT 1"],
+        ["research_document_explanations", "SELECT 1 FROM research_document_explanations WHERE status IN ('queued', 'running') OR json_extract(record_json, '$.expanding.status') IN ('queued', 'running') LIMIT 1"],
+        ["research_term_previews", "SELECT 1 FROM research_term_previews WHERE status IN ('queued', 'running') OR json_extract(record_json, '$.expanding.status') IN ('queued', 'running') LIMIT 1"],
+        ["research_term_marker_tasks", "SELECT 1 FROM research_term_marker_tasks WHERE status IN ('queued', 'running') LIMIT 1"],
+        ["memory_tasks", "SELECT 1 FROM memory_tasks WHERE status IN ('queued', 'running') LIMIT 1"],
+      ];
+      for (const [table, sql] of checks) {
+        if (tables.has(table) && db.prepare(sql).get() !== undefined) return true;
+      }
+      return false;
+    } finally {
+      db.close();
+    }
+  }
+  async recoverPendingAccounts(options: { concurrency?: number } = {}): Promise<number> {
+    if (this.closing) return 0;
+    const activeAccounts = this.accounts.list().filter((account) => account.status === "active");
+    const pendingAccounts: WebsiteAccount[] = [];
+    for (const account of activeAccounts) {
+      if (this.closing) break;
+      if (await this.hasPendingRecoveryWork(account)) {
+        pendingAccounts.push(account);
+      }
+    }
+    if (!pendingAccounts.length || this.closing) return 0;
+    const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_RECOVERY_CONCURRENCY));
+    const workerCount = Math.min(concurrency, pendingAccounts.length);
+    let cursor = 0;
+    let recovered = 0;
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (!this.closing && cursor < pendingAccounts.length) {
+        const account = pendingAccounts[cursor++]!;
+        await this.get(account.userId);
+        recovered += 1;
+      }
+    }));
+    return recovered;
+  }
+  async hasExpiredTrash(account: WebsiteAccount, cutoffIso: string): Promise<boolean> {
+    const loadedRuntime = this.loaded.get(account.userId);
+    if (loadedRuntime) {
+      return loadedRuntime.store.listTrashedResearchSessions().some((session) => Boolean(session.trashedAt && session.trashedAt <= cutoffIso));
+    }
+    const dbPath = defaultDataPaths(this.directory(account)).database;
+    if (!(await access(dbPath).then(() => true, () => false))) return false;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_sessions' LIMIT 1").get();
+      if (!hasTable) return false;
+      const hit = db.prepare(
+        "SELECT 1 FROM research_sessions WHERE json_extract(record_json, '$.trashedAt') IS NOT NULL AND json_extract(record_json, '$.trashedAt') <= ? LIMIT 1",
+      ).get(cutoffIso);
+      return hit !== undefined;
+    } finally {
+      db.close();
+    }
+  }
+  async evictIdle(protectUserId?: string): Promise<number> {
+    while (this.activeEviction) {
+      await this.activeEviction.catch(() => undefined);
+    }
+    if (this.closing) return 0;
+    const task = this.runEviction(protectUserId).finally(() => {
+      if (this.activeEviction === task) this.activeEviction = undefined;
+    });
+    this.activeEviction = task;
+    return task;
+  }
+  private async runEviction(protectUserId?: string): Promise<number> {
+    if (this.closing) return 0;
+    const now = Date.now();
+    const candidates = [...this.loaded.entries()]
+      .filter(([userId, runtime]) => userId !== protectUserId && (this.inGet.get(userId) ?? 0) === 0 && runtime.isIdle());
+    const toEvict = new Set<string>();
+    if (this.idleTtlMs > 0) {
+      for (const [userId, runtime] of candidates) {
+        if (now - runtime.lastAccessTime >= this.idleTtlMs) {
+          toEvict.add(userId);
+        }
+      }
+    }
+    if (this.loaded.size - toEvict.size > this.maxActiveRuntimes) {
+      const remaining = candidates
+        .filter(([userId]) => !toEvict.has(userId))
+        .sort((a, b) => a[1].accessOrder - b[1].accessOrder);
+      let over = this.loaded.size - toEvict.size - this.maxActiveRuntimes;
+      for (const [userId] of remaining) {
+        if (over <= 0) break;
+        toEvict.add(userId);
+        over -= 1;
+      }
+    }
+    let evicted = 0;
+    for (const userId of toEvict) {
+      if (this.closing) break;
+      if ((this.inGet.get(userId) ?? 0) > 0) continue;
+      const runtime = this.loaded.get(userId);
+      if (!runtime?.isIdle()) continue;
+      await this.closeUser(userId);
+      evicted += 1;
+    }
+    return evicted;
+  }
+  async closeUser(userId: string): Promise<void> {
+    const existingClose = this.closingUsers.get(userId);
+    const pending = this.runtimes.get(userId);
+    const loadedRuntime = this.loaded.get(userId);
+    if (!pending && !loadedRuntime) {
+      await existingClose;
+      return;
+    }
+    this.runtimes.delete(userId);
+    this.loaded.delete(userId);
+    const closeTask = (async () => {
+      if (existingClose) await existingClose.catch(() => undefined);
+      const runtime = loadedRuntime ?? await pending!;
+      await runtime.close();
+    })().finally(() => {
+      if (this.closingUsers.get(userId) === closeTask) this.closingUsers.delete(userId);
+    });
+    this.closingUsers.set(userId, closeTask);
+    await closeTask;
+  }
+  async removeUser(account: WebsiteAccount): Promise<void> {
+    await this.closeUser(account.userId);
+    const directory = this.directory(account);
+    const info = await lstat(directory).catch(() => undefined);
+    if (info?.isSymbolicLink()) throw new Error("Refusing to delete a linked account directory");
+    await rm(directory, { recursive: true, force: true });
+  }
+  async close(): Promise<void> {
+    this.closing = true;
+    if (this.evictionTimer) {
+      clearInterval(this.evictionTimer);
+      this.evictionTimer = undefined;
+    }
+    await this.activeEviction?.catch(() => undefined);
+    for (const id of [...this.runtimes.keys()]) await this.closeUser(id);
+    await Promise.allSettled([...this.closingUsers.values()]);
+    await this.network.close();
+  }
+}

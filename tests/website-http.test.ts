@@ -1,0 +1,1695 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import test from "node:test";
+import { createServer } from "node:http";
+import { mkdtemp, rm, readFile, copyFile, mkdir, writeFile } from "node:fs/promises";
+import { backup, DatabaseSync } from "node:sqlite";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createWebsiteServer } from "../apps/api/dist/website/server.js";
+import type { WebsiteConfig } from "../apps/api/dist/website/config.js";
+import {
+  isValidTrustedProxyEntry,
+  matchesTrustedProxy,
+  normalizeClientIp,
+  websiteConfig,
+} from "../apps/api/dist/website/config.js";
+import { money } from "../apps/api/dist/website/billing.js";
+import { listenOnFetchSafePort } from "./test-http-server.js";
+import { researchBodyVersionId } from "@clew/capture-contracts";
+import { CaptureService } from "../apps/api/dist/service.js";
+import { normalizeMineruDocument } from "../apps/api/dist/document-assets.js";
+
+async function websiteHarness(options: Parameters<typeof createWebsiteServer>[1] = {}, configure?: (config: WebsiteConfig) => void) {
+  const root = await mkdtemp(join(tmpdir(), "clew-website-test-"));
+  const reservation = createServer();
+  const port = await listenOnFetchSafePort(reservation);
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const config: WebsiteConfig = { origin, port, host: "127.0.0.1", dataRoot: root, secret: "test-only-website-secret-".repeat(3), production: false, adminEmails: ["admin@example.com"] };
+  configure?.(config);
+  const mail = new Map<string, string>();
+  const app = await createWebsiteServer(config, { autoRunTasks: false, sendOtp: async (email, otp) => { mail.set(email, otp); }, ...options });
+  await new Promise<void>(resolve => app.server.listen(port, "127.0.0.1", resolve));
+  function request(path: string, cookie = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) {
+    return fetch(`${origin}${path}`, { method, headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  }
+  async function identity(response: Response, previousCookie = "") {
+    assert.equal(response.status, 200, await response.clone().text());
+    const cookie = response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ") || previousCookie;
+    assert.ok(cookie);
+    const me = await request("/v1/me", cookie);
+    assert.equal(me.status, 200, await me.clone().text());
+    return { cookie, user: await me.json() as { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: string } };
+  }
+  async function guest(cookie = "") { return identity(await request("/v1/auth/sign-in/anonymous", cookie, "POST", {}), cookie); }
+  async function bind(cookie: string, email: string) {
+    const sent = await request("/v1/auth/email-otp/request-email-change", cookie, "POST", { newEmail: email });
+    assert.equal(sent.status, 200, await sent.clone().text());
+    assert.ok(mail.get(email));
+    return identity(await request("/v1/auth/email-otp/change-email", cookie, "POST", { newEmail: email, otp: mail.get(email) }), cookie);
+  }
+  async function login(email: string, cookie = "") {
+    if (!app.database.prepare('SELECT id FROM "user" WHERE email=?').get(email)) return bind((await guest(cookie)).cookie, email);
+    const sent = await request("/v1/auth/email-otp/send-verification-otp", cookie, "POST", { email, type: "sign-in" });
+    assert.equal(sent.status, 200, await sent.clone().text());
+    assert.ok(mail.get(email));
+    return identity(await request("/v1/auth/sign-in/email-otp", cookie, "POST", { email, otp: mail.get(email) }), cookie);
+  }
+  return { ...app, root, origin, config, request, guest, bind, login, mail, async dispose() { await app.close(); await rm(root, { recursive: true, force: true }); } };
+}
+
+test("Codex HTTP authorization is isolated by account and login session; cancellation and sign-out reject late callbacks", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  const alice = await h.login("codex-alice@example.com"), bob = await h.guest(), sameOwner = await h.login("codex-alice@example.com");
+  assert.equal(sameOwner.user.id, alice.user.id);
+  const start = await h.request("/v1/chatgpt-codex/authorization", alice.cookie, "POST", {});
+  assert.equal(start.status, 200);
+  const flow = await start.json() as { transactionId: string; authorizationUrl: string };
+  const state = new URL(flow.authorizationUrl).searchParams.get("state")!;
+  const callbackUrl = `http://localhost:1455/auth/callback?${new URLSearchParams({ code: "not-a-real-code", state })}`;
+  for (const cookie of [bob.cookie, sameOwner.cookie]) {
+    const result = await h.request("/v1/chatgpt-codex/authorization/complete", cookie, "POST", { transactionId: flow.transactionId, callbackUrl });
+    assert.equal(result.status, 400);
+    assert.equal((await h.request("/v1/chatgpt-codex/authorization", cookie, "DELETE")).status, cookie === sameOwner.cookie ? 400 : 200);
+  }
+  assert.equal((await (await h.request("/v1/chatgpt-codex/connection", alice.cookie)).json() as any).status, "connecting");
+  assert.equal((await (await h.request("/v1/chatgpt-plan/connection", alice.cookie)).json() as any).configured, false);
+  await h.request("/v1/chatgpt-codex/authorization", alice.cookie, "DELETE");
+  assert.equal((await h.request("/v1/chatgpt-codex/authorization/complete", alice.cookie, "POST", { transactionId: flow.transactionId, callbackUrl })).status, 400);
+  const second = await (await h.request("/v1/chatgpt-codex/authorization", alice.cookie, "POST", {})).json() as any;
+  await h.request("/v1/auth/sign-out", alice.cookie, "POST", {});
+  assert.equal((await h.request("/v1/chatgpt-codex/authorization/complete", alice.cookie, "POST", { transactionId: second.transactionId, callbackUrl })).status, 401);
+  assert.notEqual((await (await h.request("/v1/chatgpt-codex/connection", sameOwner.cookie)).json() as any).status, "connecting");
+});
+
+test("document images require the owning account and snapshot, and recover from trash without changing their bytes", async t => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII=", "base64");
+  const h = await websiteHarness({ documentParser: { providerId: "mineru-local", async parse() {
+    return { ...await normalizeMineruDocument({ pages: [{ blocks: [{ type: "text", content: "Before" }, { type: "image", content: [{ type: "image_body", image_path: "assets/image.png" }, { type: "image_caption", content: "Caption" }] }, { type: "text", content: "After" }] }] }, "application/pdf", async () => png), parser: { provider: "mineru-local", adapterVersion: 3 } };
+  } } }); t.after(() => h.dispose());
+  const alice = await h.guest(), bob = await h.guest(), runtime = await h.runtimes.get(alice.user.id);
+  const document = await runtime.service.documents.create({ fileName: "test.pdf", mimeType: "application/pdf", bytes: Buffer.from("%PDF-test"), translationMode: "none", idempotencyKey: randomUUID() });
+  await runtime.service.researchImports.processTask(document.document.importTaskId);
+  const snapshot = runtime.store.getResearchContentSnapshot(runtime.store.getResearchAttachment(document.document.attachmentId)!.contentSnapshotId!)!;
+  const path = `/v1/research-sessions/${snapshot.sessionId}/content/${snapshot.id}/resources/${snapshot.resources![0].id}`;
+  assert.deepEqual(Buffer.from(await (await h.request(path, alice.cookie)).arrayBuffer()), png);
+  assert.equal((await h.request(path, bob.cookie)).status, 404);
+  await runtime.store.trashResearchSession(snapshot.sessionId, new Date().toISOString());
+  assert.equal((await h.request(path, alice.cookie)).status, 404);
+  await runtime.store.restoreResearchSession(snapshot.sessionId);
+  assert.deepEqual(Buffer.from(await (await h.request(path, alice.cookie)).arrayBuffer()), png);
+  const audit = h.billing.requests({ userId: alice.user.id }) as any[];
+  assert.ok(audit.some(event => event.purpose === "document_parsing" && event.status === "completed" && event.amountBasis === "local_compute"));
+});
+
+test("document continuation API isolates owners, preserves confirmed work and reuses one new generation", async t => {
+  const h = await websiteHarness({}, config => { config.platform = { apiKey: "synthetic-translation-key", model: "deepseek-flash", prices: { input: 1, cachedInput: 0, output: 1, search: 0 } }; });
+  t.after(() => h.dispose());
+  const alice = await h.guest(), bob = await h.guest(), runtime = await h.runtimes.get(alice.user.id);
+  const created = await runtime.service.documents.create({ fileName: "continuation.txt", mimeType: "text/plain", bytes: Buffer.from("Heading\n\nAlpha 12"), translationMode: "none", idempotencyKey: randomUUID() });
+  await runtime.service.researchImports.processTask(created.document.importTaskId);
+  const source = runtime.store.getResearchContentSnapshot(runtime.store.getResearchAttachment(created.document.attachmentId)!.contentSnapshotId!)!;
+  await runtime.service.documents.handleImportCompleted(source);
+  const initial = await runtime.service.documents.startTranslation(created.document.id);
+  const old = { ...initial, status: "failed" as const, retryable: true, promptVersion: "document-translation-zh-v4.2",
+    completedBlockIds: [source.blocks[0].id], translatedBlocks: [{ ...source.blocks[0], text: "已确认的标题" }], progress: { completedBlocks: 1, totalBlocks: source.blocks.length } };
+  await runtime.store.saveResearchDocumentTranslationTask(old);
+  const path = `/v1/document-sessions/${created.document.id}/translation`, body = { continueFromTaskId: old.id }, headers = { "Idempotency-Key": "continue-confirmed-work" };
+  assert.equal((await h.request(path, bob.cookie, "POST", body, headers)).status, 404);
+  assert.equal((await h.request(path, alice.cookie, "POST", { ...body, retranslate: true }, headers)).status, 400);
+  const response = await h.request(path, alice.cookie, "POST", body, headers);
+  assert.equal(response.status, 202); const accepted = await response.json() as any;
+  assert.deepEqual(accepted.model, old.model); assert.deepEqual(accepted.translatedBlocks, old.translatedBlocks);
+  assert.equal(accepted.continuedFromTaskId, old.id); assert.equal(accepted.generation, old.generation + 1);
+  const repeated = await (await h.request(path, alice.cookie, "POST", body, headers)).json() as any;
+  assert.equal(repeated.id, accepted.id);
+  assert.equal((await h.request(path, alice.cookie, "POST", { continueFromTaskId: "foreign-task" }, headers)).status, 409);
+  assert.equal(runtime.store.getResearchDocumentTranslationTask(old.id)?.promptVersion, "document-translation-zh-v4.2");
+});
+
+test("platform connections expose selectable models without keys and cannot be edited through personal endpoints", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  const admin = await h.login("admin@example.com"), alice = await h.guest(), bob = await h.guest();
+  const input = { providerId: "openai", displayName: "Shared OpenAI", enabled: true, defaultModel: "gpt-4.1-mini", models: [{ modelId: "gpt-4.1-mini", prices: { input: "0.4", cachedInput: "0.1", output: "1.6", search: "0", currency: "USD", cnyPerUnit: "7" } }], apiKey: "synthetic-platform-openai" };
+  assert.equal((await h.request("/v1/admin/model-connections", alice.cookie, "POST", input)).status, 403);
+  const response = await h.request("/v1/admin/model-connections", admin.cookie, "POST", input);
+  assert.equal(response.status, 200, await response.clone().text()); const connection = await response.json() as any;
+  const runtime = await h.runtimes.get(alice.user.id);
+  assert.equal(runtime.store.getProviderCredential(connection.id), undefined);
+  const listed = await (await h.request("/v1/provider-profiles", alice.cookie)).text(); assert.ok(listed.includes(connection.id)); assert.equal(listed.includes(input.apiKey), false);
+  assert.equal((await h.request(`/v1/provider-profiles/${connection.id}`, alice.cookie, "DELETE")).status, 403);
+  assert.equal((await h.request(`/v1/provider-profiles/${connection.id}/credential`, alice.cookie)).status, 404);
+  const personal = await h.request("/v1/provider-profiles", alice.cookie, "POST", { providerId: "openai", displayName: "Personal", model: "gpt-4.1-mini", apiKey: "synthetic-personal", activate: true });
+  assert.equal(personal.status, 201, await personal.clone().text()); const owned = await personal.json() as any;
+  assert.equal((await (await h.request("/v1/provider-profiles", bob.cookie)).text()).includes(owned.id), false);
+  assert.equal((await h.request(`/v1/provider-profiles/${owned.id}/credential`, alice.cookie)).status, 404);
+});
+
+test("website model configuration uses the official Flash id and accepts the previous default", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-website-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { CLEW_WEBSITE_DATA_DIR: root, CLEW_WEBSITE_SECRET: "synthetic-config-secret-".repeat(3),
+    CLEW_PLATFORM_API_KEY: "synthetic-config-key", CLEW_PLATFORM_PRICES_CNY: JSON.stringify({ input: 1, cachedInput: 1, output: 1, search: 0.01 }) };
+  for (const model of [undefined, "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]) {
+    const config = await websiteConfig({ ...env, CLEW_PLATFORM_MODEL: model });
+    assert.equal(config.platform?.model, model === "deepseek-v4-pro" ? model : "deepseek-flash");
+  }
+  await assert.rejects(websiteConfig({ ...env, CLEW_PLATFORM_MODEL: "unsupported-model" }), /supported official DeepSeek model/);
+});
+
+test("website data and its development secret are anchored to the application, independent of the shell directory", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-website-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = await websiteConfig({}, root);
+  assert.equal(first.dataRoot, join(root, ".clew-website-data", "development"));
+  assert.equal((await websiteConfig({}, root)).secret, first.secret);
+  assert.equal((await websiteConfig({ CLEW_WEBSITE_DATA_DIR: "custom-data" }, root)).dataRoot, join(root, "custom-data"));
+  const absolute = join(root, "explicit-data");
+  assert.equal((await websiteConfig({ CLEW_WEBSITE_DATA_DIR: absolute }, join(root, "another-workspace"))).dataRoot, absolute);
+});
+
+test("two website databases on the same browser host keep their accounts and cookies independent, even with the same secret", async t => {
+  const a = await websiteHarness(), b = await websiteHarness();
+  t.after(async () => { await a.dispose(); await b.dispose(); });
+  const alice = await a.login("alice@example.com");
+  const created = await a.request("/v1/research-sessions", alice.cookie, "POST", { title: "keep Alice's history" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(created.status, 201);
+  const session = await created.json() as { id: string };
+  const bob = await b.guest(alice.cookie);
+  const name = (cookie: string) => cookie.slice(0, cookie.indexOf("="));
+  assert.notEqual(name(alice.cookie), name(bob.cookie));
+  const browserCookies = `${alice.cookie}; ${bob.cookie}`;
+  assert.equal((await (await a.request("/v1/me", browserCookies)).json() as { id: string }).id, alice.user.id);
+  assert.equal((await (await b.request("/v1/me", browserCookies)).json() as { id: string }).id, bob.user.id);
+  assert.equal((await a.request(`/v1/research-sessions/${session.id}`, browserCookies)).status, 200);
+  assert.equal((await b.request(`/v1/research-sessions/${session.id}`, browserCookies)).status, 404);
+  const logout = await b.request("/v1/auth/sign-out", browserCookies, "POST", {});
+  assert.equal(logout.status, 200);
+  assert.ok(logout.headers.getSetCookie().every(cookie => !cookie.startsWith(`${name(alice.cookie)}=`)));
+  assert.equal((await a.request("/v1/me", alice.cookie)).status, 200);
+});
+
+test("a website restart on another port keeps the same namespaced browser identity", async t => {
+  const h = await websiteHarness();
+  let restarted: Awaited<ReturnType<typeof createWebsiteServer>> | undefined;
+  t.after(async () => { await restarted?.close(); await h.dispose(); });
+  const alice = await h.login("restart-cookie@example.com");
+  const reservation = createServer();
+  const port = await listenOnFetchSafePort(reservation);
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  await h.close();
+  const origin = `http://127.0.0.1:${port}`;
+  restarted = await createWebsiteServer({ ...h.config, port, origin }, { autoRunTasks: false });
+  await new Promise<void>(resolve => restarted!.server.listen(port, "127.0.0.1", resolve));
+  const me = await fetch(`${origin}/v1/me`, { headers: { Cookie: alice.cookie } });
+  assert.equal(me.status, 200);
+  assert.equal((await me.json() as { id: string }).id, alice.user.id);
+  assert.equal(restarted.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, 1);
+});
+
+function legacyCookie(cookie: string): string {
+  return cookie.replace(/clew-[a-f0-9-]+\.session_token=/, "better-auth.session_token=");
+}
+
+test("valid legacy guest and email cookies migrate without changing accounts or rewriting the shared cookie", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  for (const account of [await h.guest(), await h.login("existing@example.com")]) {
+    const oldCookie = legacyCookie(account.cookie);
+    assert.notEqual(oldCookie, account.cookie);
+    const me = await h.request("/v1/me", oldCookie);
+    assert.equal(me.status, 200);
+    assert.equal((await me.json() as { id: string }).id, account.user.id);
+    const migrated = me.headers.getSetCookie();
+    assert.equal(migrated.length, 1);
+    assert.ok(migrated[0].startsWith(account.cookie + ";"));
+    assert.match(migrated[0], /HttpOnly; SameSite=Lax; Max-Age=\d+/);
+    assert.equal((await h.request("/v1/me", migrated[0].split(";")[0])).status, 200);
+  }
+  assert.equal(h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, 2);
+});
+
+test("legacy migration rejects foreign or forged cookies and never overrides an explicit scoped identity", async t => {
+  const a = await websiteHarness(), b = await websiteHarness();
+  t.after(async () => { await a.dispose(); await b.dispose(); });
+  const first = await a.guest(), second = await a.guest();
+  const legacy = legacyCookie(first.cookie);
+  assert.equal((await b.request("/v1/me", legacy)).status, 401, "a valid signature alone cannot select a different database's user");
+  assert.equal((await a.request("/v1/me", legacy + "tampered")).status, 401);
+  const scoped = `${second.cookie}; ${legacy}`;
+  assert.equal((await (await a.request("/v1/me", scoped)).json() as { id: string }).id, second.user.id);
+  assert.equal((await a.request("/v1/me", `${second.cookie}tampered; ${legacy}`)).status, 401);
+  const logout = await a.request("/v1/auth/sign-out", legacy, "POST", {});
+  assert.equal(logout.status, 200);
+  const sessionCookies = logout.headers.getSetCookie().filter(cookie => cookie.includes(".session_token="));
+  assert.equal(sessionCookies.length, 1, "logout must replace the cookie emitted by migration");
+  assert.match(sessionCookies[0], /Max-Age=0/i);
+  assert.equal((await a.request("/v1/me", legacy)).status, 401, "logout must not resurrect the legacy session");
+  assert.equal((await a.request("/v1/me", first.cookie)).status, 401);
+  assert.equal((await a.request("/v1/me", second.cookie)).status, 200);
+});
+
+test("website guest sessions enforce identity, origin, admin access and owner-bound content", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  assert.equal((await h.request("/v1/research-sessions")).status, 401);
+  assert.equal((await h.request("/v1/session", "", "POST", {})).status, 401);
+  const a = await h.guest(), b = await h.guest();
+  assert.equal(a.user.guest, true);
+  assert.equal(a.user.email, null);
+  assert.notEqual(a.user.id, b.user.id);
+  assert.equal((await h.guest(a.cookie)).user.id, a.user.id);
+  assert.equal(a.user.role, "user");
+  assert.equal((await h.request("/v1/admin/accounts", a.cookie)).status, 403);
+  assert.equal((await h.request("/v1/research-sessions", a.cookie, "POST", {}, { Origin: "https://evil.example" })).status, 403);
+  const created = await h.request("/v1/research-sessions", a.cookie, "POST", { title: "Alice private material" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(created.status, 201, await created.clone().text());
+  const session = await created.json() as { id: string };
+  assert.equal((await h.request(`/v1/research-sessions/${session.id}`, a.cookie)).status, 200);
+  for (const [method, path] of [["GET", `/v1/research-sessions/${session.id}`], ["GET", `/v1/research-nodes/${session.id}`], ["DELETE", `/v1/research-sessions/${session.id}`]]) {
+    assert.equal((await h.request(path, b.cookie, method)).status, 404);
+  }
+  assert.deepEqual(await (await h.request("/v1/research-sessions", b.cookie)).json(), []);
+  const runtime = await h.runtimes.get(a.user.id);
+  await runtime.store.saveSetting("website-isolation-sentinel", "alice-only");
+  assert.equal((await h.runtimes.get(b.user.id)).store.getSetting("website-isolation-sentinel"), undefined);
+  const key = "test-only-personal-key-do-not-log";
+  assert.equal((await h.request("/v1/account/provider", a.cookie, "PUT", { apiKey: key })).status, 200);
+  assert.equal(runtime.store.getProviderCredential("website-personal"), key);
+  const profile = runtime.store.getProviderProfile("website-personal")!;
+  assert.equal(profile.model, "deepseek-flash");
+  const catalog = await (await h.request("/v1/model-catalog", a.cookie)).json() as { connections: { connectionId: string; models: { modelId: string }[] }[] };
+  const models = catalog.connections.find(connection => connection.connectionId === profile.id)!.models.map(model => model.modelId);
+  assert.deepEqual(models, ["deepseek-flash", "deepseek-v4-pro"]);
+  for (const model of models) assert.doesNotThrow(() => runtime.validateProfile({ ...profile, model }));
+  assert.doesNotThrow(() => runtime.validateProfile({ ...profile, model: "another-personal-model" }), "personal models are no longer blocked by the website-only DeepSeek whitelist");
+  assert.equal((await readFile(join(runtime.root, "clew.sqlite"))).includes(key), false);
+  for (const path of ["/v1/provider-profiles/website-personal/credential", "/v1/auth/email-otp/get-verification-otp"]) {
+    assert.equal((await h.request(path, a.cookie)).status, 404);
+  }
+  assert.equal((await h.request("/v1/chatgpt-plan/connection", a.cookie)).status, 200);
+  assert.equal((await h.request("/v1/chatgpt-codex/connection", a.cookie)).status, 200);
+  assert.equal((await h.request("/v1/auth/sign-out", a.cookie, "POST", {})).status, 200);
+  assert.equal((await h.request("/v1/me", a.cookie)).status, 401);
+  assert.equal((await h.request("/v1/me", b.cookie)).status, 200);
+  assert.equal((await h.request("/v1/me", b.cookie, "GET", undefined, { "X-Clew-User": a.user.id })).status, 401);
+  const admin = await h.login("admin@example.com");
+  assert.equal(admin.user.role, "admin");
+  assert.equal((await h.request("/v1/admin/accounts", admin.cookie, "PUT", { userId: b.user.id, disabled: true })).status, 200);
+  assert.equal((await h.request("/v1/me", b.cookie)).status, 401);
+});
+
+test("opening an existing personal connection upgrades the old Flash default without replacing its key", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  const visitor = await h.guest();
+  await h.runtimes.setPersonalKey(visitor.user.id, "synthetic-legacy-personal-key");
+  const runtime = await h.runtimes.get(visitor.user.id);
+  const previous = { ...runtime.store.getProviderProfile("website-personal")!, model: "deepseek-v4-flash" };
+  await runtime.store.saveProviderProfile(previous);
+  await h.runtimes.closeUser(visitor.user.id);
+  const restored = await h.runtimes.get(visitor.user.id);
+  const profile = restored.store.getProviderProfile("website-personal")!;
+  assert.equal(profile.model, "deepseek-flash");
+  assert.equal(profile.configurationVersion, previous.configurationVersion + 1);
+  assert.equal(restored.store.getProviderCredential(profile.id), "synthetic-legacy-personal-key");
+  assert.doesNotThrow(() => restored.validateProfile(profile));
+  assert.throws(() => restored.validateProfile(previous), /模型配置已变更/);
+  await h.runtimes.closeUser(visitor.user.id);
+  assert.equal((await h.runtimes.get(visitor.user.id)).store.getProviderProfile("website-personal")?.configurationVersion, profile.configurationVersion);
+});
+
+test("guests work without SMTP; optional email actions report unavailable and never fake delivery", async t => {
+  const h = await websiteHarness({ sendOtp: undefined }); t.after(() => h.dispose());
+  const production = await websiteConfig({ NODE_ENV: "production", CLEW_PUBLIC_ORIGIN: "https://clew.example.com", CLEW_WEBSITE_DATA_DIR: h.root, CLEW_WEBSITE_SECRET: h.config.secret });
+  assert.equal(production.smtp, undefined);
+  const response = await h.request("/v1/auth/sign-in/anonymous", "", "POST", { id: "chosen-owner", email: "admin@example.com", role: "admin" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { success: true });
+  assert.ok(response.headers.getSetCookie().some(cookie => /HttpOnly/i.test(cookie)));
+  const cookie = response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+  const visitor = await h.guest(cookie);
+  assert.equal(visitor.user.emailAvailable, false);
+  assert.equal(visitor.user.role, "user");
+  assert.notEqual(visitor.user.id, "chosen-owner");
+  assert.equal(h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, 1);
+  for (const [path, body] of [["/v1/auth/email-otp/request-email-change", { newEmail: "test@qq.com" }], ["/v1/auth/email-otp/send-verification-otp", { email: "test@qq.com", type: "sign-in" }]] as const) {
+    const result = await h.request(path, cookie, "POST", body);
+    assert.equal(result.status, 503);
+    assert.equal((await result.json() as { error: { code: string } }).error.code, "email_unavailable");
+  }
+  await assert.rejects(readFile(join(h.root, "development-mail")), { code: "ENOENT" });
+  assert.equal((await h.request("/v1/auth/sign-in/anonymous", "", "POST", {}, { Origin: "https://evil.example" })).status, 403);
+  assert.equal((await h.request("/v1/me", cookie, "DELETE", { confirmation: "删除" })).status, 200);
+  assert.equal((await h.request("/v1/me", cookie)).status, 401);
+});
+
+test("binding preserves guest data, key and balance; another browser recovers the same owner without merging", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+  const visitor = await h.guest(), other = await h.guest();
+  const created = await h.request("/v1/research-sessions", visitor.cookie, "POST", { title: "visitor history" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(created.status, 201);
+  const chat = await created.json() as { id: string };
+  const runtime = await h.runtimes.get(visitor.user.id);
+  await h.runtimes.setPersonalKey(visitor.user.id, "synthetic-bound-key");
+  const call = h.billing.admit(visitor.user.id, "platform", "chat", money(0.25)); h.billing.settle(call, money(0.25));
+  const before = h.billing.view(visitor.user.id);
+  const sent = await h.request("/v1/auth/email-otp/request-email-change", visitor.cookie, "POST", { newEmail: "admin@example.com" });
+  assert.equal(sent.status, 200);
+  assert.equal((await h.request("/v1/admin/accounts", visitor.cookie)).status, 403, "unverified mailbox never grants administration");
+  const otp = h.mail.get("admin@example.com");
+  assert.equal((await h.request("/v1/auth/email-otp/change-email", other.cookie, "POST", { newEmail: "admin@example.com", otp })).status, 400, "binding OTP belongs to the requesting visitor");
+  const bound = await h.request("/v1/auth/email-otp/change-email", visitor.cookie, "POST", { newEmail: "admin@example.com", otp });
+  assert.equal(bound.status, 200, await bound.clone().text());
+  const me = await (await h.request("/v1/me", visitor.cookie)).json() as { id: string; guest: boolean; role: string };
+  assert.equal(me.id, visitor.user.id); assert.equal(me.guest, false); assert.equal(me.role, "admin");
+  assert.equal((await h.runtimes.get(me.id)).root, runtime.root);
+  assert.deepEqual(h.billing.view(me.id), before);
+  assert.equal((await h.request(`/v1/research-sessions/${chat.id}`, visitor.cookie)).status, 200);
+  assert.equal((await h.request(`/v1/research-sessions/${chat.id}`, other.cookie)).status, 404);
+  assert.equal((await h.request("/v1/auth/email-otp/request-email-change", visitor.cookie, "POST", { newEmail: "new@example.com" })).status, 409);
+  assert.equal((await h.request("/v1/auth/email-otp/request-email-change", other.cookie, "POST", { newEmail: "admin@example.com" })).status, 409);
+  const restored = await h.login("admin@example.com", other.cookie);
+  assert.equal(restored.user.id, visitor.user.id);
+  assert.equal((await h.request("/v1/me", other.cookie)).status, 401);
+  assert.equal((await h.request(`/v1/research-sessions/${chat.id}`, restored.cookie)).status, 200);
+  assert.equal((await h.runtimes.get(restored.user.id)).store.getProviderCredential("website-personal"), "synthetic-bound-key");
+  assert.deepEqual(h.billing.view(restored.user.id), before);
+  assert.equal(h.accounts.get(other.user.id)?.status, "active", "switching identity does not silently delete visitor data");
+});
+
+test("SMTP delivery failures return an error and leave visitor access intact", async t => {
+  const h = await websiteHarness({ sendOtp: async email => { if (email === "delivery@example.com") throw new Error("synthetic-delivery-failure"); } }); t.after(() => h.dispose());
+  const visitor = await h.guest(), other = await h.guest();
+  const [sent, successful] = await Promise.all([
+    h.request("/v1/auth/email-otp/request-email-change", visitor.cookie, "POST", { newEmail: "delivery@example.com" }),
+    h.request("/v1/auth/email-otp/request-email-change", other.cookie, "POST", { newEmail: "delivered@example.com" }),
+  ]);
+  assert.equal(sent.status, 503);
+  assert.equal(successful.status, 200, "another visitor's successful delivery is independent");
+  assert.equal((await sent.text()).includes("synthetic-delivery-failure"), false);
+  assert.equal((await h.request("/v1/me", visitor.cookie)).status, 200);
+});
+
+test("deleting an account removes files, sessions and credentials; new visits have a separate identity", async t => {
+  const h = await websiteHarness(); t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+  const a = await h.login("deletion@example.com");
+  assert.equal(h.billing.view(a.user.id).grantedCny, 1);
+  await h.request("/v1/account/provider", a.cookie, "PUT", { apiKey: "test-key" });
+  const runtime = await h.runtimes.get(a.user.id);
+  const root = runtime.root;
+  assert.equal((await h.request("/v1/me", a.cookie, "DELETE", { confirmation: "wrong@example.com" })).status, 400);
+  assert.equal((await h.request("/v1/me", a.cookie, "DELETE", { confirmation: a.user.email })).status, 200);
+  await assert.rejects(readFile(join(root, "clew.sqlite")), { code: "ENOENT" });
+  assert.equal((await h.request("/v1/me", a.cookie)).status, 401);
+  const again = await h.login(a.user.email!);
+  assert.notEqual(again.user.id, a.user.id);
+  assert.equal(h.billing.view(again.user.id).grantedCny, 1);
+  assert.equal(h.database.prepare('SELECT COUNT(*) AS total FROM "user" WHERE id=?').get(a.user.id)?.total, 0);
+  assert.ok((await readFile(join(h.root, "privacy", "deletions.jsonl"), "utf8")).includes(a.user.id));
+});
+
+test("official model requests, background purposes and imports use only the authenticated user's runtime", async t => {
+  const paid: string[] = [];
+  const h = await websiteHarness({ physicalProvider: profile => ({ name: "deepseek", defaultModel: profile.model,
+    async complete() { throw new Error("test expects stream"); },
+    async *completeStream(request) { assert.equal(request.model, "deepseek-flash"); paid.push(profile.id); yield { type: "delta", text: "owner-private-output" }; yield { type: "done", model: request.model, usage: { inputTokens: 1, outputTokens: 1 } }; },
+  }) }, config => { config.platform = { apiKey: "test-platform-key", model: "deepseek-flash", prices: { input: 1, cachedInput: 1, output: 1, search: 0.01 } }; });
+  t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+  const a = await h.login("owner@example.com"), b = await h.login("other@example.com");
+  const result = await h.request("/v1/research-sessions/first-turn", a.cookie, "POST", { content: "isolation sentinel", webSearchMode: "off" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(result.status, 201, await result.clone().text());
+  const accepted = await result.json() as { session: { id: string }; task: { id: string } };
+  const runtime = await h.runtimes.get(a.user.id);
+  await runtime.service.research.processTask(accepted.task.id);
+  assert.equal(runtime.store.getResearchTask(accepted.task.id)?.status, "completed");
+  assert.ok(paid.includes("website-platform"));
+  await h.runtimes.get(b.user.id);
+  for (const path of [`/v1/research-tasks/${accepted.task.id}`, `/v1/research-tasks/${accepted.task.id}/events`]) assert.equal((await h.request(path, b.cookie)).status, 404);
+  const upload = await fetch(`${h.origin}/v1/research-sessions/${accepted.session.id}/imports`, { method: "POST", headers: { Cookie: a.cookie, Origin: h.origin, "Content-Type": "text/plain", "X-File-Name": "private.txt", "Idempotency-Key": randomUUID() }, body: "Private attachment body" });
+  assert.equal(upload.status, 202, await upload.clone().text());
+  const imported = await upload.json() as { task: { id: string } };
+  await runtime.service.researchImports.processTask(imported.task.id);
+  const task = runtime.store.getResearchImportTask(imported.task.id)!;
+  assert.equal(task.status, "completed");
+  assert.equal((await h.request(`/v1/research-sessions/${accepted.session.id}/imports/${task.id}`, b.cookie)).status, 404);
+  const ownSearch = await h.request("/v1/semantic-search/search", a.cookie, "POST", { query: "sentinel" });
+  const otherSearch = await h.request("/v1/semantic-search/search", b.cookie, "POST", { query: "sentinel" });
+  assert.equal(ownSearch.status, 200, await ownSearch.clone().text());
+  assert.ok((await ownSearch.text()).includes(accepted.session.id));
+  assert.equal((await otherSearch.text()).includes(accepted.session.id), false);
+  assert.equal(h.billing.view(b.user.id).spentCny, 0);
+  assert.equal(runtime.store.getProviderCredential("website-platform"), undefined, "platform key never copied to user storage");
+});
+
+test("disabling an account aborts its live model and event stream before closing the content database", async t => {
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let cancelled = false;
+  const h = await websiteHarness({ physicalProvider: profile => ({ name: "deepseek", defaultModel: profile.model,
+    async complete() { throw new Error("Expected stream"); },
+    async *completeStream(request) {
+      entered();
+      yield { type: "delta", text: "partial" };
+      await new Promise<void>(resolve => { if (request.signal?.aborted) resolve(); else request.signal?.addEventListener("abort", () => resolve(), { once: true }); });
+      cancelled = true;
+      request.signal?.throwIfAborted();
+    },
+  }) }, config => { config.platform = { apiKey: "synthetic-key", model: "deepseek-flash", prices: { input: 1, cachedInput: 1, output: 1, search: 0.01 } }; });
+  t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+  const admin = await h.login("admin@example.com"), user = await h.login("running@example.com");
+  const response = await h.request("/v1/research-sessions/first-turn", user.cookie, "POST", { content: "keep running", webSearchMode: "off" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(response.status, 201);
+  const turn = await response.json() as { task: { id: string } };
+  const runtime = await h.runtimes.get(user.user.id);
+  const processing = runtime.service.research.processTask(turn.task.id);
+  await started;
+  const stream = await h.request(`/v1/research-tasks/${turn.task.id}/events`, user.cookie);
+  assert.equal(stream.status, 200);
+  const reader = stream.body!.getReader();
+  await reader.read();
+  assert.equal((await h.request("/v1/admin/accounts", admin.cookie, "PUT", { userId: user.user.id, disabled: true })).status, 200);
+  await processing;
+  assert.equal(cancelled, true);
+  assert.equal(h.billing.view(user.user.id).reconciliationPending, true);
+  assert.equal((await h.request("/v1/me", user.cookie)).status, 401);
+  await reader.cancel().catch(() => undefined);
+});
+
+test("restart recovers queued work only after owner credentials and metering are ready", async t => {
+  let calls = 0;
+  const physicalProvider: NonNullable<Parameters<typeof createWebsiteServer>[1]>["physicalProvider"] = profile => ({
+    name: "deepseek", defaultModel: profile.model,
+    async complete() { throw new Error("Expected stream"); },
+    async *completeStream(request) {
+      calls += 1;
+      yield { type: "delta", text: "Recovered private answer" };
+      yield { type: "done", model: request.model, usage: { inputTokens: 2, outputTokens: 3 } };
+    },
+  });
+  const h = await websiteHarness({ physicalProvider }, config => { config.platform = {
+    apiKey: "synthetic-recovery-key", model: "deepseek-flash", prices: { input: 1, cachedInput: 1, output: 1, search: 0.01 },
+  }; });
+  let reopened: Awaited<ReturnType<typeof createWebsiteServer>> | undefined;
+  t.after(async () => { await reopened?.close(); await h.dispose(); });
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+  const a = await h.login("restart@example.com");
+  const response = await h.request("/v1/research-sessions/first-turn", a.cookie, "POST", { content: "queued before restart", webSearchMode: "off" }, { "Idempotency-Key": randomUUID() });
+  assert.equal(response.status, 201);
+  const accepted = await response.json() as { task: { id: string } };
+  const runtime = await h.runtimes.get(a.user.id);
+  assert.equal(runtime.store.getResearchTask(accepted.task.id)?.status, "queued");
+  const file = join(runtime.root, "clew.sqlite");
+  const snapshot = join(h.root, "queued.sqlite");
+  const reader = new DatabaseSync(file, { readOnly: true });
+  try { await backup(reader, snapshot); } finally { reader.close(); }
+  await h.close();
+  // Restore a consistent pre-shutdown queued state to simulate an interrupted process.
+  await copyFile(snapshot, file); await rm(snapshot);
+  const originalRestore = CaptureService.prototype.restoreModelGateway;
+  CaptureService.prototype.restoreModelGateway = async function () { await nextTurn(); return originalRestore.call(this); };
+  try { reopened = await createWebsiteServer(h.config, { physicalProvider }); }
+  finally { CaptureService.prototype.restoreModelGateway = originalRestore; }
+  const restored = await reopened.runtimes.get(a.user.id);
+  await assert.doesNotReject(async () => {
+    while (["queued", "running", "streaming"].includes(restored.store.getResearchTask(accepted.task.id)!.status)) await nextTurn();
+    assert.equal(restored.store.getResearchTask(accepted.task.id)?.status, "completed");
+  });
+  assert.ok(calls > 0);
+  assert.ok(reopened.billing.view(a.user.id).spentCny > 0);
+  const records = reopened.database.prepare("SELECT COUNT(*) AS n FROM website_calls WHERE user_id=?").get(a.user.id);
+  assert.equal(records?.n, calls, "every recovered physical call is metered for its owner");
+});
+
+test("quota_exhausted retry, quotaStopped regenerate, follow-up, and explanation retry recover seamlessly after configuring personal API key", async t => {
+  const executed: Array<{ profileId: string; model: string }> = [];
+  let failPersonalOnce = false;
+  const h = await websiteHarness({
+    physicalProvider: profile => ({
+      name: profile.providerId,
+      defaultModel: profile.model,
+      async complete(request) {
+        executed.push({ profileId: profile.id, model: request.model });
+        return { content: `completed:${profile.id}:${request.model}`, model: request.model, usage: { inputTokens: 10, outputTokens: 20 } };
+      },
+      async *completeStream(request) {
+        executed.push({ profileId: profile.id, model: request.model });
+        if (failPersonalOnce && profile.managedBy !== "platform") {
+          failPersonalOnce = false;
+          throw new Error("synthetic personal upstream error");
+        }
+        if (profile.managedBy === "platform" && request.maxTokens && request.maxTokens < 1000) {
+          yield { type: "delta", text: "截断前的平台回答" };
+          yield { type: "done", model: request.model, finishReason: "length", usage: { inputTokens: 10, outputTokens: request.maxTokens } };
+          return;
+        }
+        yield { type: "delta", text: `answer-from:${profile.id}:${request.model}` };
+        yield { type: "done", model: request.model, finishReason: "stop", usage: { inputTokens: 10, outputTokens: 20 } };
+      },
+    }),
+  }, config => {
+    // Output price = 10 CNY/1M => 256 tokens need 0.00256 CNY.
+    config.platform = { apiKey: "synthetic-platform-key", model: "deepseek-flash", prices: { input: 0, cachedInput: 0, output: 10, search: 0 } };
+  });
+  t.after(() => h.dispose());
+
+  // 1) Strict mode with trialCny = 0.002 (< 256 tokens) => Layer 1 rejects immediately with quota_exhausted.
+  h.billing.configure({ enabled: true, trialCny: 0.002, totalBudgetCny: 100, allowOverrunLastTask: false });
+  const alice = await h.guest();
+  const runtime = await h.runtimes.get(alice.user.id);
+  const firstTurnRes = await h.request("/v1/research-sessions/first-turn", alice.cookie, "POST", {
+    content: "额度不足时提问",
+    webSearchMode: "off",
+    thinking: "low",
+    thinkingEnabled: true,
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(firstTurnRes.status, 201, await firstTurnRes.clone().text());
+  const firstTurn = await firstTurnRes.json() as { session: { id: string }; task: { id: string; executionIntent?: { frozenAt: string; model: { connectionId?: string } } } };
+  const originalFrozenAt = firstTurn.task.executionIntent?.frozenAt;
+  assert.equal(firstTurn.task.executionIntent?.model.connectionId, "website-platform");
+
+  await runtime.service.research.processTask(firstTurn.task.id);
+  const failedTask = runtime.store.getResearchTask(firstTurn.task.id)!;
+  assert.equal(failedTask.status, "failed");
+  assert.equal(failedTask.error?.code, "quota_exhausted");
+  assert.match(failedTask.error?.message ?? "", /剩余免费体验额度不足以完成本次回答/);
+  assert.equal(executed.length, 0, "Layer 1 must reject locally before any upstream call");
+
+  // Retrying BEFORE configuring a personal API key must stay on platform and fail with quota_exhausted again.
+  const retryBeforeKey = await h.request(`/v1/research-tasks/${firstTurn.task.id}/retry`, alice.cookie, "POST", {});
+  assert.equal(retryBeforeKey.status, 202, await retryBeforeKey.clone().text());
+  await runtime.service.research.processTask(firstTurn.task.id);
+  assert.equal(runtime.store.getResearchTask(firstTurn.task.id)?.status, "failed");
+  assert.equal(runtime.store.getResearchTask(firstTurn.task.id)?.error?.code, "quota_exhausted");
+  assert.equal(executed.length, 0);
+
+  // User configures a personal API key (different provider without DeepSeek thinking level "low") via Settings API.
+  const savePersonalRes = await h.request("/v1/provider-profiles", alice.cookie, "POST", {
+    providerId: "openai",
+    displayName: "My OpenAI",
+    model: "gpt-4.1-mini",
+    apiKey: "synthetic-personal-openai-key",
+  });
+  assert.equal(savePersonalRes.status, 201, await savePersonalRes.clone().text());
+  const personalA = await savePersonalRes.json() as { id: string };
+  const providerSummary = await (await h.request("/v1/account/provider", alice.cookie)).json() as { source: string; configured: boolean };
+  assert.equal(providerSummary.source, "personal");
+  assert.equal(providerSummary.configured, true);
+
+  // Clicking "重新生成" (POST /retry) WITHOUT manually changing the composer dropdown must reroute to personalA!
+  const retryAfterKey = await h.request(`/v1/research-tasks/${firstTurn.task.id}/retry`, alice.cookie, "POST", {});
+  assert.equal(retryAfterKey.status, 202, await retryAfterKey.clone().text());
+  const queuedAfterKey = await retryAfterKey.json() as { executionIntent?: { frozenAt: string; model: { connectionId?: string; modelId?: string } } };
+  assert.equal(queuedAfterKey.executionIntent?.model.connectionId, personalA.id);
+  assert.equal(queuedAfterKey.executionIntent?.model.modelId, "gpt-4.1-mini");
+  assert.equal(queuedAfterKey.executionIntent?.frozenAt, originalFrozenAt, "quota recovery retry preserves original frozenAt");
+
+  await runtime.service.research.processTask(firstTurn.task.id);
+  const recoveredTask = runtime.store.getResearchTask(firstTurn.task.id)!;
+  assert.equal(recoveredTask.status, "completed");
+  assert.equal(runtime.store.getResearchMessage(recoveredTask.outputMessageId)?.content, `answer-from:${personalA.id}:gpt-4.1-mini`);
+  assert.equal(runtime.store.getResearchNode(firstTurn.session.id)?.composerPreferences?.modelSelection?.connectionId, personalA.id);
+  assert.equal(h.billing.view(alice.user.id).spentCny, 0, "personal key retry must not consume platform balance");
+
+  // 2) Explicit composer switch to a second personal connection before retrying a quota_exhausted task respects explicit choice,
+  //    and a personal failure NEVER falls back to platform.
+  const savePersonalBRes = await h.request("/v1/provider-profiles", alice.cookie, "POST", {
+    providerId: "deepseek",
+    displayName: "My DeepSeek",
+    model: "deepseek-flash",
+    apiKey: "synthetic-personal-deepseek-key",
+  });
+  assert.equal(savePersonalBRes.status, 201);
+  const personalB = await savePersonalBRes.json() as { id: string };
+  const secondTurnRes = await h.request(`/v1/research-nodes/${firstTurn.session.id}/messages`, alice.cookie, "POST", {
+    content: "切回平台触发额度不足",
+    webSearchMode: "off",
+    modelSelection: { connectionId: "website-platform", modelId: "deepseek-flash" },
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(secondTurnRes.status, 202, await secondTurnRes.clone().text());
+  const secondTurn = await secondTurnRes.json() as { task: { id: string } };
+  await runtime.service.research.processTask(secondTurn.task.id);
+  assert.equal(runtime.store.getResearchTask(secondTurn.task.id)?.error?.code, "quota_exhausted");
+
+  // User explicitly switches composer to personalB, then clicks retry -> must use personalB (not personalA).
+  await runtime.service.updateResearchNodeComposerPreferences(firstTurn.session.id, {
+    webSearchMode: "off",
+    thinkingEnabled: false,
+    modelSelection: { connectionId: personalB.id, modelId: "deepseek-flash" },
+  });
+  failPersonalOnce = true;
+  assert.equal((await h.request(`/v1/research-tasks/${secondTurn.task.id}/retry`, alice.cookie, "POST", {})).status, 202);
+  await runtime.service.research.processTask(secondTurn.task.id);
+  const personalFailed = runtime.store.getResearchTask(secondTurn.task.id)!;
+  assert.equal(personalFailed.status, "failed");
+  assert.equal(personalFailed.error?.code, "provider_error");
+  assert.equal(executed.at(-1)?.profileId, personalB.id);
+
+  // Retrying personal failure must stay on personalB and NEVER fall back to website-platform.
+  assert.equal((await h.request(`/v1/research-tasks/${secondTurn.task.id}/retry`, alice.cookie, "POST", {})).status, 202);
+  await runtime.service.research.processTask(secondTurn.task.id);
+  assert.equal(runtime.store.getResearchTask(secondTurn.task.id)?.status, "completed");
+  assert.equal(executed.at(-1)?.profileId, personalB.id);
+
+  // 3) Layer-2 quotaStopped completed turn + configuring personal API key + regenerate (and follow-up on exhausted node).
+  h.billing.configure({ enabled: true, trialCny: 0.005, totalBudgetCny: 100, allowOverrunLastTask: false });
+  const bob = await h.guest();
+  const bobRuntime = await h.runtimes.get(bob.user.id);
+  const bobTurnRes = await h.request("/v1/research-sessions/first-turn", bob.cookie, "POST", {
+    content: "触发流式额度上限截断",
+    webSearchMode: "off",
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(bobTurnRes.status, 201);
+  const bobTurn = await bobTurnRes.json() as { session: { id: string }; task: { id: string } };
+  await bobRuntime.service.research.processTask(bobTurn.task.id);
+  const bobStopped = bobRuntime.store.getResearchTask(bobTurn.task.id)!;
+  assert.equal(bobStopped.status, "completed");
+  assert.equal(bobStopped.completionMetadata?.quotaStopped, true);
+  assert.equal(h.billing.view(bob.user.id).availableCny, 0);
+
+  // Also test a selection explanation hitting quota_exhausted on Bob's exhausted account before configuring key.
+  const selRes = await h.request(`/v1/research-sessions/${bobTurn.session.id}/selections`, bob.cookie, "POST", {
+    anchor: { kind: "message", messageId: bobStopped.outputMessageId, blockOrdinal: 0, startOffset: 0, endOffset: 4, exact: "截断前的" },
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(selRes.status, 201, await selRes.clone().text());
+  const { selection } = await selRes.json() as { selection: { id: string } };
+  const previewRes = await h.request(`/v1/research-nodes/${bobTurn.session.id}/selection-explanations`, bob.cookie, "POST", {
+    selectionId: selection.id,
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(previewRes.status, 202, await previewRes.clone().text());
+  const { preview } = await previewRes.json() as { preview: { id: string } };
+  await bobRuntime.service.termPreviews.processTask(preview.id);
+  assert.equal(bobRuntime.store.getResearchTermPreview(preview.id)?.status, "failed");
+  assert.equal(bobRuntime.store.getResearchTermPreview(preview.id)?.error?.code, "quota_exhausted");
+
+  // Bob configures personal API key in Settings.
+  const bobKeyRes = await h.request("/v1/provider-profiles", bob.cookie, "POST", {
+    providerId: "deepseek",
+    displayName: "Bob DeepSeek",
+    model: "deepseek-flash",
+    apiKey: "synthetic-bob-personal-key",
+  });
+  assert.equal(bobKeyRes.status, 201);
+  const bobPersonal = await bobKeyRes.json() as { id: string };
+
+  // Retrying the quota_exhausted selection explanation switches to Bob's personal key and completes.
+  const retryPreviewRes = await h.request(`/v1/research-term-preview-tasks/${preview.id}/retry`, bob.cookie, "POST", {});
+  assert.equal(retryPreviewRes.status, 202, await retryPreviewRes.clone().text());
+  await bobRuntime.service.termPreviews.processTask(preview.id);
+  assert.equal(bobRuntime.store.getResearchTermPreview(preview.id)?.status, "completed");
+  assert.equal(executed.at(-1)?.profileId, bobPersonal.id);
+
+  // Clicking "重新生成" (POST /regenerate) on a quotaStopped completed turn switches to Bob's personal key and completes.
+  // Reset composer back to platform first to explicitly prove regenerate itself migrates off platform too.
+  await bobRuntime.service.updateResearchNodeComposerPreferences(bobTurn.session.id, {
+    webSearchMode: "off",
+    thinkingEnabled: false,
+    modelSelection: { connectionId: "website-platform", modelId: "deepseek-flash" },
+  });
+  const regenRes = await h.request(`/v1/research-tasks/${bobTurn.task.id}/regenerate`, bob.cookie, "POST", {});
+  assert.equal(regenRes.status, 202, await regenRes.clone().text());
+  await bobRuntime.service.research.processTask(bobTurn.task.id);
+  const bobRegen = bobRuntime.store.getResearchTask(bobTurn.task.id)!;
+  assert.equal(bobRegen.status, "completed");
+  assert.equal(bobRegen.completionMetadata?.quotaStopped, undefined);
+  assert.equal(bobRuntime.store.getResearchMessage(bobRegen.outputMessageId)?.content, `answer-from:${bobPersonal.id}:deepseek-flash`);
+  assert.equal(bobRuntime.store.getResearchNode(bobTurn.session.id)?.composerPreferences?.modelSelection?.connectionId, bobPersonal.id);
+
+  // 4) Follow-up question on a node whose latest turn hit quota_exhausted also migrates to the newly configured personal key.
+  h.billing.configure({ enabled: true, trialCny: 0.002, totalBudgetCny: 100, allowOverrunLastTask: false });
+  const carol = await h.guest();
+  const carolRuntime = await h.runtimes.get(carol.user.id);
+  const carolTurnRes = await h.request("/v1/research-sessions/first-turn", carol.cookie, "POST", {
+    content: "首次触发免费额度上限",
+    webSearchMode: "off",
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(carolTurnRes.status, 201);
+  const carolTurn = await carolTurnRes.json() as { session: { id: string }; task: { id: string } };
+  await carolRuntime.service.research.processTask(carolTurn.task.id);
+  assert.equal(carolRuntime.store.getResearchTask(carolTurn.task.id)?.error?.code, "quota_exhausted");
+  const carolKeyRes = await h.request("/v1/provider-profiles", carol.cookie, "POST", {
+    providerId: "deepseek",
+    displayName: "Carol DeepSeek",
+    model: "deepseek-flash",
+    apiKey: "synthetic-carol-personal-key",
+  });
+  assert.equal(carolKeyRes.status, 201);
+  const carolPersonal = await carolKeyRes.json() as { id: string };
+  // Composer still sends the old platform modelSelection until updated; backend migrates it to carolPersonal.
+  const followUpRes = await h.request(`/v1/research-nodes/${carolTurn.session.id}/messages`, carol.cookie, "POST", {
+    content: "配置个人 API Key 后继续提问",
+    webSearchMode: "off",
+    modelSelection: { connectionId: "website-platform", modelId: "deepseek-flash" },
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(followUpRes.status, 202, await followUpRes.clone().text());
+  const followUp = await followUpRes.json() as { task: { id: string } };
+  await carolRuntime.service.research.processTask(followUp.task.id);
+  assert.equal(carolRuntime.store.getResearchTask(followUp.task.id)?.status, "completed");
+  assert.equal(executed.at(-1)?.profileId, carolPersonal.id);
+  assert.equal(carolRuntime.store.getResearchNode(carolTurn.session.id)?.composerPreferences?.modelSelection?.connectionId, carolPersonal.id);
+});
+
+test("WebsiteUserRuntime.close() tears down open idle research and import SSE streams in <200ms with zero leaked listeners", async t => {
+  const h = await websiteHarness({}, config => {
+    config.platform = { apiKey: "synthetic-key", model: "deepseek-flash", prices: { input: 1, cachedInput: 1, output: 1, search: 0.01 } };
+  });
+  t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 });
+
+  const user = await h.guest();
+  const runtime = await h.runtimes.get(user.user.id);
+  const turnRes = await h.request("/v1/research-sessions/first-turn", user.cookie, "POST", {
+    content: "idle website sse",
+    webSearchMode: "off",
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(turnRes.status, 201);
+  const turn = await turnRes.json() as { session: { id: string }; task: { id: string } };
+
+  const importRes = await fetch(`${h.origin}/v1/research-sessions/${turn.session.id}/imports`, {
+    method: "POST",
+    headers: { Cookie: user.cookie, Origin: h.origin, "Content-Type": "text/plain", "X-File-Name": "idle.txt", "Idempotency-Key": randomUUID() },
+    body: "idle import body",
+  });
+  assert.equal(importRes.status, 202);
+  const imported = await importRes.json() as { task: { id: string } };
+
+  const [taskStream, importStream] = await Promise.all([
+    h.request(`/v1/research-tasks/${turn.task.id}/events`, user.cookie),
+    h.request(`/v1/research-sessions/${turn.session.id}/imports/${imported.task.id}/events`, user.cookie),
+  ]);
+  assert.equal(taskStream.status, 200);
+  assert.equal(importStream.status, 200);
+
+  const readUntilSnapshot = async (stream: Response) => {
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("event: snapshot")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    return { reader, text };
+  };
+  const [taskRead, importRead] = await Promise.all([readUntilSnapshot(taskStream), readUntilSnapshot(importStream)]);
+  assert.ok(taskRead.text.startsWith("retry: 1000\n\n"));
+  assert.ok(importRead.text.startsWith("retry: 1000\n\n"));
+
+  const researchEvents = (runtime.service.research as unknown as { taskEvents: EventEmitter }).taskEvents;
+  const importEvents = (runtime.service.researchImports as unknown as { taskEvents: EventEmitter }).taskEvents;
+  assert.equal(researchEvents.listenerCount(turn.task.id), 1);
+  assert.equal(importEvents.listenerCount(imported.task.id), 1);
+
+  const closeStart = Date.now();
+  await runtime.close();
+  assert.ok(Date.now() - closeStart < 200, `WebsiteUserRuntime.close() took ${Date.now() - closeStart}ms`);
+  assert.equal(researchEvents.listenerCount(turn.task.id), 0);
+  assert.equal(importEvents.listenerCount(imported.task.id), 0);
+
+  await taskRead.reader.cancel().catch(() => undefined);
+  await importRead.reader.cancel().catch(() => undefined);
+});
+
+test("/v1/site reflects guestAccessEnabled and emailAvailable dynamically", async t => {
+  const withEmail = await websiteHarness();
+  t.after(() => withEmail.dispose());
+  assert.deepEqual(await (await withEmail.request("/v1/site")).json(), {
+    authentication: "guest",
+    guestAccessEnabled: true,
+    emailAvailable: true,
+  });
+  withEmail.billing.configure({ enabled: false, trialCny: 0, totalBudgetCny: 0, guestAccessEnabled: false });
+  assert.deepEqual(await (await withEmail.request("/v1/site")).json(), {
+    authentication: "guest",
+    guestAccessEnabled: false,
+    emailAvailable: true,
+  });
+
+  const withoutEmail = await websiteHarness({ sendOtp: undefined });
+  t.after(() => withoutEmail.dispose());
+  assert.deepEqual(await (await withoutEmail.request("/v1/site")).json(), {
+    authentication: "guest",
+    guestAccessEnabled: true,
+    emailAvailable: false,
+  });
+});
+
+test("CLEW_TRUSTED_PROXIES helpers validate CIDR/IPv4/IPv6/mapped addresses and reject invalid entries", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-proxy-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  assert.equal(normalizeClientIp("127.0.0.1"), "127.0.0.1");
+  assert.equal(normalizeClientIp("::ffff:127.0.0.1"), "127.0.0.1");
+  assert.equal(normalizeClientIp("::ffff:7f00:1"), "127.0.0.1");
+  assert.equal(normalizeClientIp("2001:0db8:0000:0000:0000:0000:0000:0001"), "2001:db8::1");
+  assert.equal(normalizeClientIp("fe80::1%eth0"), "fe80::1");
+  assert.equal(normalizeClientIp("not-an-ip"), undefined);
+
+  assert.equal(isValidTrustedProxyEntry("127.0.0.1"), true);
+  assert.equal(isValidTrustedProxyEntry("10.0.0.0/8"), true);
+  assert.equal(isValidTrustedProxyEntry("2001:db8::/32"), true);
+  assert.equal(isValidTrustedProxyEntry("::1/128"), true);
+  assert.equal(isValidTrustedProxyEntry("::ffff:127.0.0.1"), true);
+  assert.equal(isValidTrustedProxyEntry("::ffff:127.0.0.0/104"), true);
+  for (const invalid of ["", " 127.0.0.1", "127.0.0.1/33", "127.0.0.1/-1", "127.0.0.1/", "::1/129", "proxy.local", "fe80::1%eth0"]) {
+    assert.equal(isValidTrustedProxyEntry(invalid), false, `expected invalid proxy entry: ${invalid}`);
+  }
+
+  assert.equal(matchesTrustedProxy("::ffff:127.0.0.1", ["127.0.0.1"]), true);
+  assert.equal(matchesTrustedProxy("127.0.0.1", ["::ffff:127.0.0.0/104"]), true);
+  assert.equal(matchesTrustedProxy("10.24.5.6", ["10.0.0.0/8"]), true);
+  assert.equal(matchesTrustedProxy("2001:db8:1::42", ["2001:db8::/32"]), true);
+  assert.equal(matchesTrustedProxy("203.0.113.10", ["127.0.0.1", "10.0.0.0/8"]), false);
+
+  const parsed = await websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: root,
+    CLEW_WEBSITE_SECRET: "synthetic-proxy-secret-".repeat(3),
+    CLEW_TRUSTED_PROXIES: " 127.0.0.1 , 10.0.0.0/8 , 2001:db8::/32 ",
+  });
+  assert.deepEqual(parsed.trustedProxies, ["127.0.0.1", "10.0.0.0/8", "2001:db8::/32"]);
+
+  await assert.rejects(websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: root,
+    CLEW_WEBSITE_SECRET: "synthetic-proxy-secret-".repeat(3),
+    CLEW_TRUSTED_PROXIES: "127.0.0.1, bad-cidr/99",
+  }), /Invalid CLEW_TRUSTED_PROXIES entry/);
+
+  await assert.rejects(createWebsiteServer({
+    origin: "http://127.0.0.1:43199",
+    port: 43199,
+    host: "127.0.0.1",
+    dataRoot: root,
+    secret: "synthetic-proxy-secret-".repeat(3),
+    production: false,
+    adminEmails: [],
+    trustedProxies: ["not-a-proxy"],
+  }, { autoRunTasks: false }), /Invalid trustedProxies entry/);
+});
+
+test("production auth rate limiting resolves direct peer IPs cleanly, strips spoofed forwarding headers, and enforces NAT-tolerant limits", async t => {
+  const direct = await websiteHarness({}, config => {
+    config.production = true;
+    config.trustedProxies = [];
+  });
+  t.after(() => direct.dispose());
+
+  // Direct loopback connection must NOT hit Better Auth's 3-req default wall or no-trusted-ip shared bucket.
+  for (let i = 0; i < 30; i++) {
+    const res = await direct.request("/v1/auth/sign-in/anonymous", "", "POST", {}, {
+      "X-Forwarded-For": `203.0.113.${10 + i}`,
+      "x-clew-client-ip": `198.51.100.${10 + i}`,
+    });
+    assert.equal(res.status, 200, `anonymous sign-in #${i + 1} should succeed under 30/60s limit`);
+  }
+  const blocked = await direct.request("/v1/auth/sign-in/anonymous", "", "POST", {}, {
+    "X-Forwarded-For": "203.0.113.250",
+    "x-clew-client-ip": "198.51.100.250",
+  });
+  assert.equal(blocked.status, 429, "spoofed X-Forwarded-For and x-clew-client-ip must NOT bypass direct-peer rate limit");
+  const rateRows = direct.database.prepare('SELECT "key" FROM "rateLimit"').all() as Array<{ key: string }>;
+  assert.ok(rateRows.some(row => row.key.startsWith("127.0.0.1|")));
+  assert.equal(rateRows.some(row => row.key.includes("no-trusted-ip")), false);
+
+  const untrustedProxy = await websiteHarness({}, config => {
+    config.production = true;
+    config.trustedProxies = ["10.0.0.0/8"];
+  });
+  t.after(() => untrustedProxy.dispose());
+
+  for (let i = 0; i < 10; i++) {
+    const res = await untrustedProxy.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+      email: "nobody@example.com",
+      type: "sign-in",
+    }, {
+      "X-Forwarded-For": `203.0.113.${50 + i}`,
+      "x-clew-client-ip": `198.51.100.${50 + i}`,
+    });
+    assert.equal(res.status, 200, `OTP send #${i + 1} should succeed under 10/60s limit`);
+  }
+  const untrustedBlocked = await untrustedProxy.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "nobody@example.com",
+    type: "sign-in",
+  }, {
+    "X-Forwarded-For": "203.0.113.99",
+    "x-clew-client-ip": "198.51.100.99",
+  });
+  assert.equal(untrustedBlocked.status, 429, "untrusted remote peer cannot spoof X-Forwarded-For or x-clew-client-ip");
+});
+
+test("production auth rate limiting strips trustedProxies right-to-left and ignores spoofed leftmost X-Forwarded-For", async t => {
+  const proxied = await websiteHarness({}, config => {
+    config.production = true;
+    config.trustedProxies = ["127.0.0.1", "10.0.0.0/8"];
+  });
+  t.after(() => proxied.dispose());
+
+  // 10 requests with spoofed leftmost 1.1.1.1 and real client 203.0.113.10 behind trusted hops.
+  for (let i = 0; i < 10; i++) {
+    const res = await proxied.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+      email: "user@example.com",
+      type: "sign-in",
+    }, {
+      "X-Forwarded-For": i % 2 === 0 ? "1.1.1.1, 203.0.113.10" : "9.9.9.9, 203.0.113.10, 10.2.0.4, 127.0.0.1",
+      "x-clew-client-ip": `198.51.100.${i + 1}`,
+    });
+    assert.equal(res.status, 200, `client 203.0.113.10 request #${i + 1} should share its real-IP bucket`);
+  }
+  const client10Limited = await proxied.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "user@example.com",
+    type: "sign-in",
+  }, {
+    "X-Forwarded-For": "8.8.8.8, 203.0.113.10, 127.0.0.1",
+    "x-clew-client-ip": "198.51.100.200",
+  });
+  assert.equal(client10Limited.status, 429);
+
+  // Different real client IP 203.0.113.11 with the same spoofed leftmost 1.1.1.1 gets an independent bucket.
+  const client11Res = await proxied.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "user@example.com",
+    type: "sign-in",
+  }, {
+    "X-Forwarded-For": "1.1.1.1, 203.0.113.11",
+  });
+  assert.equal(client11Res.status, 200);
+
+  const keys = (proxied.database.prepare('SELECT "key" FROM "rateLimit"').all() as Array<{ key: string }>).map(row => row.key);
+  assert.ok(keys.includes("203.0.113.10|/email-otp/send-verification-otp"));
+  assert.ok(keys.includes("203.0.113.11|/email-otp/send-verification-otp"));
+  assert.equal(keys.some(key => key.includes("1.1.1.1") || key.includes("198.51.100") || key.includes("no-trusted-ip")), false);
+});
+
+test("closed-guest mode rejects anonymous sign-in, blocks unregistered sign-up, and rate-limits /sign-in/email-otp at 15/60s", async t => {
+  const h = await websiteHarness({}, config => {
+    config.production = true;
+    config.trustedProxies = ["127.0.0.1"];
+  });
+  t.after(() => h.dispose());
+
+  // Bind a legitimate user while guest access is open, then disable guest access.
+  const bound = await h.login("registered@example.com");
+  h.billing.configure({ enabled: false, trialCny: 0, totalBudgetCny: 0, guestAccessEnabled: false });
+  assert.equal((await (await h.request("/v1/site")).json() as { guestAccessEnabled: boolean }).guestAccessEnabled, false);
+
+  // Anonymous sign-in is rejected with 403 guest_access_disabled.
+  const anon = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {}, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(anon.status, 403);
+  assert.equal((await anon.json() as { error: { code: string } }).error.code, "guest_access_disabled");
+
+  // Unregistered email must NOT silently auto-register (disableSignUp: true).
+  const userCountBefore = h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n;
+  const unregSend = await h.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "unregistered@example.com",
+    type: "sign-in",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(unregSend.status, 200);
+  assert.equal(h.mail.get("unregistered@example.com"), undefined);
+  const unregVerify = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
+    email: "unregistered@example.com",
+    otp: "123456",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(unregVerify.status, 400);
+  assert.equal(h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, userCountBefore);
+
+  // Registered user can still log in via email OTP when guest access is closed.
+  const loggedIn = await h.login("registered@example.com");
+  assert.equal(loggedIn.user.id, bound.user.id);
+
+  // /sign-in/email-otp allows 15 attempts/60s per client IP, blocking the 16th.
+  for (let i = 0; i < 15; i++) {
+    const attempt = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
+      email: "registered@example.com",
+      otp: "000000",
+    }, { "X-Forwarded-For": "203.0.113.21" });
+    assert.notEqual(attempt.status, 429, `/sign-in/email-otp attempt #${i + 1} should not be rate-limited under 15/60s`);
+  }
+  const rateLimited = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
+    email: "registered@example.com",
+    otp: "000000",
+  }, { "X-Forwarded-For": "203.0.113.21" });
+  assert.equal(rateLimited.status, 429);
+});
+
+test("startup recovery probes clew.sqlite read-only, skips zero-pending cold accounts, and warms only pending accounts", async (t) => {
+  const { rm } = await import("node:fs/promises");
+  const h = await websiteHarness({ autoRunTasks: false });
+  let restarted: Awaited<ReturnType<typeof createWebsiteServer>> | undefined;
+  let closedInitial = false;
+  t.after(async () => {
+    await restarted?.close();
+    if (!closedInitial) await h.close();
+    await rm(h.root, { recursive: true, force: true });
+  });
+
+  const brandNew = await h.guest(); // Never touched runtime: no clew.sqlite on disk yet.
+  const cold = await h.guest();
+  const pending = await h.guest();
+
+  const coldRuntime = await h.runtimes.get(cold.user.id);
+  await coldRuntime.service.research.createSession("冷账号无待办", randomUUID());
+
+  const pendingRuntime = await h.runtimes.get(pending.user.id);
+  const pendingSession = await pendingRuntime.service.research.createSession("重启待恢复", randomUUID());
+  const pendingTurn = await pendingRuntime.service.research.submitMessageToNode(
+    pendingSession.id,
+    "恢复这个排队任务",
+    randomUUID(),
+    { webSearchMode: "off", thinkingEnabled: false },
+  );
+  assert.equal(pendingTurn.task.status, "queued");
+
+  const pendingDbFile = join(pendingRuntime.root, "clew.sqlite");
+  const snapshot = join(h.root, "pending-crash-snapshot.sqlite");
+  const reader = new DatabaseSync(pendingDbFile, { readOnly: true });
+  try { await backup(reader, snapshot); } finally { reader.close(); }
+
+  await h.close();
+  closedInitial = true;
+  // Simulate ungraceful crash leaving queued work on disk for startup recovery probe.
+  await copyFile(snapshot, pendingDbFile);
+  await rm(snapshot);
+
+  restarted = await createWebsiteServer(h.config, {
+    autoRunTasks: true,
+    recoveryConcurrency: 4,
+    sendOtp: async (email, otp) => { h.mail.set(email, otp); },
+    researchProvider: {
+      provider: "direct-test",
+      model: "mimo-test",
+      supportsNativeWebSearch: true,
+      async resolveTaskRoute() {
+        return { provider: "direct-test", model: "mimo-test", thinkingEnabled: false, nativeWebSearchSupported: true };
+      },
+      async *generate() { yield "unused"; },
+      async *streamDirectChat() { yield "recovered-body"; },
+    },
+  });
+
+  // Wait up to 2s for recovered queued task to complete.
+  let recoveredStatus: string | undefined;
+  let recoveredContent = "";
+  for (let i = 0; i < 100; i += 1) {
+    if (restarted.runtimes.hasRuntime(pending.user.id)) {
+      const rt = await restarted.runtimes.get(pending.user.id);
+      const task = rt.store.getResearchTask(pendingTurn.task.id);
+      recoveredStatus = task?.status;
+      recoveredContent = rt.store.getResearchMessage(pendingTurn.outputMessage.id)?.content ?? "";
+      if (recoveredStatus === "completed") break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+
+  assert.equal(restarted.runtimes.hasRuntime(brandNew.user.id), false, "account without clew.sqlite must remain unloaded");
+  assert.equal(restarted.runtimes.hasRuntime(cold.user.id), false, "idle account with zero pending tasks must remain unloaded");
+  assert.equal(restarted.runtimes.hasRuntime(pending.user.id), true, "account with queued work must be warmed on startup");
+  assert.equal(recoveredStatus, "completed");
+  assert.equal(recoveredContent, "recovered-body");
+});
+
+test("WebsiteRuntimes enforces LRU capacity and idle TTL while protecting active runtimes", async (t) => {
+  const h = await websiteHarness({ maxActiveRuntimes: 1, idleTtlMs: 60_000, evictionIntervalMs: 60_000 });
+  t.after(() => h.dispose());
+
+  const alice = await h.guest();
+  const bob = await h.guest();
+  const carol = await h.guest();
+
+  await h.runtimes.get(alice.user.id);
+  assert.equal(h.runtimes.activeRuntimeCount(), 1);
+  assert.equal(h.runtimes.hasRuntime(alice.user.id), true);
+
+  // Loading bob exceeds maxActiveRuntimes: 1 and immediately evicts idle alice.
+  const bobRuntime = await h.runtimes.get(bob.user.id);
+  assert.equal(h.runtimes.hasRuntime(alice.user.id), false);
+  assert.equal(h.runtimes.hasRuntime(bob.user.id), true);
+  assert.equal(h.runtimes.activeRuntimeCount(), 1);
+
+  // Hold bob non-idle via manage() while loading carol: bob must NOT be evicted mid-call.
+  let releaseBob!: () => void;
+  let bobStartedResolve!: () => void;
+  const bobStarted = new Promise<void>((resolve) => { bobStartedResolve = resolve; });
+  const activeWork = bobRuntime.manage(async () => {
+    bobStartedResolve();
+    await new Promise<void>((resolve) => { releaseBob = resolve; });
+  });
+  await bobStarted;
+  assert.equal(bobRuntime.isIdle(), false);
+
+  await h.runtimes.get(carol.user.id);
+  assert.equal(h.runtimes.hasRuntime(bob.user.id), true, "active non-idle runtime must not be evicted");
+  assert.equal(h.runtimes.hasRuntime(carol.user.id), true);
+  assert.equal(h.runtimes.activeRuntimeCount(), 2);
+
+  releaseBob();
+  await activeWork;
+  assert.equal(bobRuntime.isIdle(), true);
+  const evictedAfterIdle = await h.runtimes.evictIdle(carol.user.id);
+  assert.equal(evictedAfterIdle, 1);
+  assert.equal(h.runtimes.hasRuntime(bob.user.id), false);
+  assert.equal(h.runtimes.hasRuntime(carol.user.id), true);
+
+  // Separate server with short idleTtlMs automatically evicts idle runtimes via timer.
+  const hTtl = await websiteHarness({ maxActiveRuntimes: 8, idleTtlMs: 30, evictionIntervalMs: 15 });
+  t.after(() => hTtl.dispose());
+  const dave = await hTtl.guest();
+  await hTtl.runtimes.get(dave.user.id);
+  assert.equal(hTtl.runtimes.hasRuntime(dave.user.id), true);
+
+  let evictedByTtl = false;
+  for (let i = 0; i < 60; i += 1) {
+    if (!hTtl.runtimes.hasRuntime(dave.user.id)) {
+      evictedByTtl = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(evictedByTtl, true, "idle runtime should be evicted once idleTtlMs expires");
+});
+
+test("website-wide trash scanner purges only expired accounts without loading cold accounts and waits for in-flight cleanup on close", async (t) => {
+  const { rm } = await import("node:fs/promises");
+  const { SqliteStore } = await import("@clew/api");
+  const h = await websiteHarness({ autoRunTasks: false, trashCleanupIntervalMs: 60_000, trashRetentionDays: 30 });
+  let restarted: Awaited<ReturnType<typeof createWebsiteServer>> | undefined;
+  let closedInitial = false;
+  t.after(async () => {
+    await restarted?.close();
+    if (!closedInitial) await h.close();
+    await rm(h.root, { recursive: true, force: true });
+  });
+
+  const expiredUser = await h.guest();
+  const freshUser = await h.guest();
+
+  const expiredRt = await h.runtimes.get(expiredUser.user.id);
+  const expiredSession = await expiredRt.service.research.createSession("过期会话", randomUUID());
+  await expiredRt.store.trashResearchSession(expiredSession.id, new Date(Date.now() - 40 * 86_400_000).toISOString());
+
+  const freshRt = await h.runtimes.get(freshUser.user.id);
+  const freshSession = await freshRt.service.research.createSession("近期回收", randomUUID());
+  await freshRt.store.trashResearchSession(freshSession.id, new Date(Date.now() - 2 * 86_400_000).toISOString());
+
+  const expiredDbPath = expiredRt.store.getDataFilePath();
+  const freshDbPath = freshRt.store.getDataFilePath();
+  const expiredAccount = h.accounts.get(expiredUser.user.id)!;
+
+  await h.close();
+  closedInitial = true;
+
+  restarted = await createWebsiteServer(h.config, {
+    autoRunTasks: false,
+    trashCleanupIntervalMs: 25,
+    trashRetentionDays: 30,
+    sendOtp: async (email, otp) => { h.mail.set(email, otp); },
+  });
+
+  const cutoffIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
+  let purged = false;
+  for (let i = 0; i < 80; i += 1) {
+    if (!(await restarted.runtimes.hasExpiredTrash(expiredAccount, cutoffIso))) {
+      purged = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(purged, true, "expired trashed session should be purged by website trash scanner");
+  assert.equal(restarted.runtimes.hasRuntime(freshUser.user.id), false, "account without expired trash must not be warmed");
+
+  // Also ensure server.close() waits for an in-flight cleanupTrash run before closing runtimes/SQLite.
+  const rt = await restarted.runtimes.get(expiredUser.user.id);
+  const s2 = await rt.service.research.createSession("关机等待过期会话", randomUUID());
+  await rt.store.trashResearchSession(s2.id, new Date(Date.now() - 40 * 86_400_000).toISOString());
+
+  let inFlightStarted!: () => void;
+  const startedPromise = new Promise<void>((resolve) => { inFlightStarted = resolve; });
+  let releaseCleanup!: () => void;
+  const origCleanup = rt.service.cleanupTrash.bind(rt.service);
+  let intercepted = false;
+  rt.service.cleanupTrash = async (days?: number) => {
+    if (!intercepted) {
+      intercepted = true;
+      inFlightStarted();
+      await new Promise<void>((resolve) => { releaseCleanup = resolve; });
+    }
+    return origCleanup(days);
+  };
+
+  await startedPromise;
+  let closeResolved = false;
+  const closePromise = restarted.close().then(() => {
+    restarted = undefined;
+    closeResolved = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(closeResolved, false, "server.close() must await active trash sweep before closing SQLite");
+  assert.ok(rt.store.getResearchSession(s2.id), "SQLite store must remain open while in-flight cleanupTrash is still running");
+
+  releaseCleanup();
+  await closePromise;
+  assert.equal(closeResolved, true);
+
+  // Verify final persisted DB state directly.
+  const checkExpired = new SqliteStore(expiredDbPath);
+  await checkExpired.init();
+  assert.equal(checkExpired.getResearchSession(expiredSession.id), undefined);
+  assert.equal(checkExpired.getResearchSession(s2.id), undefined);
+  checkExpired.close();
+
+  const checkFresh = new SqliteStore(freshDbPath);
+  await checkFresh.init();
+  assert.ok(checkFresh.getResearchSession(freshSession.id), "non-expired trashed session must stay intact");
+  checkFresh.close();
+});
+
+test("admin /v1/admin/accounts and /v1/admin/usage support keyset cursor pagination, filtering, and validation", async (t) => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+
+  const admin = await h.login("admin@example.com");
+  const alpha = await h.login("alpha-user@example.com");
+  const beta = await h.login("beta-user@example.com");
+  const gamma = await h.login("gamma-user@example.com");
+  const delta = await h.login("delta-user@example.com");
+  h.accounts.disable(beta.user.id, true);
+
+  // Default /v1/admin/accounts preserves array contract while adding total header.
+  const legacyRes = await h.request("/v1/admin/accounts", admin.cookie);
+  assert.equal(legacyRes.status, 200);
+  assert.equal(legacyRes.headers.get("X-Total-Count"), "5");
+  const legacyList = await legacyRes.json() as Array<{ userId: string }>;
+  assert.equal(legacyList.length, 5);
+
+  // Paginated cursor walk across all 5 accounts (limit=2 -> pages 2, 2, 1).
+  const collectedAccountIds: string[] = [];
+  let accountCursor: string | null = null;
+  for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+    const qs = new URLSearchParams({ limit: "2", paginated: "1" });
+    if (accountCursor) qs.set("cursor", accountCursor);
+    const res = await h.request(`/v1/admin/accounts?${qs.toString()}`, admin.cookie);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("X-Total-Count"), "5");
+    const body = await res.json() as { accounts: Array<{ userId: string }>; total: number; nextCursor: string | null; hasMore: boolean };
+    assert.equal(body.total, 5);
+    collectedAccountIds.push(...body.accounts.map((a) => a.userId));
+    if (pageIndex < 2) {
+      assert.equal(body.accounts.length, 2);
+      assert.equal(body.hasMore, true);
+      assert.ok(body.nextCursor);
+      assert.equal(res.headers.get("X-Next-Cursor"), body.nextCursor);
+      accountCursor = body.nextCursor;
+    } else {
+      assert.equal(body.accounts.length, 1);
+      assert.equal(body.hasMore, false);
+      assert.equal(body.nextCursor, null);
+    }
+  }
+  assert.equal(new Set(collectedAccountIds).size, 5);
+
+  // Status & search query filters.
+  const disabledRes = await h.request("/v1/admin/accounts?status=disabled", admin.cookie);
+  assert.equal(disabledRes.status, 200);
+  const disabledBody = await disabledRes.json() as { accounts: Array<{ userId: string }>; total: number; hasMore: boolean };
+  assert.equal(disabledBody.total, 1);
+  assert.deepEqual(disabledBody.accounts.map((a) => a.userId), [beta.user.id]);
+
+  const queryRes = await h.request("/v1/admin/accounts?query=gam", admin.cookie);
+  assert.equal(queryRes.status, 200);
+  const queryBody = await queryRes.json() as { accounts: Array<{ userId: string }>; total: number };
+  assert.equal(queryBody.total, 1);
+  assert.deepEqual(queryBody.accounts.map((a) => a.userId), [gamma.user.id]);
+
+  // Validation errors.
+  assert.equal((await h.request("/v1/admin/accounts?limit=0", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/accounts?status=deleted", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/accounts?cursor=not-base64-json", admin.cookie)).status, 400);
+
+  // Usage audit pagination & filtering.
+  const models = ["deepseek-flash", "deepseek-v4-pro", "deepseek-flash", "deepseek-v4-pro", "deepseek-flash"] as const;
+  const users = [alpha.user.id, gamma.user.id, delta.user.id, alpha.user.id, gamma.user.id];
+  for (let i = 0; i < models.length; i += 1) {
+    const id = randomUUID();
+    const createdAt = new Date(Date.now() + i * 10).toISOString();
+    h.billing.admit(users[i]!, "personal", models[i]!, 0, id, {
+      physicalRequestId: id,
+      userId: users[i]!,
+      fundingSource: "personal",
+      requestedModel: models[i]!,
+      endpoint: "/v1/chat/completions",
+      createdAt,
+      status: "started",
+      outputTokenEstimate: 10,
+    });
+    h.billing.settle(id, 0, {
+      physicalRequestId: id,
+      requestedModel: models[i]!,
+      endpoint: "/v1/chat/completions",
+      createdAt,
+      completedAt: createdAt,
+      status: "completed",
+      outputTokenEstimate: 10,
+    });
+  }
+
+  const usageIds: string[] = [];
+  let usageCursor: string | null = null;
+  for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+    const qs = new URLSearchParams({ limit: "2" });
+    if (usageCursor) qs.set("cursor", usageCursor);
+    const res = await h.request(`/v1/admin/usage?${qs.toString()}`, admin.cookie);
+    assert.equal(res.status, 200);
+    const body = await res.json() as { requests: Array<{ physicalRequestId: string }>; total: number; nextCursor: string | null; hasMore: boolean };
+    assert.equal(body.total, 5);
+    usageIds.push(...body.requests.map((r) => r.physicalRequestId));
+    if (pageIndex < 2) {
+      assert.equal(body.requests.length, 2);
+      assert.equal(body.hasMore, true);
+      assert.ok(body.nextCursor);
+      usageCursor = body.nextCursor;
+    } else {
+      assert.equal(body.requests.length, 1);
+      assert.equal(body.hasMore, false);
+      assert.equal(body.nextCursor, null);
+    }
+  }
+  assert.equal(new Set(usageIds).size, 5);
+
+  const proRes = await h.request("/v1/admin/usage?model=deepseek-v4-pro&limit=10", admin.cookie);
+  assert.equal(proRes.status, 200);
+  const proBody = await proRes.json() as { requests: Array<{ requestedModel: string }>; total: number };
+  assert.equal(proBody.total, 2);
+  assert.ok(proBody.requests.every((r) => r.requestedModel === "deepseek-v4-pro"));
+
+  assert.equal((await h.request("/v1/admin/usage?limit=0", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/usage?limit=501", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/usage?cursor=bogus", admin.cookie)).status, 400);
+});
+
+test("research node view emits weak ETag with Cache-Control: private, no-cache and honors RFC 9110 weak If-None-Match", async t => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+  const alice = await h.guest();
+  const runtime = await h.runtimes.get(alice.user.id);
+  const now = new Date().toISOString();
+  await runtime.store.createResearchSession({
+    id: "s-etag",
+    title: "ETag Test",
+    status: "active",
+    isFavorite: false,
+    createdAt: now,
+    updatedAt: now,
+  }, "k-s-etag");
+  const node = runtime.store.getResearchNode("s-etag")!;
+  const content = "REST API is stateless.";
+  await runtime.store.createResearchTurnForNode(
+    node,
+    { id: "m-in-1", sessionId: node.sessionId, nodeId: node.id, role: "user", content: "What is REST?", status: "completed", createdAt: now, updatedAt: now },
+    { id: "m-out-1", sessionId: node.sessionId, nodeId: node.id, role: "assistant", content, status: "completed", createdAt: now, updatedAt: now },
+    { id: "t-etag-1", sessionId: node.sessionId, nodeId: node.id, inputMessageId: "m-in-1", outputMessageId: "m-out-1", idempotencyKey: "k-t-etag-1", status: "completed", retryable: false, promptVersion: "direct-chat-v1", generationAttempt: 1, createdAt: now, updatedAt: now },
+  );
+  await runtime.store.upsertResearchTermMarkerTask({
+    id: "mt-etag-1",
+    sessionId: node.sessionId,
+    nodeId: node.id,
+    messageId: "m-out-1",
+    bodyVersionId: researchBodyVersionId("m-out-1", content),
+    generationAttempt: 1,
+    attempts: 1,
+    fullReviewRequested: true,
+    status: "completed",
+    retryable: false,
+    processedBlockKeys: [],
+    markers: [{ markerKind: "concept", text: "REST", blockOrdinal: 0, startOffset: 0, endOffset: 4, category: "concept" }],
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const first = await h.request(`/v1/research-nodes/${node.id}`, alice.cookie);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("cache-control"), "private, no-cache");
+  assert.equal(first.headers.get("access-control-expose-headers"), "ETag");
+  assert.match(first.headers.get("access-control-allow-headers") ?? "", /\bIf-None-Match\b/);
+  const etag1 = first.headers.get("etag")!;
+  assert.match(etag1, /^W\/"[A-Za-z0-9_-]{22}"$/);
+  const view1 = await first.json() as any;
+  assert.equal("content" in view1.bodyVersions["m-out-1"], false);
+  assert.equal(view1.termDetections["m-out-1"].status, "ready");
+
+  const exact304 = await h.request(`/v1/research-nodes/${node.id}`, alice.cookie, "GET", undefined, { "If-None-Match": etag1 });
+  assert.equal(exact304.status, 304);
+  assert.equal(exact304.headers.get("cache-control"), "private, no-cache");
+  assert.equal(exact304.headers.get("etag"), etag1);
+  assert.equal(await exact304.text(), "");
+
+  const strongForm = etag1.slice(2);
+  const weakCompare304 = await h.request(`/v1/research-nodes/${node.id}`, alice.cookie, "GET", undefined, { "If-None-Match": `"other", ${strongForm}` });
+  assert.equal(weakCompare304.status, 304);
+  assert.equal(await weakCompare304.text(), "");
+
+  const prefUpdate = await h.request("/v1/settings/weak-markers", alice.cookie, "PUT", { concept: false, insight: false });
+  assert.equal(prefUpdate.status, 200);
+  const afterPref = await h.request(`/v1/research-nodes/${node.id}`, alice.cookie, "GET", undefined, { "If-None-Match": etag1 });
+  assert.equal(afterPref.status, 200);
+  const etag2 = afterPref.headers.get("etag")!;
+  assert.notEqual(etag2, etag1);
+  const view2 = await afterPref.json() as any;
+  assert.equal(view2.termDetections["m-out-1"].status, "unavailable");
+
+  const later = new Date(Date.now() + 1000).toISOString();
+  await runtime.store.createResearchTurnForNode(
+    node,
+    { id: "m-in-2", sessionId: node.sessionId, nodeId: node.id, role: "user", content: "Next?", status: "completed", createdAt: later, updatedAt: later },
+    { id: "m-out-2", sessionId: node.sessionId, nodeId: node.id, role: "assistant", content: "Follow-up answer.", status: "completed", createdAt: later, updatedAt: later },
+    { id: "t-etag-2", sessionId: node.sessionId, nodeId: node.id, inputMessageId: "m-in-2", outputMessageId: "m-out-2", idempotencyKey: "k-t-etag-2", status: "completed", retryable: false, promptVersion: "direct-chat-v1", generationAttempt: 1, createdAt: later, updatedAt: later },
+  );
+  const afterMessage = await h.request(`/v1/research-nodes/${node.id}`, alice.cookie, "GET", undefined, { "If-None-Match": etag2 });
+  assert.equal(afterMessage.status, 200);
+  assert.notEqual(afterMessage.headers.get("etag"), etag2);
+});
+
+test("document image resource supports private no-cache ETag/304 while immediately returning 404 when session is trashed", async t => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII=", "base64");
+  const h = await websiteHarness({
+    documentParser: {
+      providerId: "mineru-local",
+      async parse() {
+        return {
+          ...await normalizeMineruDocument(
+            { pages: [{ blocks: [{ type: "image", content: [{ type: "image_body", image_path: "assets/image.png" }] }] }] },
+            "application/pdf",
+            async () => png,
+          ),
+          parser: { provider: "mineru-local", adapterVersion: 3 },
+        };
+      },
+    },
+  });
+  t.after(() => h.dispose());
+
+  const alice = await h.guest();
+  const runtime = await h.runtimes.get(alice.user.id);
+  const document = await runtime.service.documents.create({
+    fileName: "etag-image.pdf",
+    mimeType: "application/pdf",
+    bytes: Buffer.from("%PDF-test"),
+    translationMode: "none",
+    idempotencyKey: randomUUID(),
+  });
+  await runtime.service.researchImports.processTask(document.document.importTaskId);
+  const snapshot = runtime.store.getResearchContentSnapshot(runtime.store.getResearchAttachment(document.document.attachmentId)!.contentSnapshotId!)!;
+  const path = `/v1/research-sessions/${snapshot.sessionId}/content/${snapshot.id}/resources/${snapshot.resources![0].id}`;
+
+  const first = await h.request(path, alice.cookie);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("cache-control"), "private, no-cache");
+  assert.equal(first.headers.get("x-content-type-options"), "nosniff");
+  const etag = first.headers.get("etag")!;
+  assert.match(etag, /^"[A-Za-z0-9_-]{22}"$/);
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), png);
+
+  const cached304 = await h.request(path, alice.cookie, "GET", undefined, { "If-None-Match": etag });
+  assert.equal(cached304.status, 304);
+  assert.equal(cached304.headers.get("cache-control"), "private, no-cache");
+  assert.equal(cached304.headers.get("etag"), etag);
+  assert.equal(cached304.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await cached304.text(), "");
+
+  const weak304 = await h.request(path, alice.cookie, "GET", undefined, { "If-None-Match": `W/${etag}` });
+  assert.equal(weak304.status, 304);
+
+  await runtime.store.trashResearchSession(snapshot.sessionId, new Date().toISOString());
+  const trashed = await h.request(path, alice.cookie, "GET", undefined, { "If-None-Match": etag });
+  assert.equal(trashed.status, 404);
+
+  await runtime.store.restoreResearchSession(snapshot.sessionId);
+  const restored = await h.request(path, alice.cookie, "GET", undefined, { "If-None-Match": etag });
+  assert.equal(restored.status, 304);
+});
+
+test("CLEW_ONBOARDING_MEDIA_BASE_URL validates origin/protocol, normalizes trailing slashes, drives /v1/site and static CSP", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-onboarding-media-config-"));
+  const webRoot = join(root, "web");
+  await mkdir(webRoot, { recursive: true });
+  await writeFile(join(webRoot, "index.html"), "<!doctype html><html><body>Clew</body></html>", "utf8");
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+  const secret = "synthetic-onboarding-secret-".repeat(3);
+
+  // Unset or blank leaves onboardingMediaBaseUrl strictly omitted.
+  const unsetCfg = await websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: join(root, "unset"),
+    CLEW_WEBSITE_SECRET: secret,
+  });
+  assert.equal(Object.hasOwn(unsetCfg, "onboardingMediaBaseUrl"), false);
+
+  const blankCfg = await websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: join(root, "blank"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ONBOARDING_MEDIA_BASE_URL: "   ",
+  });
+  assert.equal(Object.hasOwn(blankCfg, "onboardingMediaBaseUrl"), false);
+
+  // Development allows HTTPS or loopback HTTP and strips trailing slashes.
+  const devHttps = await websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: join(root, "dev-https"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ONBOARDING_MEDIA_BASE_URL: "  https://cdn.example.com/clew/onboarding-media///  ",
+  });
+  assert.equal(devHttps.onboardingMediaBaseUrl, "https://cdn.example.com/clew/onboarding-media");
+
+  const devLoopback = await websiteConfig({
+    CLEW_WEBSITE_DATA_DIR: join(root, "dev-loopback"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ONBOARDING_MEDIA_BASE_URL: "http://127.0.0.1:9000/guides/",
+  });
+  assert.equal(devLoopback.onboardingMediaBaseUrl, "http://127.0.0.1:9000/guides");
+
+  // Production enforces HTTPS only (even loopback HTTP is rejected).
+  const prodHttps = await websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "prod-https"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ONBOARDING_MEDIA_BASE_URL: "https://oss.example.com/",
+  });
+  assert.equal(prodHttps.onboardingMediaBaseUrl, "https://oss.example.com");
+
+  await assert.rejects(websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "prod-http-loopback"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ONBOARDING_MEDIA_BASE_URL: "http://127.0.0.1:9000/guides",
+  }), /CLEW_ONBOARDING_MEDIA_BASE_URL/);
+
+  for (const badUrl of [
+    "http://cdn.example.com/guides",
+    "https://*.example.com/guides",
+    "https://user:pass@cdn.example.com/guides",
+    "https://@cdn.example.com/guides",
+    "https://cdn.example.com/guides?v=1",
+    "https://cdn.example.com/guides?",
+    "https://cdn.example.com/guides#top",
+    "https://cdn.example.com/guides#",
+    "/onboarding-media",
+  ]) {
+    await assert.rejects(websiteConfig({
+      CLEW_WEBSITE_DATA_DIR: join(root, "bad-url"),
+      CLEW_WEBSITE_SECRET: secret,
+      CLEW_ONBOARDING_MEDIA_BASE_URL: badUrl,
+    }), /CLEW_ONBOARDING_MEDIA_BASE_URL|Invalid onboardingMediaOrigin/, `expected rejection for ${badUrl}`);
+  }
+
+  // Server propagates normalized base URL to /v1/site and origin to static-web CSP.
+  const withMedia = await websiteHarness({}, config => {
+    config.webRoot = webRoot;
+    config.onboardingMediaBaseUrl = "https://cdn.example.com/clew/onboarding-media///";
+  });
+  t.after(() => withMedia.dispose());
+
+  assert.deepEqual(await (await withMedia.request("/v1/site")).json(), {
+    authentication: "guest",
+    guestAccessEnabled: true,
+    emailAvailable: true,
+    onboardingMediaBaseUrl: "https://cdn.example.com/clew/onboarding-media",
+  });
+
+  const indexRes = await withMedia.request("/");
+  assert.equal(indexRes.status, 200);
+  const csp = indexRes.headers.get("content-security-policy") ?? "";
+  assert.ok(csp.includes("img-src 'self' data: https://cdn.example.com;"));
+  assert.ok(csp.includes("media-src 'self' https://cdn.example.com;"));
+  assert.equal(indexRes.headers.get("referrer-policy"), "no-referrer");
+
+  // Direct createWebsiteServer also enforces production HTTPS check.
+  await assert.rejects(createWebsiteServer({
+    origin: "https://clew.example.com",
+    port: 43198,
+    host: "127.0.0.1",
+    dataRoot: join(root, "direct-prod-http"),
+    secret,
+    production: true,
+    adminEmails: [],
+    onboardingMediaBaseUrl: "http://127.0.0.1:9000/guides",
+  }, { autoRunTasks: false }), /CLEW_ONBOARDING_MEDIA_BASE_URL/);
+});
+
+test("CLEW_ICP_NUMBER and CLEW_PSB_RECORD omit blank values, reject control chars, and expose trimmed values on /v1/site", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-site-filing-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const secret = "s".repeat(48);
+
+  const blankCfg = await websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "blank"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ICP_NUMBER: "   ",
+    CLEW_PSB_RECORD: "",
+  });
+  assert.equal(Object.hasOwn(blankCfg, "icpNumber"), false);
+  assert.equal(Object.hasOwn(blankCfg, "psbRecord"), false);
+
+  const validCfg = await websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "valid"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ICP_NUMBER: "  京ICP备00000001号-1  ",
+    CLEW_PSB_RECORD: "  京公网安备 11010502000001号  ",
+  });
+  assert.equal(validCfg.icpNumber, "京ICP备00000001号-1");
+  assert.equal(validCfg.psbRecord, "京公网安备 11010502000001号");
+
+  await assert.rejects(websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "bad-icp"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_ICP_NUMBER: "line1\nline2",
+  }), /CLEW_ICP_NUMBER/);
+
+  await assert.rejects(websiteConfig({
+    NODE_ENV: "production",
+    CLEW_PUBLIC_ORIGIN: "https://clew.example.com",
+    CLEW_WEBSITE_DATA_DIR: join(root, "bad-psb"),
+    CLEW_WEBSITE_SECRET: secret,
+    CLEW_PSB_RECORD: "a".repeat(101),
+  }), /CLEW_PSB_RECORD/);
+
+  const withFiling = await websiteHarness({}, config => {
+    config.icpNumber = " 京ICP备00000001号-1 ";
+    config.psbRecord = " 京公网安备 11010502000001号 ";
+  });
+  t.after(() => withFiling.dispose());
+
+  assert.deepEqual(await (await withFiling.request("/v1/site")).json(), {
+    authentication: "guest",
+    guestAccessEnabled: true,
+    emailAvailable: true,
+    icpNumber: "京ICP备00000001号-1",
+    psbRecord: "京公网安备 11010502000001号",
+  });
+});

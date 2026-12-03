@@ -1,0 +1,16 @@
+{
+  "name": "@clew/model-gateway",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.111",
+    "@ai-sdk/google": "^4.0.128",
+    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/openai-compatible": "^3.0.96",
+    "@clew/capture-contracts": "0.1.0",
+    "ai": "^7.0.184",
+    "zod": "^4.6.7"
+  }
+}

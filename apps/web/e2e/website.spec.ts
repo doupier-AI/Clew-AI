@@ -1,0 +1,231 @@
+import { expect, test, type Page } from "@playwright/test";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { createWebsiteServer } from "../../api/dist/website/server.js";
+
+async function ready(page: Page) {
+  await expect(page.getByRole("link", { name: /新对话/ })).toBeVisible();
+  const currentUrl = new URL(page.url());
+  const pathname = currentUrl.pathname;
+  if (!pathname.startsWith("/settings")) {
+    const state = await (await page.request.get(`${currentUrl.origin}/v1/settings/personalization`)).json().catch(() => ({ onboardingCompleted: true }));
+    if (!state.onboardingCompleted) {
+      const skip = page.getByRole("button", { name: "跳过", exact: true });
+      await expect(skip).toBeVisible();
+      await skip.click();
+      await expect(skip).toBeHidden();
+    }
+  }
+  const muted = await page.request.put(`${currentUrl.origin}/v1/settings/feature-guides`, {
+    headers: { Origin: currentUrl.origin },
+    data: { dismissedAll: true },
+  });
+  expect(muted.ok()).toBe(true);
+}
+
+async function emailAccess(page: Page, email: string, mode: "bind" | "login") {
+  await page.goto("/settings/account");
+  await ready(page);
+  await page.getByRole("radio", { name: mode === "bind" ? "注册并保存当前记录" : "登录已有账号", exact: true }).click();
+  await page.getByLabel("邮箱", { exact: true }).fill(email);
+  await page.getByRole("button", { name: "发送验证码", exact: true }).click();
+  await expect(page.getByLabel("邮箱验证码")).toBeVisible();
+  const otp = await readFile(join(process.env.CLEW_WEBSITE_E2E_ROOT!, email + ".otp"), "utf8");
+  await page.getByLabel("邮箱验证码").fill(otp);
+  await page.getByRole("button", { name: mode === "bind" ? "绑定邮箱并保存记录" : "登录并切换记录", exact: true }).click();
+  await expect(page.getByText(`已登录邮箱：${email}`, { exact: true })).toBeVisible();
+}
+
+async function savePersonalDeepSeekKey(page: Page, apiKey: string) {
+  const row = page.getByRole("listitem").filter({ has: page.getByLabel("DeepSeek API Key", { exact: true }) });
+  const input = row.getByLabel("DeepSeek API Key", { exact: true });
+  await input.fill(apiKey);
+  await row.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(row.getByText("已保存并拉取模型")).toBeVisible();
+  await expect(input).toHaveValue("");
+}
+
+test("chat and translation use independent connections while images and adjacent selections retain their document positions", async ({ page, browser, baseURL }) => {
+  await page.goto("/settings/models"); await ready(page);
+  await page.getByRole("combobox", { name: "文档翻译模型" }).click();
+  await page.getByRole("option", { name: /deepseek-flash/ }).first().click();
+  await expect.poll(async () => (await (await page.request.get("/v1/model-routing")).json()).routes.find((route: any) => route.purpose === "translation")?.modelId).toBe("deepseek-flash");
+  const translationRouting = await (await page.request.get("/v1/model-routing")).json();
+  const translationRoute = translationRouting.routes.find((route: any) => route.purpose === "translation");
+  expect(translationRouting.translationThinking).toBe("off");
+  const saved = await page.request.post("/v1/provider-profiles", { headers: { Origin: baseURL! }, data: { providerId: "openai", displayName: "Browser personal", model: "gpt-4.1-mini", apiKey: "synthetic-browser-key" } });
+  expect(saved.ok()).toBe(true);
+  await page.reload();
+  await page.getByRole("combobox", { name: "默认对话模型" }).click();
+  await page.getByRole("option", { name: /gpt-4\.1-mini/ }).first().click();
+  await expect.poll(async () => (await (await page.request.get("/v1/model-routing")).json()).routes.find((route: any) => route.purpose === "chat")?.modelId).toBe("gpt-4.1-mini");
+  await page.goto("/research/new");
+  await ready(page);
+  await expect(page.getByRole("button", { name: /选择模型，gpt-4\.1-mini · Browser personal/ })).toBeVisible();
+  const routing = await (await page.request.get("/v1/model-routing")).json();
+  expect(routing.routes.find((route: any) => route.purpose === "translation")).toEqual(translationRoute);
+  await page.goto("/documents/new");
+  await page.getByLabel("文档", { exact: true }).setInputFiles({ name: "structure.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-controlled-browser-fixture") });
+  await page.locator("label", { hasText: "翻译为中文" }).click(); await page.getByRole("button", { name: "导入", exact: true }).click();
+  await page.waitForURL(/\/nodes\/[^/]+\/documents\/[^/]+$/);
+  const id = new URL(page.url()).pathname.split("/").at(-1)!;
+  await expect.poll(async () => (await (await page.request.get(`/v1/document-sessions/${id}`)).json()).translationTask?.status).toBe("completed");
+  await page.reload();
+  const view = await (await page.request.get(`/v1/document-sessions/${id}`)).json();
+  expect(view.translationTask.model.providerProfileId).toBe(routing.routes.find((route: any) => route.purpose === "translation").profileId);
+  const article = page.locator("article[data-content-kind='snapshot']");
+  await expect(article.getByRole("img")).toHaveCount(2);
+  const order = await article.locator("[data-block-id]").evaluateAll(blocks => blocks.map(block => ({ text: block.textContent, images: block.querySelectorAll("img").length })));
+  expect(order.findIndex(block => block.images === 1)).toBeGreaterThan(order.findIndex(block => block.text?.includes("Introduction")));
+  expect(order.findIndex(block => block.text?.includes("Figure 1"))).toBeLessThan(order.findIndex(block => block.text?.includes("Conclusion")));
+  const image = article.getByRole("img").first();
+  await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.complete && element.naturalWidth > 0)).toBe(true);
+  const other = await browser.newContext();
+  try { const outsider = await other.newPage(); await outsider.goto(baseURL!); await ready(outsider); expect((await outsider.request.get(new URL((await image.getAttribute("src"))!, baseURL!).href)).status()).toBe(404); }
+  finally { await other.close(); }
+  const textBlock = article.locator("[data-block-text]").filter({ hasText: "after" }).first();
+  await textBlock.evaluate(element => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const text = walker.currentNode as Text, offset = text.data.indexOf("after"); if (offset < 0) continue;
+      const range = document.createRange(); range.setStart(text, offset); range.setEnd(text, offset + 5);
+      const selection = window.getSelection()!; selection.removeAllRanges(); selection.addRange(range);
+      document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true })); return;
+    }
+    throw new Error("Adjacent image text missing");
+  });
+  const citing = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith(`/v1/research-sessions/${view.document.sessionId}/selections`));
+  await page.getByRole("button", { name: "引用", exact: true }).click();
+  const citation = await citing;
+  expect(citation.status()).toBe(201);
+  const block = view.currentContent.blocks.find((item: any) => item.text.includes("after"));
+  expect((await citation.json()).selection.anchor.exact).toBe("after");
+  const listed = await (await page.request.get(`/v1/research-sessions/${view.document.sessionId}/selections`)).json();
+  const selection = listed.find((item: any) => item.anchor.exact === "after");
+  expect(selection.anchor.blockId).toBe(block.id); expect(selection.anchor.startOffset).toBe(block.text.indexOf("after"));
+});
+
+test("open directly, bind existing guest records, recover on another device and isolate logout across tabs", async ({ page, browser }, info) => {
+  const oldTab = await page.context().newPage();
+  let starts = 0;
+  page.context().on("request", request => { if (request.url().endsWith("/v1/auth/sign-in/anonymous")) starts++; });
+  await Promise.all([page.goto("/research/new"), oldTab.goto("/research/new")]);
+  await ready(page); await ready(oldTab);
+  expect(starts).toBe(1);
+  await expect(page.getByLabel("邮箱", { exact: true })).toHaveCount(0);
+  const visitor = await (await page.request.get("/v1/me")).json();
+  expect(visitor.guest).toBe(true);
+  await page.getByLabel("输入消息").fill("Alice 专属对话");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.waitForURL(/\/nodes\/[^/]+$/);
+  const chat = page.url();
+  await expect(page.locator(".direct-message__body").getByText("这是账号隔离测试的回答。", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.locator(".direct-message__body").getByText("Alice 专属对话", { exact: true })).toBeVisible();
+  expect((await (await page.request.get("/v1/me")).json()).id).toBe(visitor.id);
+  await oldTab.goto(chat);
+  await expect(oldTab.locator(".direct-message__body").getByText("Alice 专属对话", { exact: true })).toBeVisible();
+  await oldTab.getByLabel("输入消息").fill("Alice 未发送的私有草稿");
+  await page.goto("/settings/quota");
+  await expect(page.getByText("一次性赠送", { exact: true })).toBeVisible();
+  await expect(page.getByText("¥1", { exact: true }).first()).toBeVisible();
+  await page.goto("/settings/providers");
+  await savePersonalDeepSeekKey(page, "synthetic-personal-key");
+  await emailAccess(page, "alice@example.com", "bind");
+  const bound = await (await page.request.get("/v1/me")).json();
+  expect(bound.id).toBe(visitor.id); expect(bound.guest).toBe(false);
+  await expect(oldTab.getByLabel("输入消息")).toHaveValue("Alice 未发送的私有草稿");
+  await page.screenshot({ path: info.outputPath("website-optional-account.png"), fullPage: true });
+
+  const secondDevice = await browser.newContext();
+  try {
+    const other = await secondDevice.newPage();
+    await other.goto("/research/new"); await ready(other);
+    expect((await (await other.request.get("/v1/me")).json()).id).not.toBe(visitor.id);
+    expect(await (await other.request.get("/v1/research-sessions")).json()).toEqual([]);
+    await emailAccess(other, "alice@example.com", "login");
+    expect((await (await other.request.get("/v1/me")).json()).id).toBe(visitor.id);
+    expect((await (await other.request.get("/v1/account/provider")).json()).configured).toBe(true);
+    await other.goto(chat);
+    await expect(other.locator(".direct-message__body").getByText("Alice 专属对话", { exact: true })).toBeVisible();
+  } finally { await secondDevice.close(); }
+
+  await page.getByRole("button", { name: "退出登录，返回访客体验", exact: true }).click();
+  await expect(page.getByText(/正在以访客身份体验/)).toBeVisible();
+  await expect(oldTab.locator("body")).not.toContainText("Alice 专属对话");
+  await oldTab.goto("/research/new"); await ready(oldTab);
+  await expect(oldTab.getByLabel("输入消息")).toHaveValue("");
+  expect(await (await page.request.get("/v1/research-sessions")).json()).toEqual([]);
+  const fresh = await (await page.request.get("/v1/me")).json();
+  expect(fresh.id).not.toBe(visitor.id);
+  expect((await (await oldTab.request.get("/v1/me")).json()).id).toBe(fresh.id);
+  await oldTab.close();
+});
+
+test("an exhausted guest trial can continue the same chat with an explicitly selected personal key", async ({ page }) => {
+  await page.goto("/research/new"); await ready(page);
+  await page.getByLabel("输入消息").fill("耗尽免费额度");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.waitForURL(/\/nodes\/[^/]+$/);
+  const chat = page.url();
+  await expect(page.locator(".direct-message__body").getByText("这是账号隔离测试的回答。", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "配置个人 API Key 继续使用" })).toBeVisible();
+  const before = await (await page.request.get("/v1/account/usage")).json();
+  expect(before.availableCny).toBe(0);
+  await page.getByRole("link", { name: "配置个人 API Key 继续使用" }).click();
+  await savePersonalDeepSeekKey(page, "synthetic-quota-personal-key");
+  await page.goto(chat);
+  await page.getByRole("button", { name: /选择模型/ }).click();
+  await page.getByRole("dialog", { name: "选择模型" }).locator("section[aria-label='DeepSeek']").getByRole("button", { name: "deepseek-flash", exact: true }).click();
+  await page.getByLabel("输入消息").fill("使用我的 Key 继续");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.locator(".direct-message__body").getByText("这是账号隔离测试的回答。", { exact: true })).toHaveCount(2);
+  const after = await (await page.request.get("/v1/account/usage")).json();
+  expect(after.spentCny).toBe(before.spentCny);
+  expect(page.url()).toBe(chat);
+});
+
+test("visiting another instance on the same host preserves an existing login and migrates its legacy cookie", async ({ page, baseURL }) => {
+  const root = await mkdtemp(join(resolve("e2e/.runtime"), "website-cookie-isolation-"));
+  const reservation = createServer();
+  await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
+  const port = (reservation.address() as { port: number }).port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const otherOrigin = `http://127.0.0.1:${port}`;
+  const other = await createWebsiteServer({ origin: otherOrigin, dataRoot: root, port, host: "127.0.0.1",
+    secret: "synthetic-browser-test-secret-".repeat(3), production: false, adminEmails: [], webRoot: resolve("dist"),
+  }, { autoRunTasks: false });
+  try {
+    await new Promise<void>(resolve => other.server.listen(port, "127.0.0.1", resolve));
+    await page.goto("/research/new"); await ready(page);
+    const original = await (await page.request.get(`${baseURL}/v1/me`)).json();
+    const created = await page.request.post(`${baseURL}/v1/research-sessions`, {
+      headers: { Origin: baseURL!, "Idempotency-Key": randomUUID() }, data: { title: "主实例保留的会话" },
+    });
+    expect(created.status()).toBe(201);
+    const savedSession = await created.json();
+    const scoped = (await page.context().cookies(baseURL!)).find(cookie => cookie.name.startsWith("clew-") && cookie.name.endsWith(".session_token"))!;
+    expect(scoped).toBeTruthy();
+    // Model an existing user's pre-upgrade credential in the actual browser jar.
+    await page.context().addCookies([{ ...scoped, name: "better-auth.session_token" }]);
+    await page.context().clearCookies({ name: scoped.name });
+    await page.goto(`${otherOrigin}/research/new`); await ready(page);
+    const second = await (await page.request.get(`${otherOrigin}/v1/me`)).json();
+    expect(second.id).not.toBe(original.id);
+    expect(await (await page.request.get(`${otherOrigin}/v1/research-sessions`)).json()).toEqual([]);
+    expect((await page.context().cookies()).find(cookie => cookie.name === "better-auth.session_token")?.value).toBe(scoped.value);
+    await page.goto(`${baseURL}/research/new`); await ready(page);
+    expect((await (await page.request.get(`${baseURL}/v1/me`)).json()).id).toBe(original.id);
+    const savedChat = page.getByRole("complementary", { name: "会话列表" }).getByRole("link", { name: /^主实例保留的会话/ });
+    await expect(savedChat).toBeVisible();
+    await expect(savedChat).toHaveAttribute("href", `/nodes/${savedSession.id}`);
+    expect((await page.context().cookies()).find(cookie => cookie.name === scoped.name)?.value).toBe(scoped.value);
+    // Both scoped cookies now coexist; repeatedly switching does not replace either.
+    await page.goto(`${otherOrigin}/research/new`); await ready(page);
+    expect((await (await page.request.get(`${otherOrigin}/v1/me`)).json()).id).toBe(second.id);
+    await page.goto(`${baseURL}/research/new`); await ready(page);
+    expect((await (await page.request.get(`${baseURL}/v1/me`)).json()).id).toBe(original.id);
+  } finally { await other.close(); await rm(root, { recursive: true, force: true }); }
+});

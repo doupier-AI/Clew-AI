@@ -1,0 +1,848 @@
+/* Clew Declarative Math/Geometry Visualization (V2 2D / V3 3D Shared Surface)
+ * 严守三项零 CLS 红线：
+ * 1. .clew-viz-card__stage 首帧即锁定高度（clamp），骨架/正常/离屏/错误态 0px 高度跳变；
+ * 2. 离屏停帧绝不 display:none 或塌陷外框尺寸；
+ * 3. 控制条采用固定结构底栏，坐标读数与错误提示采用绝对定位覆盖层，不撑开文档流。
+ */
+
+.clew-viz-card,
+.markdown-viz {
+  margin: var(--markdown-space-flow) 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.clew-viz-card--3d {
+  background: var(--surface);
+  border-color: var(--line);
+}
+
+.clew-viz-card__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 0.75rem;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.clew-viz-card__title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clew-viz-card__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.clew-viz-card__title {
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clew-viz-card__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.clew-viz-card__action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.clew-viz-card__action-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.clew-viz-card__action-btn:focus-visible,
+.clew-viz-icon-btn:focus-visible,
+.clew-viz-pill-btn:focus-visible,
+.clew-viz-text-btn:focus-visible,
+.clew-viz-step-btn:focus-visible,
+.clew-viz-layer-chip:focus-visible,
+.clew-viz-layer-row:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: -2px;
+}
+
+.clew-viz-card__action-btn:disabled,
+.clew-viz-text-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 首帧确定性锁高舞台（0px CLS 红线） */
+.clew-viz-card__stage {
+  position: relative;
+  width: 100%;
+  height: clamp(320px, 42vh, 420px);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.clew-viz-card--compact .clew-viz-card__stage {
+  height: clamp(200px, 28vh, 240px);
+}
+
+.clew-viz-card__canvas-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.clew-viz-card__canvas-layer[hidden] {
+  display: none;
+}
+
+.clew-viz-2d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.clew-viz-2d--interactive {
+  cursor: grab;
+  touch-action: none;
+}
+
+.clew-viz-2d--interactive.is-dragging {
+  cursor: grabbing;
+}
+
+.clew-viz-2d__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 绝对定位悬浮坐标读数（绝不撑开文档流） */
+.clew-viz-card__crosshair {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: var(--z-base);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  color: var(--ink-body);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: var(--shadow-1dp);
+}
+
+/* 绝对定位错误覆盖层（0px 高度抖动） */
+.clew-viz-card__error-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-base);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  color: var(--muted);
+  text-align: center;
+}
+
+.clew-viz-card__error-text {
+  margin: 0;
+  max-width: 34rem;
+  color: var(--ink-body);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.clew-viz-card__error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 绝对定位源码覆盖层（切源码 0px 高度变化） */
+.clew-viz-card .clew-viz-card__source-view {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-base);
+  margin: 0;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-subtle);
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+/* 骨架加载占位（位于锁高舞台内，闭合后 0px 跳变） */
+.clew-viz-card__skeleton {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.clew-viz-card__skeleton-grid {
+  position: absolute;
+  inset: 20px 24px 28px 36px;
+  border-left: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  background-image:
+    linear-gradient(to right, var(--line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+  background-size: 48px 48px;
+  opacity: 0.55;
+}
+
+.clew-viz-card__skeleton-label {
+  position: relative;
+  z-index: var(--z-base);
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* 3D <Space3D> 暗场舞台、投影标签、悬浮 HUD 提示与无 WebGL 降级覆盖层（全程 0px CLS） */
+.clew-viz-card--3d .clew-viz-card__stage {
+  background: var(--space-bg);
+}
+
+.clew-viz-3d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  background: var(--space-bg);
+}
+
+.clew-viz-3d--inline {
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.clew-viz-3d--inline.is-dragging {
+  cursor: grabbing;
+}
+
+.clew-viz-3d--modal {
+  cursor: grab;
+  touch-action: none;
+}
+
+.clew-viz-3d__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.clew-viz-3d__labels {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-base);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.clew-viz-3d__label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.clew-viz-3d__label--axis {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 600;
+  font-size: 0.78rem;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78);
+}
+
+.clew-viz-3d__label--point {
+  padding: 1px 6px;
+  border: 1px solid var(--space-line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--space-bg) 82%, transparent);
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  font-weight: 500;
+  box-shadow: var(--space-shadow-1dp);
+}
+
+/* 绝对定位悬浮提示（绝不撑开文档流） */
+.clew-viz-3d__hud {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  z-index: var(--z-base);
+  padding: 2px 8px;
+  border: 1px solid var(--space-line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--space-bg) 78%, transparent);
+  color: var(--space-muted);
+  font-family: var(--font-sans);
+  font-size: 0.68rem;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.clew-viz-3d__hud--modal {
+  top: 10px;
+  bottom: auto;
+  left: 12px;
+  font-size: 0.72rem;
+}
+
+/* 绝对定位 WebGL 降级覆盖层（锁高舞台内 0px 跳变） */
+.clew-viz-3d__fallback {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-base);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  background: var(--space-bg);
+  color: var(--space-ink);
+  text-align: center;
+}
+
+.clew-viz-3d__fallback-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--space-line-strong);
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--space-accent-ink);
+}
+
+.clew-viz-3d__fallback-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--space-ink);
+}
+
+.clew-viz-3d__fallback-meta {
+  margin: 0;
+  max-width: 32rem;
+  font-size: 0.8rem;
+  color: var(--space-muted);
+}
+
+/* 语法/求值失败一行紧凑可折叠降级条 */
+.markdown-viz--fallback {
+  background: var(--surface-subtle);
+}
+
+.markdown-viz__fallback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 2.25rem;
+  padding: 0.25rem 0.5rem 0.25rem 0.75rem;
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 0.8125rem;
+  user-select: none;
+}
+
+.markdown-viz__fallback-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.markdown-viz__error {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-viz--fallback > pre {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.markdown-viz__source-truth {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: pre;
+}
+
+/* ---------- 固定结构控制底栏（首帧按 AST 同步决定，交互零抖动） ---------- */
+
+.clew-viz-card__controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-subtle);
+  user-select: none;
+}
+
+.clew-viz-timeline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+}
+
+.clew-viz-timeline__scrubber {
+  flex: 1 1 auto;
+  min-width: 80px;
+}
+
+.clew-viz-timeline__readout {
+  min-width: 3rem;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.clew-viz-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clew-viz-icon-btn:hover {
+  background: var(--hover);
+}
+
+.clew-viz-icon-btn--accent {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.clew-viz-icon-btn--accent:hover {
+  background: var(--accent-hover);
+}
+
+.clew-viz-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-body);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clew-viz-pill-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.clew-viz-text-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clew-viz-text-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.clew-viz-slider {
+  accent-color: var(--accent);
+  cursor: pointer;
+  height: 4px;
+}
+
+/* 内联参数行 */
+.clew-viz-params-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.clew-viz-params-row__list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.clew-viz-param-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 180px;
+  flex: 1 1 200px;
+  max-width: 320px;
+  font-size: 0.75rem;
+  color: var(--ink-body);
+}
+
+.clew-viz-param-inline__label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 10rem;
+}
+
+.clew-viz-param-inline__slider {
+  flex: 1 1 auto;
+  min-width: 72px;
+}
+
+.clew-viz-param-inline__value {
+  min-width: 2.75rem;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+/* 步骤条与固定高度说明行 */
+.clew-viz-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.clew-viz-steps__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clew-viz-step-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-body);
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-ui), border-color 120ms var(--ease-ui), color 120ms var(--ease-ui);
+}
+
+.clew-viz-step-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.clew-viz-step-btn.is-active {
+  border-color: var(--accent);
+  background: var(--selection-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.clew-viz-steps__caption {
+  margin: 0;
+  height: 1.4em;
+  line-height: 1.4;
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 内联图例/图层开关 */
+.clew-viz-layers-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clew-viz-layer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  max-width: 100%;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-body);
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.clew-viz-layer-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.clew-viz-layer-chip.is-hidden {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.clew-viz-layer-chip__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 14rem;
+}
+
+.clew-viz-layer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* ---------- 大弹窗内画布、侧栏参数与图层抽屉 ---------- */
+
+.clew-viz-modal-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.clew-viz-modal-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.clew-viz-sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.clew-viz-sidebar-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clew-viz-sidebar-section__title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.clew-viz-sidebar-params {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.clew-viz-param-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.clew-viz-param-field__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.76rem;
+}
+
+.clew-viz-param-field__label {
+  color: var(--ink-body);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clew-viz-param-field__value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.clew-viz-sidebar-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clew-viz-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.clew-viz-layer-row:hover {
+  background: var(--hover);
+}
+
+.clew-viz-layer-row.is-hidden {
+  opacity: 0.48;
+}
+
+.clew-viz-layer-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clew-viz-modal-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* .surface-dark 3D 弹窗深石墨暗场与图层抽屉精修 */
+.viz-modal--dark .viz-modal__stage {
+  background: var(--space-bg);
+}
+
+.viz-modal--dark .viz-modal__sidebar {
+  background: var(--space-surface-subtle);
+  border-left-color: var(--space-line);
+}
+
+.viz-modal--dark .clew-viz-layer-row {
+  background: var(--space-surface);
+  border-color: var(--space-line);
+  color: var(--space-ink);
+}
+
+.viz-modal--dark .clew-viz-layer-row:hover {
+  background: var(--space-hover);
+}
+
+@media (max-width: 760px) {
+  .viz-modal--dark .viz-modal__body {
+    flex-direction: column;
+  }
+
+  .viz-modal--dark .viz-modal__sidebar {
+    width: 100%;
+    max-height: 36%;
+    border-left: 0;
+    border-top: 1px solid var(--space-line);
+  }
+}

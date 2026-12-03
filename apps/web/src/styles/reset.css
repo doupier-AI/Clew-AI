@@ -1,0 +1,196 @@
+/* Clew Base Reset & Shared Structural Primitives */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+
+#root {
+  min-height: 100dvh;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--accent);
+}
+
+h1,
+h2,
+h3,
+p {
+  margin-top: 0;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.form-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 0.9375rem;
+}
+
+/* ---------- Skeleton Placeholders ---------- */
+
+.skeleton-group {
+  display: grid;
+  gap: 8px;
+}
+
+.skeleton-stack {
+  display: grid;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.skeleton--text {
+  height: 0.875rem;
+  border-radius: 6px;
+  background: var(--line);
+}
+
+.skeleton--title {
+  height: 1.5rem;
+  border-radius: 6px;
+  background: var(--line);
+}
+
+.skeleton--block {
+  height: 4.5rem;
+  border-radius: 12px;
+  background: var(--line);
+  opacity: 0.55;
+}
+
+/* ---------- Fallback Page Layout ---------- */
+
+.page {
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+.page--start,
+.page--session {
+  max-width: 42rem;
+}
+
+.page__title {
+  margin: 0 0 10px;
+  font-family: var(--font-serif);
+  font-size: 1.625rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.page__lead {
+  margin: 0 0 16px;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+/* ---------- Batch Selection Shared Layout ---------- */
+
+.batch-selection__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.batch-selection__content {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.batch-selection__control {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.batch-selection__checkbox {
+  display: grid;
+  place-items: center;
+  width: 1rem;
+  height: 1rem;
+  border: 1.5px solid var(--muted);
+  border-radius: 4px;
+  color: var(--surface);
+  font-size: 0.6875rem;
+  line-height: 1;
+  transition: background 0.12s var(--ease-ui), border-color 0.12s var(--ease-ui);
+}
+
+.batch-selection__checkbox--checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.batch-selection__control:focus-visible .batch-selection__checkbox {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-focus) 32%, transparent);
+}
+
+.batch-selection__bar {
+  position: sticky;
+  z-index: var(--z-sticky);
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+}
+
+.batch-selection__count {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.batch-selection__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

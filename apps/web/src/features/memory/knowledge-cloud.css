@@ -1,0 +1,672 @@
+/* Full-page Dark 3D Brain Cloud (#202426, Blueprint §7 B1 & Delta §3.9) */
+
+.brain-cloud {
+  --cloud-space: #202426;
+  --cloud-surface: #272b2d;
+  --cloud-surface-hover: #333739;
+  --cloud-ink: #eef1f2;
+  --cloud-body: #cfd4d6;
+  --cloud-muted: #92979a;
+  --cloud-line: #373c3f;
+  --cloud-cluster-0: #dbd5cd;
+  --cloud-cluster-1: #b5afa7;
+  --cloud-cluster-2: #918b84;
+  color-scheme: dark;
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--cloud-ink);
+  background: var(--cloud-space);
+}
+
+.brain-cloud__header {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 22px 24px;
+  pointer-events: none;
+}
+
+.brain-cloud__header > * {
+  pointer-events: auto;
+}
+
+.brain-cloud__heading {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.brain-cloud__header h1 {
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  font-weight: 500;
+  margin: 0;
+  letter-spacing: 0.08em;
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.brain-cloud__count {
+  color: var(--cloud-muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.brain-cloud__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.brain-cloud__dof-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brain-cloud__dof-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #6c7275;
+  flex-shrink: 0;
+}
+
+.brain-cloud__dof-toggle.is-active {
+  border-color: rgba(231, 121, 59, 0.52);
+  color: #ffffff;
+}
+
+.brain-cloud__dof-toggle.is-active .brain-cloud__dof-dot {
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+}
+
+.brain-cloud__workspace,
+.brain-cloud__stage,
+.brain-cloud__viewport {
+  position: absolute;
+  inset: 0;
+}
+
+.brain-cloud__stage {
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.brain-cloud__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.brain-cloud__canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.brain-cloud__labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.brain-cloud__labels button {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin: 0;
+  pointer-events: auto;
+  border: 0;
+  cursor: pointer;
+  line-height: 1.5;
+  transition: opacity 0.16s ease, color 0.15s ease;
+}
+
+.brain-cloud__group-label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: #aeb4b7;
+  background: rgba(32, 36, 38, 0.56);
+  padding: 2px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.brain-cloud__group-label::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--cluster-color);
+  vertical-align: middle;
+}
+
+.brain-cloud__node-label {
+  font-family: var(--font-serif);
+  color: #e2e6e8;
+  background: transparent;
+  text-shadow: 0 1px 10px rgba(18, 21, 22, 0.95);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brain-cloud__node-label:hover,
+.brain-cloud__node-label:focus-visible,
+.brain-cloud__group-label:focus-visible {
+  color: #ffffff;
+  background: rgba(39, 43, 45, 0.92);
+  outline: 1px solid #53585b;
+}
+
+.brain-cloud__node-label.is-selected {
+  font-weight: 600;
+  color: #ffb686;
+  background: rgba(39, 43, 45, 0.88);
+}
+
+.brain-cloud__node-label.is-match {
+  box-shadow: inset 0 -1px var(--accent);
+}
+
+.brain-cloud__node-label.is-muted {
+  color: var(--cloud-muted);
+  opacity: 0.42;
+}
+
+.brain-cloud__tools {
+  position: absolute;
+  bottom: 24px;
+  left: 32px;
+  display: flex;
+  gap: 4px;
+  background: rgba(39, 43, 45, 0.92);
+  border: 1px solid var(--cloud-line);
+  border-radius: 6px;
+  padding: 4px;
+}
+
+.brain-cloud .clew-ui-btn--ghost {
+  color: #dce0e2;
+  background: var(--cloud-surface);
+  border: 1px solid var(--cloud-line);
+  border-radius: 6px;
+  font-size: 0.8125rem;
+  min-height: 2.15rem;
+  padding: 0.35rem 0.65rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s var(--ease-ui), color 0.15s var(--ease-ui), border-color 0.15s var(--ease-ui), transform 0.12s var(--ease-ui);
+}
+
+.brain-cloud .clew-ui-btn--ghost:hover:not(:disabled),
+.brain-cloud .clew-ui-btn--ghost:focus-visible {
+  color: #ffffff;
+  background: var(--cloud-surface-hover);
+  border-color: #53585b;
+}
+
+.brain-cloud .clew-ui-btn--ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.brain-cloud__tools .clew-ui-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.brain-cloud__tools .clew-ui-btn--ghost:hover:not(:disabled),
+.brain-cloud__tools .clew-ui-btn--ghost:focus-visible {
+  background: var(--cloud-surface-hover);
+  border-color: #4a5054;
+}
+
+.brain-cloud__gesture {
+  position: absolute;
+  bottom: 1.75rem;
+  right: 100px;
+  color: var(--cloud-muted);
+  font-size: 0.75rem;
+  margin: 0;
+  pointer-events: none;
+}
+
+.brain-cloud__gesture span {
+  display: none;
+}
+
+.brain-cloud__status {
+  position: fixed;
+  top: 4.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(34rem, calc(100vw - 2rem));
+  z-index: var(--z-sticky);
+  pointer-events: none;
+  font-size: 0.75rem;
+  color: #cfd4d6;
+  text-align: center;
+}
+
+.brain-cloud__status p {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(39, 43, 45, 0.94);
+  border: 1px solid var(--cloud-line);
+  pointer-events: auto;
+  animation: cloud-toast-in 0.2s var(--ease-ui) both;
+}
+
+.brain-cloud__status button {
+  pointer-events: auto;
+  color: #ffb686;
+  border: 1px solid rgba(231, 121, 59, 0.4);
+  border-radius: 4px;
+  background: rgba(231, 121, 59, 0.12);
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+@keyframes cloud-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.brain-cloud__browse {
+  position: absolute;
+  top: 5rem;
+  right: 24px;
+  bottom: 96px;
+  z-index: var(--z-panel);
+  width: 21rem;
+  max-width: calc(100% - 2rem);
+  background: rgba(39, 43, 45, 0.97);
+  border: 1px solid var(--cloud-line);
+  border-radius: 12px;
+  padding: 16px;
+  overflow-y: auto;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+}
+
+.brain-cloud__browse .memory-search {
+  margin: 0 0 12px;
+  font-size: 0.75rem;
+  color: var(--cloud-muted);
+}
+
+.brain-cloud__browse .memory-search input {
+  padding: 0.55rem 0.7rem;
+  font-size: 0.8125rem;
+  background: #202426;
+  border: 1px solid var(--cloud-line);
+  color: var(--cloud-ink);
+  border-radius: 6px;
+}
+
+.brain-cloud__browse .memory-search input::placeholder {
+  color: #777c7f;
+}
+
+.brain-cloud__browse .memory-search input:focus-visible {
+  outline: 2px solid rgba(231, 121, 59, 0.55);
+  border-color: var(--accent);
+}
+
+.brain-cloud__topics-section {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--cloud-line);
+}
+
+.brain-cloud__topic-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 11.5rem;
+  overflow-y: auto;
+  display: grid;
+  gap: 3px;
+}
+
+.brain-cloud__topic-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #d0d5d7;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s var(--ease-ui), color 0.15s var(--ease-ui), border-color 0.15s var(--ease-ui);
+}
+
+.brain-cloud__topic-row:hover,
+.brain-cloud__topic-row:focus-visible {
+  background: var(--cloud-surface-hover);
+  color: #ffffff;
+  outline: none;
+}
+
+.brain-cloud__topic-row[aria-pressed="true"] {
+  background: #363a3c;
+  border-color: rgba(231, 121, 59, 0.48);
+  color: #ffffff;
+}
+
+.brain-cloud__topic-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.brain-cloud__topic-swatch.is-all {
+  background: transparent;
+  border: 1.5px solid #9ea3a6;
+}
+
+.brain-cloud__topic-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brain-cloud__topic-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cloud-muted);
+  flex-shrink: 0;
+}
+
+.brain-cloud__topic-row[aria-pressed="true"] .brain-cloud__topic-count {
+  color: #ffb686;
+}
+
+.brain-cloud__list-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 12px 0 0;
+  gap: 8px;
+}
+
+.brain-cloud__list-heading h2 {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #aeb4b7;
+  margin: 0;
+}
+
+.brain-cloud__list-heading > span {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--cloud-muted);
+}
+
+.brain-cloud__list {
+  margin-top: 8px;
+}
+
+.brain-cloud__list li {
+  border-bottom-color: var(--cloud-line);
+}
+
+.brain-cloud__list button {
+  padding: 12px 8px;
+  border-radius: 6px;
+  gap: 5px;
+  color: var(--cloud-ink);
+}
+
+.brain-cloud__list strong {
+  font-family: var(--font-serif);
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: #ffffff;
+}
+
+.brain-cloud__list span,
+.brain-cloud__list small {
+  font-size: 0.75rem;
+  line-height: 1.55;
+  color: var(--cloud-muted);
+}
+
+.brain-cloud__list button:hover,
+.brain-cloud__list button[aria-pressed="true"] {
+  background: var(--cloud-surface-hover);
+}
+
+.brain-cloud__list button[aria-pressed="true"] strong {
+  color: #ffb686;
+}
+
+.brain-cloud__no-results {
+  margin-top: 16px;
+  font-size: 0.75rem;
+  color: var(--cloud-muted);
+}
+
+.brain-cloud__empty,
+.brain-cloud__canvas-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 32px;
+  text-align: center;
+  color: var(--cloud-muted);
+  font-size: 0.875rem;
+}
+
+.brain-cloud__empty strong {
+  font-family: var(--font-serif);
+  font-size: 1.125rem;
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.brain-cloud__empty p {
+  max-width: 24rem;
+  line-height: 1.8;
+  margin-top: 8px;
+}
+
+/* Dark Graphite Anchored Detail Card inside /knowledge */
+.brain-cloud .memory-dialog--anchored {
+  inset: auto;
+  width: min(22.5rem, calc(100vw - 2rem));
+  height: min(34rem, calc(100dvh - 8rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 1.15rem 1.25rem;
+  border-color: #3b4043;
+  border-radius: 10px;
+  background: rgba(39, 43, 45, 0.96);
+  color: var(--cloud-ink);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.45);
+  z-index: var(--z-popover);
+  animation: cloud-card-appear 0.22s ease both;
+}
+
+.brain-cloud .memory-dialog--anchored .memory-dialog__drag-handle {
+  color: var(--cloud-muted);
+}
+
+.brain-cloud .memory-dialog--anchored > header h2 {
+  font-family: var(--font-serif);
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: #ffffff;
+  margin-bottom: 0.75rem;
+}
+
+.brain-cloud .memory-dialog--anchored .memory-dialog__body {
+  flex: 1;
+  font-size: 0.8125rem;
+  color: var(--cloud-body);
+}
+
+.brain-cloud .memory-dialog--anchored .memory-source-state {
+  font-size: 11px;
+  color: var(--cloud-muted);
+}
+
+.brain-cloud .memory-dialog--anchored .knowledge-body {
+  font-family: var(--font-serif);
+  color: var(--cloud-body);
+  line-height: 1.72;
+}
+
+.brain-cloud .memory-dialog--anchored .knowledge-body h1,
+.brain-cloud .memory-dialog--anchored .knowledge-body h2,
+.brain-cloud .memory-dialog--anchored .knowledge-body h3,
+.brain-cloud .memory-dialog--anchored .knowledge-body strong {
+  color: #ffffff;
+}
+
+.brain-cloud .memory-dialog--anchored .knowledge-body pre,
+.brain-cloud .memory-dialog--anchored .knowledge-body code {
+  background: #1b1e20;
+  color: #e4e8ea;
+}
+
+.brain-cloud .memory-dialog--anchored .knowledge-body table,
+.brain-cloud .memory-dialog--anchored .knowledge-body th,
+.brain-cloud .memory-dialog--anchored .knowledge-body td {
+  border-color: #3b4043;
+}
+
+.brain-cloud .memory-dialog--anchored > footer {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--cloud-line);
+}
+
+.brain-cloud .memory-dialog--anchored > footer .clew-ui-btn--primary {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  color: var(--accent-fg);
+  font-weight: 600;
+  min-height: 2.25rem;
+  cursor: pointer;
+}
+
+.brain-cloud .memory-dialog--anchored > footer .clew-ui-btn--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.brain-cloud .memory-dialog--anchored > footer .memory-dialog__return-btn {
+  justify-content: center;
+}
+
+.memory-dialog__connector {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  z-index: var(--z-panel);
+  pointer-events: none;
+}
+
+.memory-dialog__connector path {
+  stroke: var(--accent);
+  stroke-opacity: 0.68;
+  stroke-width: 1.25;
+  fill: none;
+}
+
+@keyframes cloud-card-appear {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brain-cloud .memory-dialog--anchored,
+  .brain-cloud__status p {
+    animation: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .brain-cloud__header {
+    padding: 16px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .brain-cloud__heading {
+    gap: 8px;
+  }
+  .brain-cloud__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .brain-cloud__tools {
+    left: 16px;
+    bottom: 16px;
+  }
+  .brain-cloud__status {
+    top: 7.4rem;
+  }
+  .brain-cloud__browse {
+    right: 16px;
+    top: 7.2rem;
+    bottom: 72px;
+    width: calc(100% - 2rem);
+  }
+  .brain-cloud__gesture {
+    display: none;
+  }
+  .brain-cloud .memory-dialog--anchored {
+    height: min(30rem, 56dvh);
+  }
+}

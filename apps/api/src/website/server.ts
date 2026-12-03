@@ -1,0 +1,477 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { fromNodeHeaders } from "better-auth/node";
+import { WebsiteSecrets } from "./crypto.js";
+import { createWebsiteAuth, type SendWebsiteOtp } from "./auth.js";
+import { WebsiteAccounts, WebsiteError } from "./accounts.js";
+import { WebsiteRuntimes } from "./runtimes.js";
+import {
+  isValidTrustedProxyEntry,
+  matchesTrustedProxy,
+  normalizeClientIp,
+  parseOptionalFilingRecord,
+  WEBSITE_MODELS,
+  type WebsiteConfig,
+} from "./config.js";
+import { createStaticWebHandler, parseOnboardingMediaBaseUrl } from "../static-web.js";
+import type { ResearchGenerationProvider } from "../research.js";
+import { WebsiteBilling, money, type WebsiteBillingConfig } from "./billing.js";
+import type { ModelProvider } from "@clew/model-gateway";
+import { DEFAULT_PROVIDER_REGISTRY, resolveThinkingCapability, CodexProtocolError } from "@clew/model-gateway";
+import type { ProviderProfile } from "@clew/capture-contracts";
+import { WebsiteDeletions } from "./deletions.js";
+import { waitForIdle } from "../drain.js";
+import { WebsiteConnections } from "./connections.js";
+import { ChatGptPlanConnectionError } from "../chatgpt-plan-connection.js";
+import { officialDeepSeekPrices } from "./deepseek-prices.js";
+import { listOfficialPriceCatalog } from "./price-catalog.js";
+import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
+
+export function validateWebsiteRequest(request: IncomingMessage, origin: string): void {
+  const expected = new URL(origin);
+  if (request.headers.host?.toLowerCase() !== expected.host.toLowerCase()) throw new WebsiteError(403, "invalid_host", "请求域名不匹配。");
+  if (request.headers.origin && request.headers.origin !== origin) throw new WebsiteError(403, "invalid_origin", "不允许跨站请求。");
+  if (!["GET", "HEAD", "OPTIONS"].includes(request.method ?? "GET") && request.headers.origin !== origin) throw new WebsiteError(403, "invalid_origin", "写入请求必须来自本站。");
+  if (request.headers["sec-fetch-site"] === "cross-site") throw new WebsiteError(403, "invalid_origin", "不允许跨站请求。");
+}
+
+export async function createWebsiteServer(config: WebsiteConfig, options: {
+  sendOtp?: SendWebsiteOtp;
+  researchProvider?: ResearchGenerationProvider;
+  documentParser?: import("../document-parser.js").DocumentParser;
+  autoRunTasks?: boolean;
+  physicalProvider?: (profile: ProviderProfile) => ModelProvider;
+  testRunId?: string;
+  maxActiveRuntimes?: number;
+  idleTtlMs?: number;
+  evictionIntervalMs?: number;
+  trashCleanupIntervalMs?: number;
+  trashRetentionDays?: number;
+  recoveryConcurrency?: number;
+} = {}) {
+  for (const entry of config.trustedProxies ?? []) {
+    if (!isValidTrustedProxyEntry(entry)) throw new Error(`Invalid trustedProxies entry: ${entry}`);
+  }
+  const onboardingMediaBaseUrl = parseOnboardingMediaBaseUrl(config.onboardingMediaBaseUrl, {
+    production: config.production,
+  });
+  const icpNumber = parseOptionalFilingRecord(config.icpNumber, "CLEW_ICP_NUMBER");
+  const psbRecord = parseOptionalFilingRecord(config.psbRecord, "CLEW_PSB_RECORD");
+  const onboardingMediaOrigin = onboardingMediaBaseUrl
+    ? new URL(onboardingMediaBaseUrl).origin
+    : undefined;
+  await mkdir(config.dataRoot, { recursive: true, mode: 0o700 });
+  const database = new DatabaseSync(join(config.dataRoot, "accounts.sqlite"));
+  let startupRuntimes: WebsiteRuntimes | undefined;
+  try {
+    database.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
+    const secrets = new WebsiteSecrets(config.secret);
+    const accounts = new WebsiteAccounts(database, config.adminEmails);
+    const secretId = createHash("sha256").update(secrets.derive("data-identity")).digest("hex");
+    const savedSecretId = database.prepare("SELECT value FROM website_settings WHERE key='secret_identity'").get() as { value: string } | undefined;
+    if (savedSecretId && savedSecretId.value !== secretId) throw new Error("Website secret does not match this data directory; restore its original secret");
+    database.prepare("INSERT OR IGNORE INTO website_settings VALUES ('secret_identity',?)").run(secretId);
+    const auth = await createWebsiteAuth(database, config, secrets, options.sendOtp);
+    const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
+      environment: config.production ? "production" : "development", testRunId: options.testRunId });
+    const validate = (request: IncomingMessage) => validateWebsiteRequest(request, config.origin);
+    const connections = new WebsiteConnections(database, secrets, config.platform);
+    const runtimes = new WebsiteRuntimes(config.dataRoot, accounts, secrets, validate, billing, connections, options);
+    startupRuntimes = runtimes;
+    const deletions = new WebsiteDeletions(join(config.dataRoot, "privacy"), accounts, runtimes);
+    await deletions.recover();
+    if (options.autoRunTasks !== false) await runtimes.recoverPendingAccounts({ concurrency: options.recoveryConcurrency });
+    const staticWeb = config.webRoot
+      ? createStaticWebHandler(config.webRoot, onboardingMediaOrigin ? { onboardingMediaOrigin } : undefined)
+      : undefined;
+    const sessionResponses = new Map<string, Set<ServerResponse>>();
+    const emailAvailable = Boolean(config.smtp || options.sendOtp);
+    async function getSession(request: IncomingMessage, response: ServerResponse) {
+      const result = await auth.getSession(fromNodeHeaders(request.headers));
+      request.headers.cookie = result.requestHeaders.get("cookie") ?? undefined;
+      forwardCookies(result.headers, response);
+      return result.response;
+    }
+    let closing = false;
+    let closingPromise: Promise<void> | undefined;
+    let requests = 0;
+    const server = createServer(async (request, response) => {
+      requests += 1;
+      response.setHeader("Cache-Control", "private, no-store");
+      response.setHeader("X-Content-Type-Options", "nosniff");
+      response.setHeader("Referrer-Policy", "same-origin");
+      try {
+        validate(request);
+        const url = new URL(request.url ?? "/", config.origin);
+        if (url.pathname === "/health" && request.method === "GET") return json(response, closing ? 503 : 200, { status: closing ? "maintenance" : "ok", version: process.env.CLEW_RELEASE_SHA ?? "development" });
+        if (staticWeb && await staticWeb.tryServe(request, response, url)) return;
+        if (url.pathname === "/v1/site" && request.method === "GET") {
+          return json(response, 200, {
+            authentication: "guest",
+            guestAccessEnabled: billing.config().guestAccessEnabled,
+            emailAvailable,
+            ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
+            ...(icpNumber ? { icpNumber } : {}),
+            ...(psbRecord ? { psbRecord } : {}),
+          });
+        }
+        if (closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+        if (url.pathname.startsWith("/v1/auth/")) {
+          if (request.method !== "POST" || !["/v1/auth/sign-in/anonymous", "/v1/auth/email-otp/send-verification-otp", "/v1/auth/sign-in/email-otp",
+            "/v1/auth/email-otp/request-email-change", "/v1/auth/email-otp/change-email", "/v1/auth/sign-out"].includes(url.pathname)) throw new WebsiteError(404, "not_found", "接口不存在。");
+          const current = await getSession(request, response);
+          const headers = fromNodeHeaders(request.headers);
+          headers.delete("x-clew-client-ip");
+          const remoteIp = normalizeClientIp(request.socket.remoteAddress);
+          const forwardedFor = headers.get("x-forwarded-for")?.trim();
+          if (!(matchesTrustedProxy(remoteIp, config.trustedProxies) && forwardedFor)) {
+            headers.delete("x-forwarded-for");
+            if (remoteIp) headers.set("x-clew-client-ip", remoteIp);
+          }
+          const starting = url.pathname.endsWith("/sign-in/anonymous");
+          if (current) {
+            accounts.ensure(current.user);
+            if (!starting && request.headers["x-clew-user"] && request.headers["x-clew-user"] !== current.user.id) throw new WebsiteError(401, "account_changed", "身份已切换，请重新打开页面。");
+          }
+          const input = await readBody(request);
+          // Bootstrap is idempotent and never accepts a client-selected owner or role.
+          if (starting && current) return json(response, 200, { success: true });
+          if (starting && !current && !billing.config().guestAccessEnabled) {
+            throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+          }
+          const binding = url.pathname.endsWith("/request-email-change") || url.pathname.endsWith("/change-email");
+          if (!starting && !url.pathname.endsWith("/sign-out") && !emailAvailable) throw new WebsiteError(503, "email_unavailable", "邮箱服务暂未开放，可以继续以访客身份体验。");
+          if (binding) {
+            if (!current) throw new WebsiteError(401, "unauthorized", "请先打开网站建立访客身份。");
+            if (current.user.emailVerified) throw new WebsiteError(409, "email_already_bound", "当前记录已绑定邮箱。");
+            if (typeof input.newEmail === "string") {
+              const newEmail = input.newEmail.trim().toLowerCase();
+              input.newEmail = newEmail;
+              if (database.prepare('SELECT id FROM "user" WHERE email=?').get(newEmail)) throw new WebsiteError(409, "email_in_use", "该邮箱已有账号，请选择登录已有账号。当前访客记录不会自动合并。");
+            }
+          }
+          if (typeof input.email === "string") input.email = input.email.trim().toLowerCase();
+          if (url.pathname.endsWith("send-verification-otp") && input.type !== "sign-in") throw new WebsiteError(400, "invalid_request", "请使用邮箱登录。");
+          const body = JSON.stringify(starting ? {} : input);
+          headers.delete("content-length");
+          const result = await auth.handler(new Request(url, { method: request.method, headers, body }));
+          forwardCookies(result.headers, response);
+          if (!result.ok) return json(response, result.status, { error: { code: "authentication_failed", message: result.status === 429
+            ? "请求较频繁，请稍后再试。" : result.status >= 500 ? "邮件服务暂时不可用，请稍后重试。"
+              : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
+          if (url.pathname.endsWith("/change-email") && current) database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(current.user.id);
+          if (current && (url.pathname.endsWith("/sign-out") || url.pathname.endsWith("/sign-in/email-otp"))) {
+            database.prepare('DELETE FROM "session" WHERE id=?').run(current.session.id);
+            await (await runtimes.get(current.user.id)).service.codexSubscription.invalidateSession(current.session.id);
+            await (await runtimes.get(current.user.id)).service.chatGptPlan.invalidateSession(current.session.id);
+            for (const pending of sessionResponses.get(current.session.id) ?? []) pending.destroy();
+          }
+          return json(response, 200, { success: true });
+        }
+        const session = await getSession(request, response);
+        if (!session) throw new WebsiteError(401, "unauthorized", "请重新连接 Clew。");
+        const account = accounts.ensure(session.user);
+        if (request.headers["x-clew-user"] && request.headers["x-clew-user"] !== account.userId) throw new WebsiteError(401, "account_changed", "账号已切换，请重新打开页面。");
+        billing.ensureWallet(account.userId);
+        const connected = sessionResponses.get(session.session.id) ?? new Set<ServerResponse>();
+        sessionResponses.set(session.session.id, connected); connected.add(response);
+        let expiration: ReturnType<typeof setTimeout>;
+        const expire = () => {
+          const remaining = new Date(session.session.expiresAt).getTime() - Date.now();
+          if (remaining <= 0) { response.destroy(); return; }
+          // Node timers accept at most a signed 32-bit millisecond duration.
+          expiration = setTimeout(expire, Math.min(remaining, 2_147_483_647)); expiration.unref();
+        };
+        expire();
+        response.once("close", () => { clearTimeout(expiration); connected.delete(response); if (!connected.size) sessionResponses.delete(session.session.id); });
+        if (url.pathname === "/v1/me" && request.method === "GET") return json(response, 200, { id: account.userId, email: session.user.emailVerified ? session.user.email : null,
+          guest: !session.user.emailVerified, emailAvailable, role: account.role });
+        if (url.pathname === "/v1/me" && request.method === "DELETE") {
+          const body = await readBody(request);
+          if (body.confirmation !== (session.user.emailVerified ? session.user.email : "删除")) throw new WebsiteError(400, "confirmation_required", "请填写删除确认内容。");
+          await deletions.remove(account);
+          return json(response, 200, { deleted: true });
+        }
+        if (url.pathname === "/v1/admin/accounts") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          if (request.method === "GET") {
+            const hasPaginationOrFilter = ["limit", "cursor", "status", "query", "paginated"].some((key) => url.searchParams.has(key));
+            let limit = hasPaginationOrFilter ? 50 : 200;
+            if (url.searchParams.has("limit")) {
+              const rawLimit = url.searchParams.get("limit")!;
+              if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+              limit = Number(rawLimit);
+              if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 200 之间。");
+            }
+            const rawStatus = url.searchParams.get("status")?.trim();
+            let status: "active" | "disabled" | undefined;
+            if (rawStatus) {
+              if (rawStatus !== "active" && rawStatus !== "disabled") throw new WebsiteError(400, "invalid_request", "status 参数无效。");
+              status = rawStatus;
+            }
+            const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+            const query = url.searchParams.get("query")?.trim() || undefined;
+            const page = accounts.listPage({ limit, cursor, status, query });
+            const items = page.accounts.map(({ dataKey: _dataKey, ...item }) => ({
+              ...item,
+              wallet: billing.view(item.userId),
+            }));
+            response.setHeader("X-Total-Count", String(page.total));
+            if (page.nextCursor) response.setHeader("X-Next-Cursor", page.nextCursor);
+            return json(response, 200, hasPaginationOrFilter
+              ? { accounts: items, total: page.total, nextCursor: page.nextCursor, hasMore: page.hasMore }
+              : items);
+          }
+          if (request.method === "PUT") {
+            const body = await readBody(request);
+            if (typeof body.userId !== "string" || typeof body.disabled !== "boolean" || body.userId === account.userId) throw new WebsiteError(400, "invalid_request", "账号操作无效。");
+            accounts.disable(body.userId, body.disabled);
+            if (body.disabled) await runtimes.closeUser(body.userId);
+            return json(response, 200, { updated: true });
+          }
+        }
+        if (url.pathname === "/v1/admin/billing") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          if (request.method === "PUT") {
+            const body = await readBody(request);
+            if (body.enabled && !connections.list().some(item => item.enabled)) throw new WebsiteError(409, "platform_not_configured", "请先配置服务器的平台 Key、模型和已核实的价格。");
+            billing.configure(body as unknown as WebsiteBillingConfig);
+          }
+          if (["GET", "PUT"].includes(request.method ?? "")) return json(response, 200, { ...billing.overview(), connections: connections.list(), model: config.platform?.model, prices: config.platform?.prices, configured: connections.list().some(item => item.enabled) });
+        }
+        if (url.pathname === "/v1/admin/billing/reconcile" && request.method === "POST") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const body = await readBody(request);
+          if (typeof body.callId !== "string" || typeof body.original !== "string" || typeof body.evidence !== "string" || typeof body.eventId !== "string") throw new WebsiteError(400, "invalid_request", "请填写调用标识、原币种金额、账单依据及核对标识。");
+          billing.reconcile(body.callId, body as unknown as Parameters<WebsiteBilling["reconcile"]>[1]);
+          return json(response, 200, billing.overview());
+        }
+        if (url.pathname === "/v1/admin/billing/refund" && request.method === "POST") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const body = await readBody(request);
+          if (typeof body.callId !== "string" || typeof body.amountCny !== "string" || typeof body.evidence !== "string" || typeof body.eventId !== "string") throw new WebsiteError(400, "invalid_request", "退款需要请求标识、金额和依据。");
+          billing.refund(body.callId, body as unknown as Parameters<WebsiteBilling["refund"]>[1]);
+          return json(response, 200, billing.overview());
+        }
+        if (url.pathname === "/v1/account/usage" && request.method === "GET") return json(response, 200, billing.view(account.userId));
+        if (url.pathname === "/v1/chatgpt-plan/authorization" && request.method === "POST") {
+          const runtime = await runtimes.get(account.userId);
+          return json(response, 200, await runtime.manage(() => runtime.service.chatGptPlan.start(session.session.id)));
+        }
+        if (url.pathname === "/v1/chatgpt-plan/authorization" && request.method === "DELETE") {
+          const runtime = await runtimes.get(account.userId);
+          return json(response, 200, await runtime.manage(() => runtime.service.chatGptPlan.cancelAuthorization(session.session.id)));
+        }
+        if (url.pathname === "/v1/chatgpt-plan/authorization/complete" && request.method === "POST") {
+          const body = await readBody(request);
+          if (typeof body.callbackUrl !== "string") throw new WebsiteError(400, "invalid_request", "请填写授权回调地址。");
+          const runtime = await runtimes.get(account.userId);
+          return json(response, 200, await runtime.manage(() => runtime.service.chatGptPlan.complete(body.callbackUrl as string, session.session.id)));
+        }
+        if (url.pathname.startsWith("/v1/chatgpt-codex/")) {
+          const runtime = await runtimes.get(account.userId), connection = runtime.service.codexSubscription;
+          await runtime.manage(async () => {
+            const path = url.pathname.slice("/v1/chatgpt-codex".length);
+            if (path === "/connection" && request.method === "GET") return json(response, 200, await connection.view());
+            if (path === "/connection" && request.method === "DELETE") return json(response, 200, await connection.disconnect());
+            if (path === "/models" && request.method === "GET") return json(response, 200, await connection.models());
+            if (path === "/authorization" && request.method === "POST") return json(response, 200, await connection.start(session.session.id));
+            if (path === "/authorization" && request.method === "DELETE") return json(response, 200, await connection.cancelAuthorization(session.session.id));
+            if (path === "/authorization/complete" && request.method === "POST") {
+              const body = await readBody(request);
+              if (typeof body.transactionId !== "string" || typeof body.callbackUrl !== "string") throw new WebsiteError(400, "invalid_request", "请粘贴授权后的回调地址。");
+              return json(response, 200, await connection.complete(session.session.id, body.transactionId, body.callbackUrl));
+            }
+            if (path === "/device/start" && request.method === "POST") return json(response, 200, await connection.start(session.session.id, "device"));
+            if (path === "/device/poll" && request.method === "POST") {
+              const body = await readBody(request);
+              if (typeof body.transactionId !== "string") throw new WebsiteError(400, "invalid_request", "设备授权事务无效。");
+              return json(response, 200, await connection.poll(session.session.id, body.transactionId));
+            }
+            return json(response, 404, { error: { code: "not_found", message: "授权接口不存在。" } });
+          });
+          return;
+        }
+        if (url.pathname === "/v1/admin/model-connections") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          if (request.method === "GET") return json(response, 200, connections.list());
+          if (request.method === "POST") return json(response, 200, await connections.save(await readBody(request) as unknown as Parameters<WebsiteConnections["save"]>[0]));
+        }
+        const adminConnectionDelete = url.pathname.match(/^\/v1\/admin\/model-connections\/([^/]+)$/);
+        if (adminConnectionDelete && request.method === "DELETE") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const deleted = connections.delete(decodeURIComponent(adminConnectionDelete[1]));
+          if (!deleted) throw new WebsiteError(404, "not_found", "平台连接不存在。");
+          return json(response, 200, { deleted: true });
+        }
+        if (url.pathname === "/v1/admin/model-prices/catalog" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          return json(response, 200, listOfficialPriceCatalog(url.searchParams.get("providerId") ?? undefined));
+        }
+        if (url.pathname === "/v1/admin/model-prices/deepseek" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const prices = officialDeepSeekPrices("https://api.deepseek.com", url.searchParams.get("model") ?? "", new Date().toISOString());
+          if (!prices) throw new WebsiteError(404, "price_unknown", "尚无这个模型和时段的已核实价格，请核对官方账单后配置。");
+          return json(response, 200, prices);
+        }
+        if (url.pathname === "/v1/admin/usage" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const filters = Object.fromEntries(["instanceId", "userId", "taskId", "model", "testRunId"].flatMap(key => url.searchParams.has(key) ? [[key, url.searchParams.get(key)!]] : []));
+          let limit = 100;
+          if (url.searchParams.has("limit")) {
+            const rawLimit = url.searchParams.get("limit")!;
+            if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+            limit = Number(rawLimit);
+            if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 500 之间。");
+          }
+          const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+          const page = billing.requestsPage(filters, { limit, cursor });
+          const rows = (page.requests as Array<Record<string, any>>).map((row) => {
+            const frozen = row.price as FrozenPrice | undefined;
+            const breakdown = row.usage && frozen?.prices ? explainUsagePricing(row.usage, frozen.prices) : undefined;
+            return breakdown ? { ...row, pricingBreakdown: breakdown } : row;
+          });
+          return json(response, 200, {
+            requests: rows,
+            total: page.total,
+            nextCursor: page.nextCursor,
+            hasMore: page.hasMore,
+          });
+        }
+        if (url.pathname === "/v1/account/provider") {
+          const runtime = await runtimes.get(account.userId);
+          if (request.method === "GET") {
+            const ai = runtime.service.getAiConfiguration();
+            const hasPersonalProfile = runtime.store.listProviderProfiles().some((profile) => !connections.get(profile.id) && profile.credentialConfigured);
+            return json(response, 200, { provider: ai.provider ?? "deepseek", configured: Boolean(runtime.store.getProviderCredential("website-personal")) || hasPersonalProfile, source: connections.get(ai.providerProfileId ?? "") ? "platform" : "personal", model: ai.model });
+          }
+          if (request.method === "PUT") {
+            const body = await readBody(request);
+            if (typeof body.apiKey !== "string") throw new WebsiteError(400, "invalid_key", "请填写 API Key。");
+            await runtimes.setPersonalKey(account.userId, body.apiKey);
+            return json(response, 200, { configured: true });
+          }
+          if (request.method === "DELETE") {
+            await runtime.manage(async () => {
+            const profile = runtime.store.getProviderProfile("website-personal");
+            if (profile) runtime.store.replaceProviderCredential({ ...profile, enabled: false, credentialConfigured: false, configurationVersion: profile.configurationVersion + 1 }, undefined);
+            await runtime.service.restoreModelGateway();
+            });
+            return json(response, 200, { configured: false });
+          }
+        }
+        // Old instance-wide administration and full-key endpoints are never public website APIs.
+        if (/^\/v1\/(?:launcher|run-records)(?:\/|$)/.test(url.pathname)
+          || /^\/v1\/provider-profiles\/[^/]+\/credential$/.test(url.pathname)) throw new WebsiteError(404, "not_found", "网站不提供此接口。");
+        await (await runtimes.get(account.userId)).request(request, response);
+      } catch (error) {
+        if (response.headersSent) { response.end(); return; }
+        if (error instanceof CodexProtocolError) json(response, error.status && error.status >= 500 ? 502 : 400, { error: { code: "codex_authorization_error", message: error.message } });
+        else if (error instanceof ChatGptPlanConnectionError) json(response, 400, { error: { code: "chatgpt_authorization_error", message: error.message } });
+        else if (error instanceof WebsiteError) json(response, error.status, { error: { code: error.code, message: error.message } });
+        else { console.error("Clew website request failed", { code: "internal_error", method: request.method }); json(response, 500, { error: { code: "internal_error", message: "请求暂时失败，请稍后重试。" } }); }
+      } finally { requests -= 1; }
+    });
+    const envTrashInterval = process.env.CLEW_TRASH_CLEANUP_INTERVAL_MS?.trim();
+    const parsedTrashInterval = envTrashInterval ? Number(envTrashInterval) : undefined;
+    const trashCleanupIntervalMs = Math.max(
+      10,
+      options.trashCleanupIntervalMs
+        ?? (parsedTrashInterval !== undefined && Number.isFinite(parsedTrashInterval) && parsedTrashInterval > 0
+          ? parsedTrashInterval
+          : 24 * 60 * 60 * 1000),
+    );
+    const envTrashRetention = process.env.CLEW_TRASH_RETENTION_DAYS?.trim();
+    const parsedTrashRetention = envTrashRetention ? Number(envTrashRetention) : undefined;
+    const trashRetentionDays = Math.max(
+      0,
+      options.trashRetentionDays
+        ?? (parsedTrashRetention !== undefined && Number.isFinite(parsedTrashRetention) && parsedTrashRetention >= 0
+          ? parsedTrashRetention
+          : 30),
+    );
+    let activeTrashSweep: Promise<void> | undefined;
+    const runTrashSweep = (): Promise<void> => {
+      if (closing) return activeTrashSweep ?? Promise.resolve();
+      if (activeTrashSweep) return activeTrashSweep;
+      const sweep = (async () => {
+        const cutoffIso = new Date(Date.now() - trashRetentionDays * 24 * 60 * 60 * 1000).toISOString();
+        for (const account of accounts.list()) {
+          if (closing) break;
+          if (account.status !== "active") continue;
+          try {
+            const expired = await runtimes.hasExpiredTrash(account, cutoffIso);
+            if (!expired || closing) continue;
+            const runtime = await runtimes.get(account.userId);
+            if (closing) break;
+            await runtime.manage(() => runtime.service.cleanupTrash(trashRetentionDays));
+          } catch (error) {
+            if (!closing) {
+              console.error("[WebsiteTrashCleanup] Account cleanup skipped", {
+                userId: account.userId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        }
+      })().finally(() => {
+        if (activeTrashSweep === sweep) activeTrashSweep = undefined;
+      });
+      activeTrashSweep = sweep;
+      return sweep;
+    };
+    const trashCleanupTimer = setInterval(() => {
+      if (!closing) void runTrashSweep().catch(() => undefined);
+    }, trashCleanupIntervalMs);
+    trashCleanupTimer.unref?.();
+
+    return { server, auth, accounts, runtimes, database, billing, close() {
+      return closingPromise ??= (async () => {
+      closing = true;
+      clearInterval(trashCleanupTimer);
+      await activeTrashSweep;
+      await deletions.close();
+      await runtimes.close();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await waitForIdle(() => requests > 0);
+      billing.close();
+      database.close();
+      })();
+    } };
+  } catch (error) {
+    await startupRuntimes?.close();
+    database.close();
+    throw error;
+  }
+}
+
+function json(response: ServerResponse, status: number, value: unknown): void {
+  response.statusCode = status; response.setHeader("Content-Type", "application/json; charset=utf-8"); response.end(JSON.stringify(value));
+}
+function forwardCookies(headers: Headers, response: ServerResponse): void {
+  const cookies = headers.getSetCookie();
+  if (!cookies.length) return;
+  const existing = response.getHeader("Set-Cookie");
+  const merged = new Map<string, string>();
+  for (const cookie of [...(Array.isArray(existing) ? existing : typeof existing === "string" ? [existing] : []), ...cookies]) {
+    merged.set(cookie.slice(0, cookie.indexOf("=")), cookie);
+  }
+  response.setHeader("Set-Cookie", [...merged.values()]);
+}
+async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []; let size = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.from(chunk); size += bytes.length;
+    if (size > 2 * 1024 * 1024) throw new WebsiteError(413, "request_too_large", "请求过大。");
+    chunks.push(bytes);
+  }
+  try {
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    return value as Record<string, unknown>;
+  } catch { throw new WebsiteError(400, "invalid_request", "请求格式错误。"); }
+}

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞私密上报 (Security Advisory)
+    url: https://github.com/doupier-AI/Clew-AI/security/advisories/new
+    about: 如发现认证、隔离、凭据或 SSRF/XSS 等安全问题，请通过私密通道报告，切勿提公开 Issue。

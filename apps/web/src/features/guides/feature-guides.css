@@ -1,0 +1,424 @@
+/* ==========================================================================
+ * Clew Feature Guides — 16:10 Player, Centered Modal & Settings Re-watch Page
+ * Strict tokens.css compliance: zero undefined CSS variables, zero numeric z-index.
+ * ========================================================================== */
+
+/* ---------- Centered Guide Modal ---------- */
+
+.clew-ui-dialog.feature-guide-modal {
+  max-width: min(820px, calc(100vw - 32px));
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+}
+
+.feature-guide-modal__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 10px;
+}
+
+.feature-guide-modal__copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.feature-guide-modal__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.feature-guide-modal__desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.feature-guide-modal__body {
+  padding: 0 20px;
+  display: flex;
+  justify-content: center;
+}
+
+/* Desktop viewport height reverse-calculation: guarantees 1280×720 & 1366×768 zero scroll */
+.feature-guide-modal__player {
+  width: min(100%, calc((100dvh - 240px) * 1.6));
+  min-width: min(100%, 240px);
+}
+
+.feature-guide-modal__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 20px 16px;
+}
+
+.feature-guide-modal__mute {
+  color: var(--meta);
+}
+
+/* ---------- Shared 16:10 Player ---------- */
+
+.feature-guide-player {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.feature-guide-player--inline {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+
+.feature-guide-player__inline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.feature-guide-player__eyebrow {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.feature-guide-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+}
+
+.feature-guide-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  cursor: pointer;
+  background: var(--canvas);
+}
+
+.feature-guide-stage__overlay {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-base);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--sidebar) 46%, transparent);
+}
+
+.feature-guide-replay-overlay {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-fg) 24%, transparent);
+  background: color-mix(in srgb, var(--sidebar) 88%, transparent);
+  color: var(--accent-fg);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--shadow-popover);
+  transition: background 0.15s var(--ease-ui), transform 0.12s var(--ease-ui);
+}
+
+.feature-guide-replay-overlay:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.feature-guide-replay-overlay:active {
+  transform: translateY(1px);
+}
+
+.feature-guide-replay-overlay:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+/* ---------- External Control Bar (Below 16:10 Stage, Never Covers Subtitles) ---------- */
+
+.feature-guide-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+
+.feature-guide-ctrl-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s var(--ease-ui), color 0.14s var(--ease-ui);
+}
+
+.feature-guide-ctrl-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.feature-guide-ctrl-btn:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 1px;
+}
+
+.feature-guide-scrubber {
+  --guide-progress: 0%;
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 60px;
+  height: 4px;
+  margin: 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--guide-progress),
+    var(--line-strong) var(--guide-progress),
+    var(--line-strong) 100%
+  );
+  cursor: pointer;
+}
+
+.feature-guide-scrubber:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.feature-guide-scrubber:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 4px;
+}
+
+.feature-guide-scrubber::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  box-shadow: var(--shadow-1dp);
+  cursor: pointer;
+}
+
+.feature-guide-scrubber::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  box-shadow: var(--shadow-1dp);
+  cursor: pointer;
+}
+
+.feature-guide-time {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* ---------- Fallback Level 1: Poster Image ---------- */
+
+.feature-guide-poster {
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+}
+
+.feature-guide-poster__img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* ---------- Fallback Level 2: Pure Editorial Typography Card ---------- */
+
+.feature-guide-card {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 24px 28px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.feature-guide-card__eyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--accent-ink);
+}
+
+.feature-guide-card__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.feature-guide-card__tagline {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.feature-guide-card__list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.feature-guide-card__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-body);
+}
+
+.feature-guide-card__dot {
+  width: 6px;
+  height: 6px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+/* ---------- Settings Re-watch List ---------- */
+
+.feature-guide-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.feature-guide-settings-card {
+  padding: 16px 18px;
+  gap: 14px;
+}
+
+.feature-guide-settings-card__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.feature-guide-settings-card__copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.feature-guide-settings-card__title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.feature-guide-settings-card__title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.feature-guide-settings-card__tagline {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.feature-guide-settings-card__player {
+  border-radius: 10px;
+}
+
+.feature-guide-settings-card__player.surface-dark .feature-guide-player--inline {
+  background: var(--surface);
+  border-color: var(--line);
+}
+
+@media (max-width: 640px) {
+  .feature-guide-modal__head {
+    padding: 14px 16px 8px;
+  }
+
+  .feature-guide-modal__body {
+    padding: 0 16px;
+  }
+
+  .feature-guide-modal__foot {
+    padding: 10px 16px 14px;
+  }
+
+  .feature-guide-card {
+    padding: 16px 18px;
+  }
+
+  .feature-guide-settings-card__row {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feature-guide-replay-overlay,
+  .feature-guide-ctrl-btn {
+    transition: none;
+  }
+}

@@ -1,0 +1,340 @@
+import { clampThinkingForBudgetCeiling, estimatePromptEnvelopeTokens, estimatePromptTokens, estimatePromptTokenUnits, LOW_QUOTA_THINKING_DISABLE_THRESHOLD, observeModelProvider, instrumentModelFetch, ModelProviderHttpError, resolveModelBudgetLimits, type ModelProvider, type ModelProviderRequest, type ModelProviderResponse, type ModelProviderStreamEvent } from "@clew/model-gateway";
+import { thinkingIsEnabled, type ProviderProfile } from "@clew/capture-contracts";
+import { WebsiteBilling, classifyQuotaCategory, money, usageCost, type AdmissionPlan, type Funding, type QuotaCallCategory, type WebsitePrices } from "./billing.js";
+import { freezePrice, maxAffordableOutputTokens, priceUsage, searchAmount, type FrozenPrice } from "./pricing.js";
+import { officialDeepSeekPrices } from "./deepseek-prices.js";
+import { randomUUID } from "node:crypto";
+import type { PhysicalRequestRecord } from "@clew/model-gateway";
+
+function estimateExpectedOutputTokens(category: QuotaCallCategory, inputTokens: number, requestedMaxTokens: number): number {
+  if (category === "foreground_batch") {
+    // 文档翻译整批输出通常与原文长度相近（中英互译约 1.15x），绝不按 16,000 固定上限虚高拦杀正常批次。
+    const target = Math.max(512, Math.ceil(inputTokens * 1.15));
+    return Math.min(requestedMaxTokens, target);
+  }
+  if (category === "background_auxiliary") {
+    const target = Math.max(384, Math.min(2_048, Math.ceil(inputTokens * 0.5)));
+    return Math.min(requestedMaxTokens, target);
+  }
+  return requestedMaxTokens;
+}
+
+/**
+ * Applies Layer-2 quota ceiling (`tMax`) to a physical request while protecting against:
+ * 1. Anthropic `max_tokens > budget_tokens` HTTP 400 collisions (`budget_tokens <= tMax - 1_024`),
+ * 2. Shared thinking starving the visible body at low remaining quota (`tMax < 2_048`).
+ */
+function applyBudgetClamp(request: ModelProviderRequest, clampedMaxTokens: number): ModelProviderRequest {
+  const clampedControl = clampThinkingForBudgetCeiling(request.thinkingControl, clampedMaxTokens);
+  const effectiveThinking = clampedControl
+    ? thinkingIsEnabled(clampedControl.value)
+    : clampedMaxTokens < LOW_QUOTA_THINKING_DISABLE_THRESHOLD
+      ? false
+      : request.thinking;
+  return {
+    ...request,
+    maxTokens: clampedMaxTokens,
+    budgetClampedMaxTokens: clampedMaxTokens,
+    ...(clampedControl !== undefined ? { thinkingControl: clampedControl } : {}),
+    ...(effectiveThinking !== undefined ? { thinking: effectiveThinking } : {}),
+    ...(request.appliedBudget
+      ? {
+          appliedBudget: {
+            ...request.appliedBudget,
+            maxOutputTokens: clampedMaxTokens,
+            ...(effectiveThinking !== undefined ? { thinking: effectiveThinking } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/** Every physical request, including retries and background work, enters this boundary. */
+export class WebsiteMeter {
+  constructor(private readonly billing: WebsiteBilling, private readonly userId: string,
+    private readonly validate: (profile: ProviderProfile) => AbortSignal,
+    private readonly platform?: { model: string; prices: WebsitePrices },
+    private readonly access?: (profile: ProviderProfile, model: string) => { source: Funding; prices?: WebsitePrices; authorizationChannel: "api_key" | "chatgpt_plan" | "codex_subscription" },
+    private readonly validateExternal?: (provider: string, version: number) => AbortSignal) {}
+
+  provider(provider: ModelProvider, profile: ProviderProfile): ModelProvider {
+    const meter = this;
+    async function* stream(request: ModelProviderRequest): AsyncIterable<ModelProviderStreamEvent> {
+      const lifetime = meter.validate(profile);
+      const source = meter.source(profile);
+      const category = classifyQuotaCategory(request.context?.purpose, request.responseFormat?.type);
+      const access = meter.access?.(profile, request.model);
+      const initialPrices = access?.prices ?? (source === "platform" ? meter.platform?.prices : undefined);
+      const defaultModelMaxOutput = resolveModelBudgetLimits({
+        providerId: profile.providerId,
+        baseUrl: profile.baseUrl,
+        model: request.model,
+      }).maxOutputTokens;
+      const requestedMax = request.appliedBudget?.maxOutputTokens ?? request.maxTokens;
+      const effectiveCap = requestedMax ?? defaultModelMaxOutput;
+
+      // 事前计算物理 max_tokens 封顶（仅 foreground_stream 在严格模式下触发）
+      let effectiveRequest = request;
+      let precomputedClamp: number | undefined;
+      if (source === "platform" && initialPrices && category === "foreground_stream" && !meter.billing.config().allowOverrunLastTask) {
+        try {
+          const cfg = meter.billing.config();
+          const frozenPreview = freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: request.model }, initialPrices);
+          const estInput = request.envelope ? estimatePromptEnvelopeTokens(request.envelope) : estimatePromptTokens(request.prompt);
+          const estInputCost = priceUsage({ inputTokens: estInput, outputTokens: 0 }, frozenPreview.prices)?.microCny ?? 0;
+          const userAvail = money(meter.billing.view(meter.userId).availableCny);
+          const globalAvail = meter.billing.globalAvailable();
+          const effectiveAvail = cfg.enabled ? Math.min(userAvail, globalAvail) : 0;
+          if (effectiveAvail > estInputCost) {
+            const tMax = maxAffordableOutputTokens(effectiveAvail - estInputCost, frozenPreview.prices, estInput);
+            if (tMax >= 256 && tMax < effectiveCap) {
+              precomputedClamp = tMax;
+              effectiveRequest = applyBudgetClamp(request, tMax);
+            }
+          }
+        } catch {
+          // 无效或未生效的价格由 start() 统一校验并记录 local_rejected 审计事件。
+        }
+      }
+
+      if (provider.physicalRequestsInstrumented) {
+        const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; plan?: AdmissionPlan }>();
+        const observed = observeModelProvider(provider, {
+          start(record, { body }) {
+            let recorded = false;
+            try {
+            meter.validate(profile);
+            const startAccess = meter.access?.(profile, record.requestedModel);
+            const official = meter.access ? officialDeepSeekPrices(profile.baseUrl, record.requestedModel, record.createdAt) : undefined;
+            const prices = startAccess?.prices ?? (source === "platform" ? meter.platform?.prices : official);
+            if (source === "platform" && (!prices || (!startAccess && record.requestedModel !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402);
+            const price = prices ? freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: record.requestedModel }, prices, record.createdAt) : undefined;
+            const supplierPrice = official ? freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: record.requestedModel }, official, record.createdAt) : price;
+            const estimatedInputTokens = estimatePromptTokens(JSON.stringify(body));
+            const inputCost = price ? priceUsage({ inputTokens: estimatedInputTokens, outputTokens: 0 }, price.prices)?.microCny ?? 0 : 0;
+            const expectedOutputTokens = estimateExpectedOutputTokens(category, estimatedInputTokens, effectiveCap);
+            const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price.prices)?.microCny ?? 0 : 0;
+            recorded = true;
+            const plan = meter.billing.startPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
+              providerId: profile.providerId, authorizationChannel: startAccess?.authorizationChannel ?? "api_key", fundingSource: startAccess?.authorizationChannel && startAccess.authorizationChannel !== "api_key" ? "subscription" : source, price, supplierPrice }, record, inputCost, {
+              category,
+              estimatedInputTokens,
+              estimatedOutputCost,
+              requestedMaxTokens: effectiveCap,
+            });
+            estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, plan });
+            } catch (error) {
+              if (!recorded) meter.billing.rejectPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
+                providerId: profile.providerId, authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
+                fundingSource: ["openai-codex-subscription", "openai-chatgpt-plan"].includes(profile.providerId) ? "subscription" : source }, record);
+              throw error;
+            }
+          },
+          update(record) {
+            const entry = estimates.get(record.physicalRequestId);
+            const amount = record.usageFinal && record.usage && entry?.price ? priceUsage(record.usage, entry.price.prices) : undefined;
+            const supplierAmount = record.usageFinal && record.usage && entry?.supplierPrice ? priceUsage(record.usage, entry.supplierPrice.prices) : undefined;
+            const estOutputCost = entry?.price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(record.outputTokenEstimate) }, entry.price.prices)?.microCny ?? 0 : 0;
+            const estimatedTotal = (entry?.inputCost ?? 0) + estOutputCost;
+            meter.billing.updatePhysical(record, amount, supplierAmount, estimatedTotal);
+            if (record.status === "started" && !record.usageFinal && entry?.price) {
+              meter.billing.reservePhysical(record, estimatedTotal, entry.plan?.allowPersonalOverrun ?? false);
+            }
+          },
+        });
+        const controller = new AbortController();
+        const signal = AbortSignal.any([lifetime, controller.signal, ...(effectiveRequest.signal ? [effectiveRequest.signal] : [])]);
+        try {
+          if (observed.completeStream) {
+            for await (const event of observed.completeStream({ ...effectiveRequest, signal })) {
+              if (event.type === "done" && precomputedClamp !== undefined && event.finishReason === "length") {
+                yield { ...event, budgetStopped: true };
+              } else {
+                yield event;
+              }
+            }
+          } else {
+            const result = await observed.complete({ ...effectiveRequest, signal });
+            if (result.reasoning) yield { type: "reasoning", text: result.reasoning };
+            yield { type: "delta", text: result.content };
+            yield {
+              type: "done",
+              model: result.model,
+              usage: result.usage,
+              finishReason: result.finishReason,
+              ...(precomputedClamp !== undefined && result.finishReason === "length" ? { budgetStopped: true } : {}),
+            };
+          }
+        } finally { controller.abort(); }
+        return;
+      }
+
+      // Controlled in-memory providers have no HTTP transport. Apply the same 3-category budget admission & clamp!
+      const price = initialPrices;
+      if (source === "platform" && (!price || (!access && request.model !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402);
+      const inputTokens = request.envelope ? estimatePromptEnvelopeTokens(request.envelope) : estimatePromptTokens(request.prompt);
+      const inputCost = price ? priceUsage({ inputTokens, outputTokens: 0 }, price)?.microCny ?? 0 : 0;
+      const expectedOutputTokens = estimateExpectedOutputTokens(category, inputTokens, effectiveCap);
+      const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price)?.microCny ?? 0 : 0;
+      const plan = meter.billing.planAdmission({
+        userId: meter.userId,
+        source,
+        model: request.model,
+        category,
+        inputCost,
+        estimatedInputTokens: inputTokens,
+        estimatedOutputCost,
+        requestedMaxTokens: effectiveCap,
+        price,
+      });
+      const id = plan.id;
+      const effectiveInMemoryRequest: ModelProviderRequest = plan.clampedMaxTokens !== undefined
+        ? applyBudgetClamp(request, plan.clampedMaxTokens)
+        : request;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([lifetime, controller.signal, ...(effectiveInMemoryRequest.signal ? [effectiveInMemoryRequest.signal] : [])]);
+      let actual: number | undefined;
+      let outputEstimate = 0;
+      let searches = 0;
+      let received = false;
+      const searchIds = new Set<string>();
+      try {
+        const events: AsyncIterable<ModelProviderStreamEvent> = provider.completeStream ? provider.completeStream({ ...effectiveInMemoryRequest, signal }) : (async function* () {
+          const result = await provider.complete({ ...effectiveInMemoryRequest, signal });
+          if (result.reasoning) yield { type: "reasoning" as const, text: result.reasoning };
+          yield { type: "delta" as const, text: result.content };
+          yield { type: "done" as const, model: result.model, usage: result.usage, finishReason: result.finishReason };
+        })();
+        for await (const event of events) {
+          received = true;
+          signal.throwIfAborted();
+          if (event.type === "delta" || event.type === "reasoning") outputEstimate += estimatePromptTokenUnits(event.text);
+          if (event.type === "search_call" || event.type === "native_web_search") {
+            if (!searchIds.has(event.call.id)) { searchIds.add(event.call.id); searches += 1; }
+          }
+          if (event.type === "done") {
+            searches = Math.max(searches, event.searchUsage?.searchRequests ?? 0);
+            const tokens = price && event.usage ? usageCost(event.usage, price) : undefined;
+            actual = source === "personal" ? undefined : tokens;
+            // Settle before the successful terminal event becomes visible to callers.
+            meter.billing.settle(id, actual);
+            yield (plan.clampedMaxTokens !== undefined && event.finishReason === "length")
+              ? { ...event, budgetStopped: true }
+              : event;
+          } else {
+            if (price) {
+              const outputCost = priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0;
+              meter.billing.reserve(id, inputCost + outputCost, plan.allowPersonalOverrun);
+            }
+            yield event;
+          }
+        }
+      } catch (error) {
+        if (error instanceof ModelProviderHttpError && error.code === "budget_stopped") {
+          const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
+          actual = inputCost + outputCost;
+        } else if (!received && error instanceof ModelProviderHttpError && [400, 401, 402, 403, 404, 413, 422, 429, 451].includes(error.status)) {
+          actual = 0;
+        }
+        throw error;
+      } finally {
+        controller.abort();
+        meter.billing.settle(id, actual);
+      }
+    }
+    return new Proxy(provider, { get(target, property) {
+      if (["generateGroundedResearch", "agentChat"].includes(String(property)) && typeof Reflect.get(target, property) === "function") return async (...args: any[]) => {
+        const request: ModelProviderRequest = property === "agentChat" ? args[2]?.request ?? { prompt: "", model: args[2]?.model ?? profile.model } : args[0];
+        let result: any;
+        const adapter: ModelProvider = { name: target.name, physicalRequestsInstrumented: target.physicalRequestsInstrumented,
+          async complete(input) {
+            result = property === "agentChat" ? await Reflect.get(target, property).call(target, args[0], args[1], { ...args[2], request: input, signal: input.signal })
+              : await Reflect.get(target, property).call(target, { ...args[0], ...input });
+            return { content: result.content ?? result.message?.content ?? "", model: result.model ?? input.model, usage: result.usage, finishReason: result.finishReason };
+          } };
+        await meter.provider(adapter, profile).complete(request); return result;
+      };
+      if (property === "completeStream") return stream;
+      if (property === "complete") return async (request: ModelProviderRequest): Promise<ModelProviderResponse> => {
+        const result: ModelProviderResponse = { content: "", model: request.model };
+        for await (const event of stream(request)) {
+          if (event.type === "delta") result.content += event.text;
+          if (event.type === "reasoning") result.reasoning = (result.reasoning ?? "") + event.text;
+          if (event.type === "done") Object.assign(result, { model: event.model, usage: event.usage, finishReason: event.finishReason });
+        }
+        return result;
+      };
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  }
+
+  transport(profile: ProviderProfile, taskId: string, fetchImpl: typeof fetch): typeof fetch {
+    return async (input, init) => {
+      let response: Response | undefined;
+      const adapter: ModelProvider = { name: profile.providerId, physicalRequestsInstrumented: true, complete: async request => {
+        const upstream = await instrumentModelFetch(fetchImpl)(input, { ...init, signal: request.signal });
+        const bytes = await upstream.arrayBuffer();
+        response = new Response(bytes, { status: upstream.status, headers: upstream.headers });
+        return { content: "", model: request.model };
+      } };
+      await this.provider(adapter, profile).complete({ model: profile.model, prompt: "", signal: init?.signal ?? undefined, context: { workflowRunId: taskId, purpose: "connection_test" } });
+      return response!;
+    };
+  }
+
+  search(profile: ProviderProfile | undefined, fetchImpl: typeof fetch = fetch, context?: { provider: string; taskId: string; connectionVersion?: number }): typeof fetch {
+    return async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (context && context.provider !== "deepseek") {
+        const lifetime = this.validateExternal?.(context.provider, context.connectionVersion ?? 0) ?? (profile ? this.validate(profile) : undefined);
+        if (!lifetime) throw new ModelProviderHttpError("搜索连接不可用。", 403);
+        const endpoints: Record<string, string> = { tavily: "https://api.tavily.com/search", exa: "https://api.exa.ai/search", bocha: "https://api.bocha.cn/v1/web-search", brave: "https://api.search.brave.com/res/v1/web/search" };
+        if (url.origin + url.pathname !== endpoints[context.provider]) throw new ModelProviderHttpError("搜索服务地址与已选连接不匹配。", 400);
+        const record: PhysicalRequestRecord = { physicalRequestId: randomUUID(), requestedModel: `${context.provider}-search`, endpoint: url.origin + url.pathname,
+          createdAt: new Date().toISOString(), status: "started", outputTokenEstimate: 0, workflowRunId: context.taskId, purpose: "external_search" };
+        this.billing.startPhysical(this.userId, { connectionId: `external:${context.provider}`, connectionVersion: context.connectionVersion ?? 0,
+          providerId: context.provider, authorizationChannel: "api_key", fundingSource: "personal" }, record, 0);
+        try {
+          const response = await fetchImpl(input, { ...init, signal: AbortSignal.any([lifetime, ...(init?.signal ? [init.signal] : [])]) });
+          record.httpStatus = response.status; record.providerRequestId = response.headers.get("x-request-id") ?? undefined;
+          const bytes = await response.arrayBuffer(); record.status = response.ok ? "completed" : "unknown";
+          return new Response(bytes, { status: response.status, headers: response.headers });
+        } finally { if (record.status === "started") record.status = "unknown"; record.completedAt = new Date().toISOString(); this.billing.updatePhysical(record); }
+      }
+      if (!profile) throw new ModelProviderHttpError("搜索模型连接不可用。", 403);
+      const lifetime = this.validate(profile);
+      if (url.origin !== "https://api.deepseek.com" || !["/v1/tools/search", "/v1/tools/fetch"].includes(url.pathname)) throw new ModelProviderHttpError("此计量通道只支持官方 DeepSeek Search/Fetch。", 400);
+      const source = this.source(profile);
+      const access = this.access?.(profile, profile.model);
+      const createdAt = new Date().toISOString(), model = url.pathname.endsWith("/fetch") ? "deepseek-fetch" : "deepseek-search";
+      const official = this.access ? officialDeepSeekPrices(profile.baseUrl, profile.model, createdAt) : undefined;
+      const prices = access?.prices ?? this.platform?.prices ?? official;
+      if (source === "platform" && !prices) throw new ModelProviderHttpError("搜索价格未配置。", 402);
+      const identity = { providerId: "deepseek", baseUrl: url.origin, model };
+      const price = prices ? freezePrice(identity, prices, createdAt) : undefined;
+      const supplierPrice = official ? freezePrice(identity, official, createdAt) : price;
+      const record: PhysicalRequestRecord = { physicalRequestId: randomUUID(), requestedModel: model, endpoint: url.origin + url.pathname,
+        createdAt, status: "started", outputTokenEstimate: 0, purpose: model, workflowRunId: context?.taskId };
+      this.billing.startPhysical(this.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
+        providerId: "deepseek", authorizationChannel: "api_key", fundingSource: source, price, supplierPrice }, record, price ? searchAmount(price.prices).microCny : 0);
+      let amount: ReturnType<typeof searchAmount> | undefined, supplierAmount: ReturnType<typeof searchAmount> | undefined;
+      try {
+        const response = await fetchImpl(input, { ...init, signal: AbortSignal.any([lifetime, ...(init?.signal ? [init.signal] : [])]) });
+        record.httpStatus = response.status; record.providerRequestId = response.headers.get("x-request-id") ?? undefined;
+        // Consume while the owner lifetime is still attached, including cancellation/deletion.
+        const bytes = await response.arrayBuffer();
+        record.status = response.ok ? "completed" : "rejected";
+        record.usage = { inputTokens: 0, outputTokens: 0, toolRequests: { [model]: response.ok ? 1 : 0 } }; record.usageFinal = true;
+        if (response.ok) { amount = price ? searchAmount(price.prices) : undefined; supplierAmount = supplierPrice ? searchAmount(supplierPrice.prices) : undefined; }
+        return new Response(bytes, { status: response.status, headers: response.headers });
+      } finally { record.completedAt = new Date().toISOString(); if (record.status === "started") record.status = "unknown"; this.billing.updatePhysical(record, amount, supplierAmount); }
+    };
+  }
+  private source(profile: ProviderProfile): Funding {
+    if (this.access) return this.access(profile, profile.model).source;
+    if (profile.id === "website-platform") return "platform";
+    if (profile.id === "website-personal") return "personal";
+    throw new ModelProviderHttpError("网站模型连接不可用。", 403);
+  }
+}

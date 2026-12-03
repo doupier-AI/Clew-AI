@@ -1,0 +1,612 @@
+.personalization-fields {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.personalization-fields .settings-form__input,
+.personalization-fields .settings-form__select {
+  min-width: 0;
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.personalization-fields :is(input, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 个人背景：多选领域标签 & 自由文本 ---------- */
+
+.personalization-domain-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.personalization-domain-chip {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-body);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 6px 11px;
+  cursor: pointer;
+  transition: background 0.14s var(--ease-ui), border-color 0.14s var(--ease-ui), color 0.14s var(--ease-ui);
+}
+
+.personalization-domain-chip:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: var(--muted);
+  color: var(--ink);
+}
+
+.personalization-domain-chip.is-selected {
+  background: var(--selection);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.personalization-domain-chip:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.personalization-domain-chip:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.personalization-custom-domain {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.personalization-textarea {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.55;
+  min-height: 84px;
+}
+
+.personalization-textarea-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.personalization-char-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--meta);
+  white-space: nowrap;
+}
+
+.personalization-char-count[data-near-limit="true"] {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* ---------- 各领域认知水平：搜索、汇总条、两级折叠树与 4 格分段条 ---------- */
+
+.cognitive-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cognitive-search {
+  position: relative;
+}
+
+.cognitive-search .settings-input {
+  padding-right: 34px;
+}
+
+.cognitive-search__clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.cognitive-search__clear:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.cognitive-summary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+
+.cognitive-summary-bar__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cognitive-summary-bar__count {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.cognitive-summary-bar__clear {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cognitive-summary-bar__clear:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.cognitive-summary-bar__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cognitive-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--line));
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.cognitive-summary-chip__text {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cognitive-summary-chip__remove {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.cognitive-summary-chip__remove:hover:not(:disabled) {
+  background: var(--selection);
+  color: var(--accent-ink);
+}
+
+.cognitive-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cognitive-tree__group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cognitive-tree__group-label {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--meta);
+}
+
+.cognitive-tree__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cognitive-tree__category {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s var(--ease-ui), background 0.14s var(--ease-ui);
+}
+
+.cognitive-tree__category[data-expanded="true"] {
+  background: var(--surface);
+  border-color: var(--line-strong);
+}
+
+.cognitive-tree__cat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  min-width: 0;
+}
+
+.cognitive-tree__cat-toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: left;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.cognitive-tree__cat-toggle:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.cognitive-tree__chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 0.16s var(--ease-ui);
+}
+
+.cognitive-tree__category[data-expanded="true"] .cognitive-tree__chevron {
+  transform: rotate(0deg);
+}
+
+.cognitive-tree__cat-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cognitive-tree__cat-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.cognitive-tree__cat-sub {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.cognitive-tree__children {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 14px 12px 36px;
+}
+
+.cognitive-tree__sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+  min-width: 0;
+}
+
+.cognitive-tree__sub-title {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-body);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* 4-Segment Cognitive Level Meter (inspired by reference bar, using Clew Postal Orange) */
+.cognitive-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.cognitive-meter__segments {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.cognitive-meter__seg {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: var(--hover);
+  width: 22px;
+  height: 16px;
+  padding: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background 0.12s var(--ease-ui), border-color 0.12s var(--ease-ui), transform 0.1s var(--ease-ui);
+}
+
+.cognitive-meter__seg:first-child {
+  border-radius: 7px 3px 3px 7px;
+}
+
+.cognitive-meter__seg:last-child {
+  border-radius: 3px 7px 7px 3px;
+}
+
+.cognitive-meter__seg:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  background: var(--selection-soft);
+}
+
+.cognitive-meter__seg.is-inherited {
+  background: var(--selection);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.cognitive-meter__seg.is-filled {
+  background: var(--accent);
+  border-color: var(--accent-hover);
+}
+
+.cognitive-meter__seg.is-filled:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.cognitive-meter__seg:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.cognitive-meter__seg:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.cognitive-meter__label {
+  width: 52px;
+  text-align: right;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--meta);
+  white-space: nowrap;
+}
+
+.cognitive-meter__label.is-set {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.cognitive-meter__label.is-inherited {
+  color: var(--muted);
+}
+
+.personalization-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--z-sticky);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 18px;
+  box-shadow: var(--shadow-parent);
+}
+
+/* ---------- 首次轻量背景引导居中弹窗 ---------- */
+
+.clew-ui-dialog.onboarding-modal {
+  max-width: 480px;
+  padding: 0;
+  overflow: visible;
+  background: var(--surface);
+}
+
+.onboarding-modal__media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  background: #eaeff2;
+  border-bottom: 1px solid var(--line);
+  border-radius: calc(12px - 1px) calc(12px - 1px) 0 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.onboarding-modal__art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+
+.onboarding-modal__body {
+  padding: 22px 24px 20px;
+}
+
+.onboarding-modal__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.onboarding-modal__desc {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.onboarding-modal__form {
+  margin-top: 18px;
+}
+
+.onboarding-modal__fieldset {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.onboarding-modal__field {
+  display: grid;
+  gap: 6px;
+}
+
+.onboarding-modal__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-body);
+}
+
+.onboarding-modal__underline-input {
+  width: 100%;
+  height: 36px;
+  padding: 4px 2px;
+  border: 0;
+  border-bottom: 1.5px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 0.15s var(--ease-ui);
+}
+
+.onboarding-modal__underline-input::placeholder {
+  color: var(--meta);
+}
+
+.onboarding-modal__underline-input:focus {
+  border-bottom-color: var(--accent-focus);
+}
+
+.onboarding-modal__error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+.onboarding-modal__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+@media (max-width: 560px) {
+  .cognitive-tree__cat-row,
+  .cognitive-tree__sub-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .cognitive-tree__children {
+    padding: 4px 12px 12px 20px;
+  }
+
+  .cognitive-meter {
+    margin-left: auto;
+  }
+
+  .personalization-textarea-foot {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 899px), (max-height: 680px) {
+  .clew-ui-dialog.onboarding-modal {
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+  }
+
+  .onboarding-modal__media {
+    aspect-ratio: auto;
+    height: 176px;
+  }
+
+  .onboarding-modal__art {
+    object-fit: contain;
+  }
+
+  .onboarding-modal__body {
+    padding: 18px 20px 18px;
+  }
+
+  .page.personalization-page {
+    padding-top: 4.5rem;
+  }
+}
+
+.chat-sidebar__settings-label {
+  padding: 8px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.weak-marker-settings { margin-top: 32px; }
+.weak-marker-settings h2 { font-size: 1.125rem; margin-bottom: 12px; }
+.weak-marker-settings__toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.weak-marker-settings__toggle input { width: 1.125rem; height: 1.125rem; accent-color: var(--accent); }

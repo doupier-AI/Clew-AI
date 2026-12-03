@@ -1,0 +1,382 @@
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { SiteFooter } from "../../components/SiteFooter";
+import { Button } from "../../components/ui";
+import { LocalSessionBoundary } from "./LocalSession";
+import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT } from "./website-session";
+
+export interface WebsiteUser { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: "user" | "admin" }
+export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string }
+const AccountContext = createContext<{ user: WebsiteUser; leave: () => void; refresh: () => void } | undefined>(undefined);
+const SiteRuntimeContext = createContext<SiteRuntime>({});
+export const useWebsiteAccount = () => useContext(AccountContext);
+export const useSiteRuntime = () => useContext(SiteRuntimeContext);
+export const useOnboardingMediaBaseUrl = () => useContext(SiteRuntimeContext).onboardingMediaBaseUrl;
+
+export function SiteRuntimeProvider({
+  onboardingMediaBaseUrl,
+  icpNumber,
+  psbRecord,
+  children,
+}: {
+  onboardingMediaBaseUrl?: string;
+  icpNumber?: string;
+  psbRecord?: string;
+  children: ReactNode;
+}) {
+  const value = useMemo<SiteRuntime>(
+    () => ({
+      ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
+      ...(icpNumber ? { icpNumber } : {}),
+      ...(psbRecord ? { psbRecord } : {}),
+    }),
+    [icpNumber, onboardingMediaBaseUrl, psbRecord],
+  );
+  return <SiteRuntimeContext.Provider value={value}>{children}</SiteRuntimeContext.Provider>;
+}
+
+function normalizeOnboardingMediaBaseUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().replace(/\/+$/, "");
+  return trimmed ? trimmed : undefined;
+}
+
+function normalizeOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+const CHANNEL = "clew.website.session-change";
+const OWNER = "clew.website.current-owner";
+
+type ConnectResult =
+  | { kind: "legacy"; runtime: SiteRuntime }
+  | { kind: "ready"; user: WebsiteUser; runtime: SiteRuntime }
+  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime };
+
+type BoundaryState =
+  | { kind: "loading" }
+  | { kind: "legacy"; runtime: SiteRuntime }
+  | { kind: "ready"; runtime: SiteRuntime }
+  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime }
+  | { kind: "error"; message: string };
+
+let connecting: Promise<ConnectResult> | undefined;
+
+// Share StrictMode requests and serialize first visits across tabs. The browser
+// cookie, rather than a localStorage value, is the server's identity credential.
+function connectWebsite(): Promise<ConnectResult> {
+  if (connecting) return connecting;
+  async function connect(): Promise<ConnectResult> {
+    const site = await fetch("/v1/site", { credentials: "same-origin" });
+    if (site.status === 404) return { kind: "legacy", runtime: {} };
+    if (!site.ok) throw new Error("暂时无法连接 Clew。");
+    const mode = await site.json() as {
+      authentication: string;
+      guestAccessEnabled?: boolean;
+      emailAvailable?: boolean;
+      onboardingMediaBaseUrl?: unknown;
+      icpNumber?: unknown;
+      psbRecord?: unknown;
+    };
+    const onboardingMediaBaseUrl = normalizeOnboardingMediaBaseUrl(mode.onboardingMediaBaseUrl);
+    const icpNumber = normalizeOptionalString(mode.icpNumber);
+    const psbRecord = normalizeOptionalString(mode.psbRecord);
+    const runtime: SiteRuntime = {
+      ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
+      ...(icpNumber ? { icpNumber } : {}),
+      ...(psbRecord ? { psbRecord } : {}),
+    };
+    if (mode.authentication === "local") return { kind: "legacy", runtime };
+    if (mode.authentication !== "guest") throw new Error("服务身份配置无法识别。");
+    let me = await fetch("/v1/me", { credentials: "same-origin" });
+    if (me.status === 401) {
+      if (mode.guestAccessEnabled === false) {
+        return { kind: "auth_required", emailAvailable: Boolean(mode.emailAvailable), runtime };
+      }
+      const started = await fetch("/v1/auth/sign-in/anonymous", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (!started.ok) {
+        if (started.status === 403) {
+          const payload = await started.json().catch(() => undefined) as { error?: { code?: string } } | undefined;
+          if (payload?.error?.code === "guest_access_disabled") {
+            return { kind: "auth_required", emailAvailable: Boolean(mode.emailAvailable), runtime };
+          }
+        }
+        throw new Error("暂时无法开始体验，请重试。");
+      }
+      me = await fetch("/v1/me", { credentials: "same-origin" });
+      if (me.status === 401) throw new Error("无法保存访客身份，请允许本站使用 Cookie 后重试。");
+    }
+    if (me.status === 403) throw new Error("当前身份已停用，无法访问这些记录。");
+    if (!me.ok) throw new Error("暂时无法读取身份信息。");
+    return { kind: "ready", user: await me.json() as WebsiteUser, runtime };
+  }
+  connecting = (async () => navigator.locks ? await navigator.locks.request("clew.website.identity", connect) : await connect())()
+    .finally(() => { connecting = undefined; });
+  return connecting;
+}
+
+async function postWebsiteAuth(path: string, body: Record<string, unknown>): Promise<void> {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const payload = await response.json().catch(() => undefined) as { error?: { message?: string }; message?: string } | undefined;
+  if (!response.ok) {
+    throw new Error(payload?.error?.message ?? payload?.message ?? "操作失败，请稍后重试。");
+  }
+}
+
+function ClosedGuestAccessGate({
+  emailAvailable,
+  runtime,
+  onAuthenticated,
+  onRetry,
+}: {
+  emailAvailable: boolean;
+  runtime: SiteRuntime;
+  onAuthenticated: () => void;
+  onRetry: () => void;
+}) {
+  const [email, setEmail] = useState("");
+  const [otp, setOtp] = useState("");
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  if (!emailAvailable) {
+    return (
+      <main className="website-login status-view">
+        <div className="status-view__card">
+          <p className="status-view__eyebrow">CLEW</p>
+          <h1 className="page__title">当前暂未开放访问</h1>
+          <p className="page__lead">当前暂未开放访客体验，且尚未配置邮箱登录服务，请稍后再试。</p>
+          <div className="status-view__actions">
+            <Button variant="primary" onClick={onRetry}>重试</Button>
+          </div>
+        </div>
+        <SiteFooter icpNumber={runtime.icpNumber} psbRecord={runtime.psbRecord} className="site-footer--gate" />
+      </main>
+    );
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setError("请输入邮箱。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      if (!sent) {
+        await postWebsiteAuth("/v1/auth/email-otp/send-verification-otp", { email: normalizedEmail, type: "sign-in" });
+        setEmail(normalizedEmail);
+        setSent(true);
+      } else {
+        await postWebsiteAuth("/v1/auth/sign-in/email-otp", { email: normalizedEmail, otp: otp.trim() });
+        onAuthenticated();
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="website-login status-view">
+      <div className="status-view__card">
+        <p className="status-view__eyebrow">CLEW</p>
+        <h1 className="page__title">账号登录</h1>
+        <p className="page__lead">当前暂未开放访客体验，仅支持已绑定邮箱账号登录。</p>
+        <form onSubmit={(event) => void submit(event)}>
+          <label htmlFor="website-closed-guest-email">
+            邮箱
+            <input
+              id="website-closed-guest-email"
+              type="email"
+              autoComplete="email"
+              required
+              disabled={busy || sent}
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+          {sent ? (
+            <>
+              <label htmlFor="website-closed-guest-otp">
+                邮箱验证码
+                <input
+                  id="website-closed-guest-otp"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  required
+                  disabled={busy}
+                  value={otp}
+                  onChange={(event) => setOtp(event.target.value)}
+                />
+              </label>
+              <p role="status">如果该邮箱已绑定账号，验证码已发送至该邮箱。</p>
+            </>
+          ) : null}
+          {error ? <p className="form-error" role="alert">{error}</p> : null}
+          <div className="status-view__actions">
+            {sent ? (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => {
+                  setSent(false);
+                  setOtp("");
+                  setError("");
+                }}
+              >
+                修改邮箱或重新发送
+              </Button>
+            ) : null}
+            <Button type="submit" variant="primary" disabled={busy}>
+              {busy ? "请稍候……" : sent ? "登录" : "发送验证码"}
+            </Button>
+          </div>
+        </form>
+      </div>
+      <SiteFooter icpNumber={runtime.icpNumber} psbRecord={runtime.psbRecord} className="site-footer--gate" />
+    </main>
+  );
+}
+
+export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<BoundaryState>({ kind: "loading" });
+  const [user, setUser] = useState<WebsiteUser>();
+  const [revision, setRevision] = useState(0);
+  const tabOwnerRef = useRef<string | null>(null);
+
+  function refresh() {
+    setWebsiteOwner(undefined);
+    setUser(undefined);
+    setState({ kind: "loading" });
+    setRevision(value => value + 1);
+    try { localStorage.setItem(CHANNEL, crypto.randomUUID()); } catch { /* ignore */ }
+  }
+
+  function leave() {
+    tabOwnerRef.current = null;
+    try { localStorage.removeItem(OWNER); } catch { /* ignore */ }
+    clearWebsiteDrafts();
+    refresh();
+  }
+
+  useEffect(() => {
+    const reconnect = () => {
+      setWebsiteOwner(undefined);
+      setUser(undefined);
+      setState({ kind: "loading" });
+      setRevision(value => value + 1);
+    };
+    const changed = (event: StorageEvent) => { if (event.key === CHANNEL) reconnect(); };
+    window.addEventListener(WEBSITE_SESSION_EVENT, reconnect);
+    window.addEventListener("storage", changed);
+    return () => { window.removeEventListener(WEBSITE_SESSION_EVENT, reconnect); window.removeEventListener("storage", changed); };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void connectWebsite().then(account => {
+      if (!active) return;
+      if (account.kind === "legacy") {
+        setState({ kind: "legacy", runtime: account.runtime });
+        return;
+      }
+      if (account.kind === "auth_required") {
+        tabOwnerRef.current = null;
+        try { localStorage.removeItem(OWNER); } catch { /* ignore */ }
+        clearWebsiteDrafts();
+        setWebsiteOwner(undefined);
+        setUser(undefined);
+        setState({ kind: "auth_required", emailAvailable: account.emailAvailable, runtime: account.runtime });
+        return;
+      }
+      let previousStorageOwner: string | null = null;
+      try { previousStorageOwner = localStorage.getItem(OWNER); } catch { /* ignore */ }
+      if (
+        previousStorageOwner !== account.user.id
+        || (tabOwnerRef.current !== null && tabOwnerRef.current !== account.user.id)
+      ) {
+        clearWebsiteDrafts();
+      }
+      tabOwnerRef.current = account.user.id;
+      try { localStorage.setItem(OWNER, account.user.id); } catch { /* ignore */ }
+      setWebsiteOwner(account.user.id);
+      setUser(account.user);
+      setState({ kind: "ready", runtime: account.runtime });
+    }, cause => {
+      if (active) {
+        setState({ kind: "error", message: cause instanceof Error ? cause.message : "连接失败。" });
+      }
+    });
+    return () => { active = false; };
+  }, [revision]);
+
+  if (state.kind === "legacy") {
+    return (
+      <SiteRuntimeProvider
+        onboardingMediaBaseUrl={state.runtime.onboardingMediaBaseUrl}
+        icpNumber={state.runtime.icpNumber}
+        psbRecord={state.runtime.psbRecord}
+      >
+        <LocalSessionBoundary>{children}</LocalSessionBoundary>
+      </SiteRuntimeProvider>
+    );
+  }
+  if (state.kind === "ready" && user) {
+    return (
+      <SiteRuntimeProvider
+        onboardingMediaBaseUrl={state.runtime.onboardingMediaBaseUrl}
+        icpNumber={state.runtime.icpNumber}
+        psbRecord={state.runtime.psbRecord}
+      >
+        <AccountContext.Provider value={{ user, leave, refresh }}>
+          <div key={user.id} className="website-app">{children}</div>
+        </AccountContext.Provider>
+      </SiteRuntimeProvider>
+    );
+  }
+  if (state.kind === "auth_required") {
+    return (
+      <ClosedGuestAccessGate
+        emailAvailable={state.emailAvailable}
+        runtime={state.runtime}
+        onAuthenticated={refresh}
+        onRetry={refresh}
+      />
+    );
+  }
+  if (state.kind === "error") {
+    return (
+      <main className="website-login status-view">
+        <div className="status-view__card">
+          <p className="status-view__eyebrow">CLEW</p>
+          <h1 className="page__title">连接 Clew</h1>
+          <p className="form-error" role="alert">{state.message}</p>
+          <div className="status-view__actions">
+            <Button variant="primary" onClick={refresh}>重试</Button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+  return (
+    <main className="website-login status-view" role="status">
+      <div className="status-view__card">
+        <p className="status-view__eyebrow">CLEW</p>
+        <p className="page__lead">正在连接 Clew……</p>
+      </div>
+    </main>
+  );
+}

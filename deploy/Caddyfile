@@ -1,0 +1,15 @@
+# If CDN/SLB sits in front of Caddy, configure global `servers { trusted_proxies static ... }`
+# so Caddy preserves the upstream `X-Forwarded-For` header, and set `CLEW_TRUSTED_PROXIES`
+# on the app to list Caddy's Docker bridge subnet plus any trusted upstream CDN/SLB proxy CIDRs.
+{$CLEW_PUBLIC_HOST} {
+  encode zstd gzip
+  header {
+    Strict-Transport-Security "max-age=31536000"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "same-origin"
+    X-Frame-Options "DENY"
+  }
+  reverse_proxy app:43110 {
+    flush_interval -1
+  }
+}

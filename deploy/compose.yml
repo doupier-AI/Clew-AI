@@ -1,0 +1,39 @@
+name: clew
+services:
+  app:
+    image: ${CLEW_IMAGE:?Set an immutable image digest}
+    restart: unless-stopped
+    init: true
+    env_file: ../.env.production
+    environment:
+      NODE_ENV: production
+      CLEW_BIND_HOST: 0.0.0.0
+      CLEW_PORT: 43110
+      CLEW_WEBSITE_DATA_DIR: /data
+      CLEW_DOCUMENT_PARSER: ${CLEW_DOCUMENT_PARSER:-mineru-api}
+      CLEW_MAX_ACTIVE_RUNTIMES: ${CLEW_MAX_ACTIVE_RUNTIMES:-8}
+      CLEW_RUNTIME_IDLE_TTL_MS: ${CLEW_RUNTIME_IDLE_TTL_MS:-600000}
+      NODE_OPTIONS: ${NODE_OPTIONS:---max-old-space-size=768}
+    volumes:
+      - ${CLEW_DATA_PATH:?Set the dedicated production data directory}:/data
+    expose: ["43110"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "const u=new URL(process.env.CLEW_PUBLIC_ORIGIN);fetch('http://127.0.0.1:43110/health',{headers:{Host:u.host}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    environment:
+      CLEW_PUBLIC_HOST: ${CLEW_PUBLIC_HOST:?Set the public hostname}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:

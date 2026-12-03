@@ -1,0 +1,70 @@
+/* Clew 锚点圆形扩散视图转场（Radial View Transition）
+ * 仅在 html[data-radial-transition] 存在时接管 ::view-transition-*(root)，
+ * 关闭默认淡入淡出并按 expand / collapse 明确分层，避免污染其他页面切换。
+ */
+
+@keyframes radial-vt-expand {
+  from {
+    clip-path: circle(var(--radial-r0, 0px) at var(--radial-origin-x, 50%) var(--radial-origin-y, 50%));
+  }
+  to {
+    clip-path: circle(var(--radial-r-max, 150vmax) at var(--radial-origin-x, 50%) var(--radial-origin-y, 50%));
+  }
+}
+
+@keyframes radial-vt-collapse {
+  from {
+    clip-path: circle(var(--radial-r-max, 150vmax) at var(--radial-origin-x, 50%) var(--radial-origin-y, 50%));
+  }
+  to {
+    clip-path: circle(var(--radial-r0, 0px) at var(--radial-origin-x, 50%) var(--radial-origin-y, 50%));
+  }
+}
+
+html[data-radial-transition]::view-transition {
+  background: var(--radial-transition-bg, transparent);
+}
+
+html[data-radial-transition]::view-transition-group(root) {
+  animation: none;
+}
+
+html[data-radial-transition]::view-transition-old(root),
+html[data-radial-transition]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-radial-transition="expand"]::view-transition-old(root) {
+  z-index: 1;
+}
+
+html[data-radial-transition="expand"]::view-transition-new(root) {
+  z-index: 2;
+  animation: radial-vt-expand var(--radial-duration, 460ms) var(--radial-easing, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+html[data-radial-transition="collapse"]::view-transition-old(root) {
+  z-index: 2;
+  animation: radial-vt-collapse var(--radial-duration, 420ms) var(--radial-easing, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+html[data-radial-transition="collapse"]::view-transition-new(root) {
+  z-index: 1;
+}
+
+/* 仅在脑云转场期间动态提升右下角脑云球，进出 /map 时保持普通流避免穿帮（P9）。 */
+html[data-radial-transition-target="knowledge"] .brain-orb {
+  view-transition-name: brain-orb;
+}
+
+html[data-radial-transition-target="knowledge"]::view-transition-group(brain-orb) {
+  z-index: 3;
+  animation-duration: 0s;
+}
+
+html[data-radial-transition-target="knowledge"]::view-transition-old(brain-orb),
+html[data-radial-transition-target="knowledge"]::view-transition-new(brain-orb) {
+  animation: none;
+  mix-blend-mode: normal;
+}
