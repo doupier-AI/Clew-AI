@@ -27,12 +27,7 @@
 
 ## 产品演示
 
-> **宣传视频展示位**：推送后可直接将本地总宣传片 `ClewMasterFilm-Promo1080p.mp4` 拖入 GitHub 编辑框生成原生视频链接贴在此处。
-
-<!--
-将下方注释替换为 GitHub 原生视频链接（拖拽 mp4 至 GitHub 编辑框自动生成）：
-https://github.com/user-attachments/assets/<你的视频资源ID>
--->
+https://github.com/user-attachments/assets/2e7597ec-7d84-422f-a394-efa691714d3a
 
 | 场景 | 一句话体验 |
 | --- | --- |
