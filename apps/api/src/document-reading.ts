@@ -43,7 +43,7 @@ import { classifyTermMarkerFailure, locateNamedEntities } from "./term-marker-ex
 import { selectionExplanationQuestion } from "./direct-chat.js";
 import { resolveDocumentSelectionLocalContext } from "./node-context-chat.js";
 import type { DirectChatInputMessage } from "./direct-chat-prompt.js";
-import { AnswerExecutionError, isBackgroundQuotaSkippedError, subscriptionAnswerFailure } from "./answer-errors.js";
+import { AnswerExecutionError, isBackgroundQuotaSkippedError, isLocalPolicyError, subscriptionAnswerFailure } from "./answer-errors.js";
 import { TERM_PREVIEW_PROMPT_VERSION } from "./term-preview.js";
 
 export const DOCUMENT_TRANSLATION_PROMPT_VERSION = "document-translation-zh-v3";
@@ -1344,7 +1344,7 @@ function translationFailure(error: unknown, closed: boolean): { code: NonNullabl
   if (code === "source_unavailable") return { code, message: "文档图片资源缺失或损坏，已保留翻译进度，请检查资源或重新导入。", retryable: false };
   if (code === "model_route_unavailable") return { code, message: "本任务使用的翻译模型连接已变更或不可用。请恢复原连接，或选择模型后发起整篇重译。", retryable: true };
   const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : undefined;
-  if (status === 402 || code === "quota_exhausted") {
+  if (isLocalPolicyError(error)) {
     return {
       code: "quota_exhausted",
       message: error instanceof Error && error.message.trim()

@@ -452,7 +452,13 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
   });
 
   it("preserves L1 device nonce across clearWebsiteDrafts and solves WebCrypto PoW when trialChallengeRequired is true", async () => {
-    const { getOrCreateDeviceNonce, solveTrialPowChallenge, hasLeadingZeroBits } = await import("./anti-abuse-client");
+    const {
+      getOrCreateDeviceNonce,
+      solveTrialPowChallenge,
+      hasLeadingZeroBits,
+      withTimeout,
+      prepareAnonymousSignInPayload,
+    } = await import("./anti-abuse-client");
     const nonce = await getOrCreateDeviceNonce();
     expect(nonce.length).toBeGreaterThanOrEqual(24);
     expect(localStorage.getItem("clew.device.nonce.v1")).toBe(nonce);
@@ -472,5 +478,43 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
       await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`test-challenge-id:test-nonce-1234:${solved!.solution}`)),
     );
     expect(hasLeadingZeroBits(digest, 4)).toBe(true);
+
+    // Already-expired PoW challenge aborts immediately instead of wasting CPU.
+    const expired = await solveTrialPowChallenge({
+      challengeId: "expired-id",
+      nonce: "expired-nonce",
+      difficulty: 16,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+      signature: "test-sig-expired",
+    });
+    expect(expired).toBeUndefined();
+
+    // withTimeout resolves fallback on timeout and swallows late rejections cleanly.
+    const lateReject = new Promise<string>((_resolve, reject) => {
+      setTimeout(() => reject(new Error("late failure")), 30);
+    });
+    expect(await withTimeout(lateReject, 5, "fallback")).toBe("fallback");
+    await new Promise((resolve) => setTimeout(resolve, 45));
+
+    // When fingerprintEnabled is false, prepareAnonymousSignInPayload never triggers FingerprintJS collection.
+    const fpCollector = vi.fn(async () => "fp-mock-123456");
+    const payloadWithoutFp = await prepareAnonymousSignInPayload({
+      antiAbuseEnabled: true,
+      challengeRequired: false,
+      fingerprintEnabled: false,
+      collectFingerprintImpl: fpCollector,
+    });
+    expect(fpCollector).not.toHaveBeenCalled();
+    expect(payloadWithoutFp.fingerprint).toBeUndefined();
+    expect(payloadWithoutFp.deviceNonce).toBe(nonce);
+
+    const payloadWithFp = await prepareAnonymousSignInPayload({
+      antiAbuseEnabled: true,
+      challengeRequired: false,
+      fingerprintEnabled: true,
+      collectFingerprintImpl: fpCollector,
+    });
+    expect(fpCollector).toHaveBeenCalledTimes(1);
+    expect(payloadWithFp.fingerprint).toBe("fp-mock-123456");
   });
 });

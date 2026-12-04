@@ -172,8 +172,6 @@ interface AdminData {
     guestAccessEnabled?: boolean;
     antiAbuse?: AntiAbuseConfig;
     emailBindBonusCny?: number;
-    maxConcurrentCallsPerUser?: number;
-    maxHourlySpendCnyPerUser?: number;
   };
   availableCny: number;
   spentCny?: number;
@@ -181,6 +179,53 @@ interface AdminData {
   dailyTrend?: DailyTrendPoint[];
   accountSummary?: { total: number; active: number; disabled: number };
   unknown: UnknownBillingCall[];
+}
+
+interface PolicyNumericDraft {
+  trialCny: string;
+  totalBudgetCny: string;
+  emailBindBonusCny: string;
+  powBaseDifficulty: string;
+  powMaxDifficulty: string;
+  maxGrantsPerIp: string;
+  maxGrantsPerSubnet: string;
+  windowHours: string;
+}
+
+function buildPolicyNumericDraft(config: AdminData["config"]): PolicyNumericDraft {
+  const aa = config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
+  return {
+    trialCny: String(config.trialCny ?? 0),
+    totalBudgetCny: String(config.totalBudgetCny ?? 0),
+    emailBindBonusCny: String(config.emailBindBonusCny ?? 0),
+    powBaseDifficulty: String(aa.powBaseDifficulty),
+    powMaxDifficulty: String(aa.powMaxDifficulty),
+    maxGrantsPerIp: String(aa.maxGrantsPerIp),
+    maxGrantsPerSubnet: String(aa.maxGrantsPerSubnet),
+    windowHours: String(aa.windowHours),
+  };
+}
+
+function parseDraftNumber(raw: string, label: string, options: { min: number; max?: number; integer?: boolean }): number {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`请填写「${label}」，不可留空。`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    throw new Error(`「${label}」必须是有效数字。`);
+  }
+  if (options.integer && !Number.isInteger(value)) {
+    throw new Error(`「${label}」必须是整数。`);
+  }
+  if (value < options.min || (options.max !== undefined && value > options.max)) {
+    throw new Error(
+      options.max !== undefined
+        ? `「${label}」必须在 ${options.min} 到 ${options.max} 之间。`
+        : `「${label}」不能小于 ${options.min}。`,
+    );
+  }
+  return value;
 }
 
 interface WalletAdjustmentRow {
@@ -320,6 +365,12 @@ export function WebsiteAdminPage() {
   const [quotaHistory, setQuotaHistory] = useState<WalletAdjustmentRow[]>([]);
   const [quotaLoadingHistory, setQuotaLoadingHistory] = useState(false);
   const [quotaError, setQuotaError] = useState("");
+  const [quotaSuccess, setQuotaSuccess] = useState("");
+  const quotaHistorySeqRef = useRef(0);
+  // Tab 1: 策略配置数字草稿态（避免退格清空瞬间变 0 误关防护）
+  const [policyDraft, setPolicyDraft] = useState<PolicyNumericDraft>(() =>
+    buildPolicyNumericDraft({ trialCny: 0, totalBudgetCny: 0, enabled: false, emailBindBonusCny: 0, antiAbuse: DEFAULT_ADMIN_ANTI_ABUSE }),
+  );
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -376,6 +427,7 @@ export function WebsiteAdminPage() {
     try {
       const billing = await websiteApi<AdminData>("/v1/admin/billing");
       setData(billing);
+      setPolicyDraft(buildPolicyNumericDraft(billing.config));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "读取管理数据失败。");
     }
@@ -424,16 +476,21 @@ export function WebsiteAdminPage() {
   }, [isAdmin, loadAccounts]);
 
   const loadQuotaHistory = useCallback(async (userId: string) => {
+    const seq = ++quotaHistorySeqRef.current;
     setQuotaLoadingHistory(true);
     try {
       const res = await websiteApi<{ adjustments: WalletAdjustmentRow[] }>(
         `/v1/admin/accounts/quota?userId=${encodeURIComponent(userId)}&limit=20`,
       );
+      if (quotaHistorySeqRef.current !== seq) return;
       setQuotaHistory(res.adjustments);
     } catch (cause) {
+      if (quotaHistorySeqRef.current !== seq) return;
       setQuotaError(cause instanceof Error ? cause.message : "读取调额记录失败。");
     } finally {
-      setQuotaLoadingHistory(false);
+      if (quotaHistorySeqRef.current === seq) {
+        setQuotaLoadingHistory(false);
+      }
     }
   }, []);
 
@@ -443,6 +500,7 @@ export function WebsiteAdminPage() {
     setQuotaReason("");
     setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
     setQuotaError("");
+    setQuotaSuccess("");
     setQuotaHistory([]);
     void loadQuotaHistory(target.userId);
   };
@@ -1005,7 +1063,40 @@ export function WebsiteAdminPage() {
                   className="settings-stack"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    void run(() => websiteApi("/v1/admin/billing", "PUT", data.config), "策略配置已保存。");
+                    let payload: AdminData["config"];
+                    try {
+                      const trialCny = parseDraftNumber(policyDraft.trialCny, "每个新访客一次性额度", { min: 0 });
+                      const totalBudgetCny = parseDraftNumber(policyDraft.totalBudgetCny, "全站累计免费预算", { min: 0 });
+                      const emailBindBonusCny = parseDraftNumber(policyDraft.emailBindBonusCny, "首次绑定邮箱奖励", { min: 0 });
+                      const aa = data.config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
+                      const powBaseDifficulty = parseDraftNumber(policyDraft.powBaseDifficulty, "基础 PoW 难度", { min: 0, max: 20, integer: true });
+                      const powMaxDifficulty = parseDraftNumber(policyDraft.powMaxDifficulty, "最高动态 PoW 难度", { min: 0, max: 20, integer: true });
+                      if (powMaxDifficulty < powBaseDifficulty) {
+                        throw new Error("最高动态 PoW 难度不能低于基础难度。");
+                      }
+                      const maxGrantsPerIp = parseDraftNumber(policyDraft.maxGrantsPerIp, "单 IP 窗口领额上限", { min: 0, max: 10_000, integer: true });
+                      const maxGrantsPerSubnet = parseDraftNumber(policyDraft.maxGrantsPerSubnet, "同 /24 网段窗口领额上限", { min: 0, max: 50_000, integer: true });
+                      const windowHours = parseDraftNumber(policyDraft.windowHours, "IP / 网段统计窗口", { min: 1, max: 720, integer: true });
+                      payload = {
+                        ...data.config,
+                        trialCny,
+                        totalBudgetCny,
+                        emailBindBonusCny,
+                        antiAbuse: {
+                          ...aa,
+                          powBaseDifficulty,
+                          powMaxDifficulty,
+                          maxGrantsPerIp,
+                          maxGrantsPerSubnet,
+                          windowHours,
+                        },
+                      };
+                    } catch (cause) {
+                      setMessage("");
+                      setError(cause instanceof Error ? cause.message : "策略配置参数无效。");
+                      return;
+                    }
+                    void run(() => websiteApi("/v1/admin/billing", "PUT", payload), "策略配置已保存。");
                   }}
                 >
                   <div className="admin-form-grid">
@@ -1016,10 +1107,9 @@ export function WebsiteAdminPage() {
                         type="number"
                         min="0"
                         step="any"
-                        value={data.config.trialCny}
-                        onChange={(event) =>
-                          setData({ ...data, config: { ...data.config, trialCny: Number(event.target.value) } })
-                        }
+                        required
+                        value={policyDraft.trialCny}
+                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, trialCny: event.target.value }))}
                       />
                     </label>
                     <label className="admin-field">
@@ -1029,10 +1119,9 @@ export function WebsiteAdminPage() {
                         type="number"
                         min="0"
                         step="any"
-                        value={data.config.totalBudgetCny}
-                        onChange={(event) =>
-                          setData({ ...data, config: { ...data.config, totalBudgetCny: Number(event.target.value) } })
-                        }
+                        required
+                        value={policyDraft.totalBudgetCny}
+                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, totalBudgetCny: event.target.value }))}
                       />
                     </label>
                     <label className="admin-field">
@@ -1042,37 +1131,9 @@ export function WebsiteAdminPage() {
                         type="number"
                         min="0"
                         step="any"
-                        value={data.config.emailBindBonusCny ?? 0}
-                        onChange={(event) =>
-                          setData({ ...data, config: { ...data.config, emailBindBonusCny: Number(event.target.value) } })
-                        }
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">单账号最大平台并发调用（0 不限）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0"
-                        max="50"
-                        step="1"
-                        value={data.config.maxConcurrentCallsPerUser ?? 3}
-                        onChange={(event) =>
-                          setData({ ...data, config: { ...data.config, maxConcurrentCallsPerUser: Number(event.target.value) } })
-                        }
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">单账号每小时平台消耗上限（元，0 不限）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0"
-                        step="any"
-                        value={data.config.maxHourlySpendCnyPerUser ?? 5}
-                        onChange={(event) =>
-                          setData({ ...data, config: { ...data.config, maxHourlySpendCnyPerUser: Number(event.target.value) } })
-                        }
+                        required
+                        value={policyDraft.emailBindBonusCny}
+                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, emailBindBonusCny: event.target.value }))}
                       />
                     </label>
                   </div>
@@ -1209,27 +1270,29 @@ export function WebsiteAdminPage() {
 
                               <div className="admin-form-grid">
                                 <label className="admin-field">
-                                  <span className="admin-field__label">基础 PoW 难度（0–24 bit）</span>
+                                  <span className="admin-field__label">基础 PoW 难度（0–20 bit）</span>
                                   <input
                                     className="settings-input"
                                     type="number"
                                     min="0"
-                                    max="24"
+                                    max="20"
                                     step="1"
-                                    value={aa.powBaseDifficulty}
-                                    onChange={(event) => updateAntiAbuse({ powBaseDifficulty: Number(event.target.value) })}
+                                    required
+                                    value={policyDraft.powBaseDifficulty}
+                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, powBaseDifficulty: event.target.value }))}
                                   />
                                 </label>
                                 <label className="admin-field">
-                                  <span className="admin-field__label">最高动态 PoW 难度（0–24 bit）</span>
+                                  <span className="admin-field__label">最高动态 PoW 难度（0–20 bit）</span>
                                   <input
                                     className="settings-input"
                                     type="number"
                                     min="0"
-                                    max="24"
+                                    max="20"
                                     step="1"
-                                    value={aa.powMaxDifficulty}
-                                    onChange={(event) => updateAntiAbuse({ powMaxDifficulty: Number(event.target.value) })}
+                                    required
+                                    value={policyDraft.powMaxDifficulty}
+                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, powMaxDifficulty: event.target.value }))}
                                   />
                                 </label>
                                 <label className="admin-field">
@@ -1238,9 +1301,11 @@ export function WebsiteAdminPage() {
                                     className="settings-input"
                                     type="number"
                                     min="0"
+                                    max="10000"
                                     step="1"
-                                    value={aa.maxGrantsPerIp}
-                                    onChange={(event) => updateAntiAbuse({ maxGrantsPerIp: Number(event.target.value) })}
+                                    required
+                                    value={policyDraft.maxGrantsPerIp}
+                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, maxGrantsPerIp: event.target.value }))}
                                   />
                                 </label>
                                 <label className="admin-field">
@@ -1249,9 +1314,11 @@ export function WebsiteAdminPage() {
                                     className="settings-input"
                                     type="number"
                                     min="0"
+                                    max="50000"
                                     step="1"
-                                    value={aa.maxGrantsPerSubnet}
-                                    onChange={(event) => updateAntiAbuse({ maxGrantsPerSubnet: Number(event.target.value) })}
+                                    required
+                                    value={policyDraft.maxGrantsPerSubnet}
+                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, maxGrantsPerSubnet: event.target.value }))}
                                   />
                                 </label>
                                 <label className="admin-field">
@@ -1262,8 +1329,9 @@ export function WebsiteAdminPage() {
                                     min="1"
                                     max="720"
                                     step="1"
-                                    value={aa.windowHours}
-                                    onChange={(event) => updateAntiAbuse({ windowHours: Number(event.target.value) })}
+                                    required
+                                    value={policyDraft.windowHours}
+                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, windowHours: event.target.value }))}
                                   />
                                 </label>
                               </div>
@@ -1541,6 +1609,7 @@ export function WebsiteAdminPage() {
                   return;
                 }
                 setQuotaError("");
+                setQuotaSuccess("");
                 void (async () => {
                   setBusy(true);
                   try {
@@ -1557,6 +1626,8 @@ export function WebsiteAdminPage() {
                     setQuotaDelta("");
                     setQuotaReason("");
                     setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
+                    const sign = res.adjustment.deltaCny > 0 ? "+" : "-";
+                    setQuotaSuccess(`调额成功（${sign}¥${amount(Math.abs(res.adjustment.deltaCny))}），最新赠送总额 ¥${amount(res.adjustment.afterGrantedCny)}，已记入审计流水。`);
                     await Promise.all([refresh(), loadQuotaHistory(quotaTarget.userId)]);
                     setMessage("账号额度已调整并记入审计流水。");
                   } catch (cause) {
@@ -1577,7 +1648,10 @@ export function WebsiteAdminPage() {
                     required
                     placeholder="例如：2 或 -0.5"
                     value={quotaDelta}
-                    onChange={(event) => setQuotaDelta(event.target.value)}
+                    onChange={(event) => {
+                      setQuotaDelta(event.target.value);
+                      if (quotaSuccess) setQuotaSuccess("");
+                    }}
                   />
                 </label>
                 <label className="admin-field">
@@ -1589,13 +1663,17 @@ export function WebsiteAdminPage() {
                     maxLength={200}
                     placeholder="例如：内测补偿 / 异常回扣"
                     value={quotaReason}
-                    onChange={(event) => setQuotaReason(event.target.value)}
+                    onChange={(event) => {
+                      setQuotaReason(event.target.value);
+                      if (quotaSuccess) setQuotaSuccess("");
+                    }}
                   />
                 </label>
               </div>
+              {quotaSuccess ? <p className="settings-banner settings-banner--ok" role="status">{quotaSuccess}</p> : null}
               {quotaError ? <p className="settings-banner settings-banner--error" role="alert">{quotaError}</p> : null}
               <div className="settings-foot">
-                <span className="settings-note">扣减后赠送总额不可低于 ¥0；提交自动携带幂等操作 ID。</span>
+                <span className="settings-note">扣减后赠送总额不可低于 ¥0 且不可低于该账号已消费金额；提交自动携带幂等操作 ID。</span>
                 <div className="settings-foot__actions">
                   <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={busy}>
                     确认调额

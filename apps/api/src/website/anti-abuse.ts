@@ -12,9 +12,9 @@ export interface WebsiteAntiAbuseConfig {
   enabled: boolean;
   /** 是否要求自托管 SHA-256 PoW 挑战才能领取免费体验额度。 */
   requirePow: boolean;
-  /** 基础 PoW 前导零比特数（0..24）。 */
+  /** 基础 PoW 前导零比特数（0..20）。 */
   powBaseDifficulty: number;
-  /** 动态抬升后的最高 PoW 前导零比特数（0..24）。 */
+  /** 动态抬升后的最高 PoW 前导零比特数（0..20）。 */
   powMaxDifficulty: number;
   /** 是否启用 L1 冗余设备标识去重。 */
   dedupeDeviceNonce: boolean;
@@ -27,6 +27,9 @@ export interface WebsiteAntiAbuseConfig {
   /** 滑动窗口小时数（1..720）。 */
   windowHours: number;
 }
+
+export const MAX_POW_DIFFICULTY = 20;
+const LEGACY_MAX_POW_DIFFICULTY = 24;
 
 export const DEFAULT_ANTI_ABUSE_CONFIG: WebsiteAntiAbuseConfig = {
   enabled: true,
@@ -112,19 +115,27 @@ export interface TrialGrantEvaluation {
 
 const CHALLENGE_TTL_MS = 120_000;
 const MAX_PENDING_CHALLENGES_PER_IP = 40;
+const DEFAULT_CHALLENGE_RATE_WINDOW_MS = 60_000;
+const DEFAULT_CHALLENGE_RATE_MAX = 30;
+const MAX_CHALLENGE_RATE_BUCKETS = 10_000;
+
+export interface ChallengeRateLimitOptions {
+  windowMs?: number;
+  maxRequests?: number;
+}
 
 export function parseEnvDifficultyOverride(raw: string | undefined): number | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 24) return undefined;
-  return parsed;
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > LEGACY_MAX_POW_DIFFICULTY) return undefined;
+  return Math.min(MAX_POW_DIFFICULTY, parsed);
 }
 
 export function defaultAntiAbuseConfig(overrides?: Partial<WebsiteAntiAbuseConfig>): WebsiteAntiAbuseConfig {
   const envBase = parseEnvDifficultyOverride(process.env.CLEW_POW_BASE_DIFFICULTY);
   const envMax = parseEnvDifficultyOverride(process.env.CLEW_POW_MAX_DIFFICULTY);
-  const base = overrides?.powBaseDifficulty ?? envBase ?? DEFAULT_ANTI_ABUSE_CONFIG.powBaseDifficulty;
-  const max = Math.max(base, overrides?.powMaxDifficulty ?? envMax ?? DEFAULT_ANTI_ABUSE_CONFIG.powMaxDifficulty);
+  const base = Math.min(MAX_POW_DIFFICULTY, overrides?.powBaseDifficulty ?? envBase ?? DEFAULT_ANTI_ABUSE_CONFIG.powBaseDifficulty);
+  const max = Math.max(base, Math.min(MAX_POW_DIFFICULTY, overrides?.powMaxDifficulty ?? envMax ?? DEFAULT_ANTI_ABUSE_CONFIG.powMaxDifficulty));
   return {
     ...DEFAULT_ANTI_ABUSE_CONFIG,
     ...overrides,
@@ -141,11 +152,12 @@ export function normalizeAntiAbuseConfig(
   const requirePow = typeof raw?.requirePow === "boolean" ? raw.requirePow : fallback.requirePow;
   const dedupeDeviceNonce = typeof raw?.dedupeDeviceNonce === "boolean" ? raw.dedupeDeviceNonce : fallback.dedupeDeviceNonce;
   const dedupeFingerprint = typeof raw?.dedupeFingerprint === "boolean" ? raw.dedupeFingerprint : fallback.dedupeFingerprint;
-  const powBaseDifficulty = typeof raw?.powBaseDifficulty === "number" && Number.isInteger(raw.powBaseDifficulty) && raw.powBaseDifficulty >= 0 && raw.powBaseDifficulty <= 24
-    ? raw.powBaseDifficulty
+  // 向后兼容历史持久化配置（原上限 24 bit）：读取旧 JSON 时平滑夹紧到 MAX_POW_DIFFICULTY（20 bit）。
+  const powBaseDifficulty = typeof raw?.powBaseDifficulty === "number" && Number.isInteger(raw.powBaseDifficulty) && raw.powBaseDifficulty >= 0 && raw.powBaseDifficulty <= LEGACY_MAX_POW_DIFFICULTY
+    ? Math.min(MAX_POW_DIFFICULTY, raw.powBaseDifficulty)
     : fallback.powBaseDifficulty;
-  const rawMax = typeof raw?.powMaxDifficulty === "number" && Number.isInteger(raw.powMaxDifficulty) && raw.powMaxDifficulty >= 0 && raw.powMaxDifficulty <= 24
-    ? raw.powMaxDifficulty
+  const rawMax = typeof raw?.powMaxDifficulty === "number" && Number.isInteger(raw.powMaxDifficulty) && raw.powMaxDifficulty >= 0 && raw.powMaxDifficulty <= LEGACY_MAX_POW_DIFFICULTY
+    ? Math.min(MAX_POW_DIFFICULTY, raw.powMaxDifficulty)
     : fallback.powMaxDifficulty;
   const powMaxDifficulty = Math.max(powBaseDifficulty, rawMax);
   const maxGrantsPerIp = typeof raw?.maxGrantsPerIp === "number" && Number.isInteger(raw.maxGrantsPerIp) && raw.maxGrantsPerIp >= 0 && raw.maxGrantsPerIp <= 10_000
@@ -183,11 +195,11 @@ export function validateAntiAbuseConfigInput(raw: Partial<WebsiteAntiAbuseConfig
   if (raw.dedupeFingerprint !== undefined && typeof raw.dedupeFingerprint !== "boolean") {
     throw new WebsiteError(400, "invalid_request", "浏览器指纹去重开关参数无效。");
   }
-  if (raw.powBaseDifficulty !== undefined && (!Number.isInteger(raw.powBaseDifficulty) || raw.powBaseDifficulty < 0 || raw.powBaseDifficulty > 24)) {
-    throw new WebsiteError(400, "invalid_request", "基础 PoW 难度必须为 0 到 24 的整数。");
+  if (raw.powBaseDifficulty !== undefined && (!Number.isInteger(raw.powBaseDifficulty) || raw.powBaseDifficulty < 0 || raw.powBaseDifficulty > MAX_POW_DIFFICULTY)) {
+    throw new WebsiteError(400, "invalid_request", `基础 PoW 难度必须为 0 到 ${MAX_POW_DIFFICULTY} 的整数。`);
   }
-  if (raw.powMaxDifficulty !== undefined && (!Number.isInteger(raw.powMaxDifficulty) || raw.powMaxDifficulty < 0 || raw.powMaxDifficulty > 24)) {
-    throw new WebsiteError(400, "invalid_request", "最高 PoW 难度必须为 0 到 24 的整数。");
+  if (raw.powMaxDifficulty !== undefined && (!Number.isInteger(raw.powMaxDifficulty) || raw.powMaxDifficulty < 0 || raw.powMaxDifficulty > MAX_POW_DIFFICULTY)) {
+    throw new WebsiteError(400, "invalid_request", `最高 PoW 难度必须为 0 到 ${MAX_POW_DIFFICULTY} 的整数。`);
   }
   if (raw.powBaseDifficulty !== undefined && raw.powMaxDifficulty !== undefined && raw.powMaxDifficulty < raw.powBaseDifficulty) {
     throw new WebsiteError(400, "invalid_request", "最高 PoW 难度不能低于基础难度。");
@@ -314,12 +326,45 @@ export function parseAnonymousAntiAbuseInput(body: Record<string, unknown>): Ano
 
 export class WebsiteAntiAbuse {
   private readonly challengeKey: Buffer;
+  private readonly challengeRateWindowMs: number;
+  private readonly challengeRateMax: number;
+  private readonly challengeRateBuckets = new Map<string, number[]>();
   constructor(
     private readonly database: DatabaseSync,
     private readonly secrets: WebsiteSecrets,
     readonly verifier: AntiAbuseChallengeVerifier = NoopAntiAbuseChallengeVerifier,
+    options: { challengeRateLimit?: ChallengeRateLimitOptions } = {},
   ) {
     this.challengeKey = secrets.derive("anti-abuse:trial-challenge");
+    this.challengeRateWindowMs = Math.max(1_000, options.challengeRateLimit?.windowMs ?? DEFAULT_CHALLENGE_RATE_WINDOW_MS);
+    this.challengeRateMax = Math.max(1, options.challengeRateLimit?.maxRequests ?? DEFAULT_CHALLENGE_RATE_MAX);
+  }
+
+  /**
+   * 内存按 IP 滑动窗口限流：在进入 SQLite BEGIN IMMEDIATE 写锁前拦截高频发题洪水。
+   */
+  private enforceChallengeRateLimit(ipKey: string, nowMs: number): void {
+    const cutoff = nowMs - this.challengeRateWindowMs;
+    const existing = this.challengeRateBuckets.get(ipKey);
+    const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (active.length >= this.challengeRateMax) {
+      this.challengeRateBuckets.set(ipKey, active);
+      throw new WebsiteError(429, "challenge_rate_limited", "安全校验请求过于频繁，请稍后再试。");
+    }
+    active.push(nowMs);
+    this.challengeRateBuckets.set(ipKey, active);
+    if (this.challengeRateBuckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+      for (const [key, timestamps] of this.challengeRateBuckets) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
+          this.challengeRateBuckets.delete(key);
+        }
+        if (this.challengeRateBuckets.size <= MAX_CHALLENGE_RATE_BUCKETS) break;
+      }
+      if (this.challengeRateBuckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+        const oldestKey = this.challengeRateBuckets.keys().next().value;
+        if (oldestKey !== undefined) this.challengeRateBuckets.delete(oldestKey);
+      }
+    }
   }
 
   private signChallenge(challengeId: string, nonce: string, difficulty: number, expiresAt: string): string {
@@ -356,20 +401,22 @@ export class WebsiteAntiAbuse {
 
   issueChallenge(input: {
     clientIp?: string;
-    hasFingerprint?: boolean;
     config: WebsiteAntiAbuseConfig;
     billingEnabled: boolean;
     trialCny: number;
     now?: Date;
   }): TrialChallengeResponse {
+    const now = input.now ?? new Date();
+    const ipHmac = hmacClientIp(this.secrets, input.clientIp);
+    // 先在内存中执行按 IP 滑动窗口限流，拦截高频请求不进入 SQLite BEGIN IMMEDIATE 写锁。
+    this.enforceChallengeRateLimit(ipHmac ?? "unknown", now.getTime());
+
     if (!input.billingEnabled || input.trialCny <= 0 || !input.config.enabled || !input.config.requirePow) {
       return { required: false, difficulty: 0 };
     }
-    const now = input.now ?? new Date();
     const nowIso = now.toISOString();
     const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
     const windowStartIso = new Date(now.getTime() - input.config.windowHours * 3_600_000).toISOString();
-    const ipHmac = hmacClientIp(this.secrets, input.clientIp);
     const subnetHmac = hmacClientSubnet(this.secrets, input.clientIp);
 
     this.database.exec("BEGIN IMMEDIATE");
@@ -382,22 +429,15 @@ export class WebsiteAntiAbuse {
         pendingForIp = (this.database.prepare(
           "SELECT COUNT(*) AS n FROM website_trial_challenges WHERE ip_hmac = ? AND consumed_at IS NULL AND expires_at >= ?",
         ).get(ipHmac, nowIso) as { n: number }).n;
+        // 严禁删除同 NAT 出口下其他正常用户在途的未消费挑战：满额时直接拒发新题，保护在途挑战完整可用。
         if (pendingForIp >= MAX_PENDING_CHALLENGES_PER_IP) {
-          this.database.prepare(`
-            DELETE FROM website_trial_challenges
-            WHERE challenge_id IN (
-              SELECT challenge_id FROM website_trial_challenges
-              WHERE ip_hmac = ? AND consumed_at IS NULL
-              ORDER BY created_at ASC
-              LIMIT ?
-            )
-          `).run(ipHmac, pendingForIp - MAX_PENDING_CHALLENGES_PER_IP + 1);
+          throw new WebsiteError(429, "challenge_queue_full", "当前网络出口待校验请求较多，请稍后再试。");
         }
       }
-      const noFpPenalty = input.hasFingerprint === false ? 2 : 0;
+      // 动态难度严格依赖服务端可信信号（同 IP / 网段近期领额与在途队列），不盲信客户端自报字段。
       const pendingPenalty = pendingForIp >= 5 ? 2 : 0;
-      const rawDifficulty = input.config.powBaseDifficulty + ipGrants * 2 + Math.floor(subnetGrants / 3) + noFpPenalty + pendingPenalty;
-      const difficulty = Math.max(0, Math.min(input.config.powMaxDifficulty, rawDifficulty));
+      const rawDifficulty = input.config.powBaseDifficulty + ipGrants * 2 + Math.floor(subnetGrants / 3) + pendingPenalty;
+      const difficulty = Math.max(0, Math.min(MAX_POW_DIFFICULTY, input.config.powMaxDifficulty, rawDifficulty));
       const challengeId = randomUUID();
       const nonce = randomBytes(16).toString("hex");
       const signature = this.signChallenge(challengeId, nonce, difficulty, expiresAt);
@@ -433,7 +473,14 @@ export class WebsiteAntiAbuse {
       fingerprintHmac: hmacFingerprint(this.secrets, input.antiAbuseInput.fingerprint) ?? undefined,
       token: input.antiAbuseInput.challengeToken,
     };
-    return await this.verifier.verify(context);
+    try {
+      const result = await this.verifier.verify(context);
+      return result && typeof result.ok === "boolean"
+        ? result
+        : { ok: false, reason: trialGrantDecisionReason("challenge_rejected") };
+    } catch {
+      return { ok: false, reason: trialGrantDecisionReason("challenge_rejected") };
+    }
   }
 
   /**

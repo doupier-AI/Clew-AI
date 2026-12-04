@@ -1961,7 +1961,7 @@ test("backfillHasPersonalProviderOnce isolates corrupt user SQLite without crash
 });
 
 test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/replay), L4 IP & /24 subnet, atomic concurrent grants, HMAC-only storage, and no lazy /v1/me grant", async (t) => {
-  let rejectExternalChallenge = false;
+  let verifierMode: "ok" | "reject" | "throw" = "ok";
   const h = await websiteHarness({
     antiAbuseDefaults: {
       enabled: true,
@@ -1974,10 +1974,12 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
       maxGrantsPerSubnet: 3,
       windowHours: 24,
     },
+    challengeRateLimit: { windowMs: 60_000, maxRequests: 60 },
     challengeVerifier: {
       name: "test-verifier",
       verify() {
-        return rejectExternalChallenge ? { ok: false, reason: "自定义风控拒绝发额" } : { ok: true };
+        if (verifierMode === "throw") throw new Error("external verifier network down");
+        return verifierMode === "reject" ? { ok: false, reason: "自定义风控拒绝发额" } : { ok: true };
       },
     },
   }, (config) => {
@@ -1986,8 +1988,8 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
   t.after(() => h.dispose());
 
   // Helper to solve PoW for a specific forwarded client IP.
-  async function fetchChallengeAndSolve(ip: string, hasFingerprint = true) {
-    const res = await h.request("/v1/auth/trial-challenge", "", "POST", { hasFingerprint }, { "X-Forwarded-For": ip });
+  async function fetchChallengeAndSolve(ip: string, body: Record<string, unknown> = {}) {
+    const res = await h.request("/v1/auth/trial-challenge", "", "POST", body, { "X-Forwarded-For": ip });
     assert.equal(res.status, 200);
     const challenge = await res.json() as TrialChallengeResponse;
     assert.equal(challenge.required, true);
@@ -2012,10 +2014,20 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
 
   h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 100 });
 
-  // /v1/site advertises anti-abuse challenge when trial is active.
-  const site = await (await h.request("/v1/site")).json() as { trialAntiAbuseEnabled: boolean; trialChallengeRequired: boolean };
+  // /v1/site advertises anti-abuse challenge & fingerprint switch dynamically.
+  const site = await (await h.request("/v1/site")).json() as {
+    trialAntiAbuseEnabled: boolean;
+    trialChallengeRequired: boolean;
+    trialFingerprintEnabled?: boolean;
+  };
   assert.equal(site.trialAntiAbuseEnabled, true);
   assert.equal(site.trialChallengeRequired, true);
+  assert.equal(site.trialFingerprintEnabled, true);
+
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 100, antiAbuse: { dedupeFingerprint: false } });
+  const siteNoFp = await (await h.request("/v1/site")).json() as Record<string, unknown>;
+  assert.equal(Object.hasOwn(siteNoFp, "trialFingerprintEnabled"), false);
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 100, antiAbuse: { dedupeFingerprint: true } });
 
   // 1) Missing PoW still creates a ¥0 guest account (never blocks NAT/legitimate access) and explains why.
   const noPowRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
@@ -2062,11 +2074,11 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
   assert.equal(replayBody.trialGrant.grantedCny, 0);
   assert.equal(replayBody.trialGrant.decision, "pow_invalid");
 
-  // 4) Dynamic difficulty increases after a grant on the same IP, and rises further when hasFingerprint=false.
-  const raisedWithFp = await fetchChallengeAndSolve("203.0.113.10", true);
+  // 4) Dynamic difficulty rises strictly from server-trusted signals (IP grants), ignoring client self-reported hasFingerprint.
+  const raisedWithFp = await fetchChallengeAndSolve("203.0.113.10", { hasFingerprint: true });
   assert.equal(raisedWithFp.challenge.difficulty, 6);
-  const raisedNoFp = await fetchChallengeAndSolve("203.0.113.10", false);
-  assert.equal(raisedNoFp.challenge.difficulty, 8);
+  const raisedNoFp = await fetchChallengeAndSolve("203.0.113.10", { hasFingerprint: false });
+  assert.equal(raisedNoFp.challenge.difficulty, 6, "server must not rely on untrusted client hasFingerprint field");
 
   // 5) L1 duplicate device nonce -> ¥0 new guest account (never reuses firstMe's identity).
   const dupDeviceRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
@@ -2149,8 +2161,8 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
   const concGrantedCount = concResults.filter(r => r.trialGrant.grantedCny > 0).length;
   assert.equal(concGrantedCount, 1, "concurrent anonymous sign-ins with same deviceNonce must grant at most once");
 
-  // 9) Reserved AntiAbuseChallengeVerifier hook can deny trial grant while still creating a ¥0 guest account.
-  rejectExternalChallenge = true;
+  // 9) Reserved AntiAbuseChallengeVerifier hook can deny OR throw without ever returning 500 (gracefully creates ¥0 guest).
+  verifierMode = "reject";
   const verifierPow = await fetchChallengeAndSolve("192.0.2.55");
   const verifierRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
     deviceNonce: "dev-verifier-test",
@@ -2163,16 +2175,68 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
   assert.equal(verifierBody.trialGrant.decision, "challenge_rejected");
   assert.equal(verifierBody.trialGrant.reason, "自定义风控拒绝发额");
 
-  // 10) Privacy invariant: zero plaintext deviceNonce / fingerprint / IP / subnet persisted in SQLite.
+  verifierMode = "throw";
+  const throwingPow = await fetchChallengeAndSolve("192.0.2.56");
+  const throwingRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-verifier-throw",
+    fingerprint: "fp-verifier-throw",
+    pow: throwingPow.pow,
+  }, { "X-Forwarded-For": "192.0.2.56" });
+  assert.equal(throwingRes.status, 200, "throwing external verifier must gracefully degrade to ¥0 guest instead of HTTP 500");
+  const throwingBody = await throwingRes.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(throwingBody.trialGrant.grantedCny, 0);
+  assert.equal(throwingBody.trialGrant.decision, "challenge_rejected");
+  verifierMode = "ok";
+
+  // 10) Shared-NAT protection: when pending challenges hit cap (40), 41st returns 429 WITHOUT evicting the 1st in-flight challenge!
+  const natIp = "198.51.100.200";
+  const firstNatChallenge = await fetchChallengeAndSolve(natIp);
+  for (let i = 1; i < 40; i += 1) {
+    const r = await h.request("/v1/auth/trial-challenge", "", "POST", {}, { "X-Forwarded-For": natIp });
+    assert.equal(r.status, 200);
+  }
+  const overflowRes = await h.request("/v1/auth/trial-challenge", "", "POST", {}, { "X-Forwarded-For": natIp });
+  assert.equal(overflowRes.status, 429, "pending queue cap must reject new challenges with 429");
+  assert.equal((await overflowRes.json() as { error: { code: string } }).error.code, "challenge_queue_full");
+  const firstNatSignIn = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-nat-survivor",
+    fingerprint: "fp-nat-survivor",
+    pow: firstNatChallenge.pow,
+  }, { "X-Forwarded-For": natIp });
+  assert.equal(firstNatSignIn.status, 200);
+  assert.equal((await firstNatSignIn.json() as { trialGrant: { decision: string } }).trialGrant.decision, "granted", "first NAT user's in-flight challenge must survive queue overflow");
+
+  // 11) Privacy invariant: zero plaintext deviceNonce / fingerprint / IP / subnet persisted in SQLite.
   const grantsDump = JSON.stringify(h.database.prepare("SELECT * FROM website_trial_grants").all());
   const challengesDump = JSON.stringify(h.database.prepare("SELECT * FROM website_trial_challenges").all());
-  for (const rawSecret of ["raw-device-secret-1111", "raw-fp-secret-1111", "203.0.113.10", "203.0.113.0/24", "198.51.100.77"]) {
+  for (const rawSecret of ["raw-device-secret-1111", "raw-fp-secret-1111", "203.0.113.10", "203.0.113.0/24", "198.51.100.77", natIp]) {
     assert.equal(grantsDump.includes(rawSecret), false, `website_trial_grants must never store plaintext ${rawSecret}`);
     assert.equal(challengesDump.includes(rawSecret), false, `website_trial_challenges must never store plaintext ${rawSecret}`);
   }
 });
 
-test("manual admin quota adjustment (audited & idempotent), lifetime-deduped email bind bonus, and rate guard config", async (t) => {
+test("POST /v1/auth/trial-challenge enforces in-memory per-IP sliding-window rate limit before SQLite write lock", async (t) => {
+  const h = await websiteHarness({
+    challengeRateLimit: { windowMs: 60_000, maxRequests: 3 },
+  }, (config) => {
+    config.trustedProxies = ["127.0.0.1"];
+  });
+  t.after(() => h.dispose());
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 50 });
+
+  for (let i = 0; i < 3; i += 1) {
+    const r = await h.request("/v1/auth/trial-challenge", "", "POST", {}, { "X-Forwarded-For": "203.0.113.250" });
+    assert.equal(r.status, 200);
+  }
+  const blocked = await h.request("/v1/auth/trial-challenge", "", "POST", {}, { "X-Forwarded-For": "203.0.113.250" });
+  assert.equal(blocked.status, 429);
+  assert.equal((await blocked.json() as { error: { code: string } }).error.code, "challenge_rate_limited");
+  // Different IP is unaffected.
+  const otherIp = await h.request("/v1/auth/trial-challenge", "", "POST", {}, { "X-Forwarded-For": "203.0.113.251" });
+  assert.equal(otherIp.status, 200);
+});
+
+test("manual admin quota adjustment (audited, idempotent & charged-floor guarded) and lifetime-deduped email bind bonus", async (t) => {
   const h = await websiteHarness();
   t.after(() => h.dispose());
 
@@ -2250,37 +2314,54 @@ test("manual admin quota adjustment (audited & idempotent), lifetime-deduped ema
   assert.equal(historyBody.adjustments[0]!.id, "quota-evt-2");
   assert.equal(historyBody.adjustments[1]!.id, "quota-evt-1");
 
-  // 3) Optional emailBindBonusCny defaults to 0; when enabled, grants once per email_hmac even after account deletion & re-binding.
+  // 3) Optional emailBindBonusCny defaults to 0; when enabled, exposed via /v1/site & /v1/account/usage and grants once per email_hmac & user_id.
   assert.equal(h.billing.config().emailBindBonusCny, 0);
+  const siteZeroBonus = await (await h.request("/v1/site")).json() as Record<string, unknown>;
+  assert.equal(Object.hasOwn(siteZeroBonus, "emailBindBonusCny"), false);
   const zeroBonusGuest = await h.guest();
   await h.bind(zeroBonusGuest.cookie, "zero-bonus@example.com");
   assert.equal(h.billing.view(zeroBonusGuest.user.id).grantedCny, 0);
 
-  // Configure emailBindBonusCny = 1.5 and rate guard fields via /v1/admin/billing.
+  // Configure emailBindBonusCny = 1.5 via /v1/admin/billing.
   const cfgPut = await h.request("/v1/admin/billing", admin.cookie, "PUT", {
     ...h.billing.config(),
     emailBindBonusCny: 1.5,
-    maxConcurrentCallsPerUser: 2,
-    maxHourlySpendCnyPerUser: 4,
   });
   assert.equal(cfgPut.status, 200);
-  const cfgAfter = await cfgPut.json() as { config: { emailBindBonusCny: number; maxConcurrentCallsPerUser: number; maxHourlySpendCnyPerUser: number } };
+  const cfgAfter = await cfgPut.json() as { config: { emailBindBonusCny: number } };
   assert.equal(cfgAfter.config.emailBindBonusCny, 1.5);
-  assert.equal(cfgAfter.config.maxConcurrentCallsPerUser, 2);
-  assert.equal(cfgAfter.config.maxHourlySpendCnyPerUser, 4);
+  assert.equal((await (await h.request("/v1/site")).json() as { emailBindBonusCny?: number }).emailBindBonusCny, 1.5);
 
   const bonusGuest1 = await h.guest();
   const bonusEmail = "lifetime-bonus@example.com";
-  await h.bind(bonusGuest1.cookie, bonusEmail);
+  const usageBeforeBind = await (await h.request("/v1/account/usage", bonusGuest1.cookie)).json() as { emailBindBonusCny?: number };
+  assert.equal(usageBeforeBind.emailBindBonusCny, 1.5);
+  const sentOtp = await h.request("/v1/auth/email-otp/request-email-change", bonusGuest1.cookie, "POST", { newEmail: bonusEmail });
+  assert.equal(sentOtp.status, 200);
+  const bindRes = await h.request("/v1/auth/email-otp/change-email", bonusGuest1.cookie, "POST", {
+    newEmail: bonusEmail,
+    otp: h.mail.get(bonusEmail),
+  });
+  assert.equal(bindRes.status, 200);
+  assert.equal((await bindRes.json() as { emailBindBonusCny?: number }).emailBindBonusCny, 1.5);
   assert.equal(h.billing.view(bonusGuest1.user.id).grantedCny, 1.5);
 
   // Verify email_hmac storage contains zero plaintext email.
   const bonusTableDump = JSON.stringify(h.database.prepare("SELECT * FROM website_email_bonus_claims").all());
   assert.equal(bonusTableDump.includes(bonusEmail), false, "website_email_bonus_claims must never store plaintext email");
 
-  // Delete bonusGuest1, create a fresh guest, bind the exact same email -> MUST NOT grant bonus again!
+  // Delete bonusGuest1 -> admin quota adjustment on deleted account must be rejected with 409!
   const delRes = await h.request("/v1/me", bonusGuest1.cookie, "DELETE", { confirmation: bonusEmail });
   assert.equal(delRes.status, 200);
+  const deletedQuotaRes = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: bonusGuest1.user.id,
+    deltaCny: 1,
+    reason: "deleted-check",
+    eventId: "quota-deleted-1",
+  });
+  assert.equal(deletedQuotaRes.status, 409);
+
+  // Create a fresh guest and bind the exact same email -> MUST NOT grant bonus again!
   const bonusGuest2 = await h.guest();
   await h.bind(bonusGuest2.cookie, bonusEmail);
   assert.equal(h.billing.view(bonusGuest2.user.id).grantedCny, 0, "re-binding the same email after deletion must never re-grant bonus");

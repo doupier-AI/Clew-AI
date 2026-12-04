@@ -15,7 +15,7 @@ import type {
 } from "@clew/capture-contracts";
 import { sanitizeGroundingUrl } from "@clew/capture-contracts";
 import { extractAbortReason, ModelProviderAbortedError, ModelProviderHttpError, resolveModelBudgetLimits, type ToolDefinition } from "@clew/model-gateway";
-import { subscriptionAnswerFailure, subscriptionModelAccessFailed } from "./answer-errors.js";
+import { isLocalPolicyError, subscriptionAnswerFailure, subscriptionModelAccessFailed } from "./answer-errors.js";
 import type { DirectChatProvider } from "./direct-chat.js";
 import type { DirectChatTimeContext } from "./direct-chat-time-context.js";
 import type { LearningMemoryService } from "./learning-memory.js";
@@ -230,10 +230,10 @@ export function isFatalToolExecutionError(error: unknown): boolean {
   if (error instanceof ModelProviderAbortedError) return true;
   const abortReason = extractAbortReason(error);
   if (abortReason && abortReason.code !== "idle_timeout") return true;
-  if (error instanceof ModelProviderHttpError && (error.status === 401 || error.status === 402)) return true;
+  if (isLocalPolicyError(error)) return true;
+  if (error instanceof ModelProviderHttpError && error.status === 401) return true;
   if (subscriptionModelAccessFailed(error) || Boolean(subscriptionAnswerFailure(error))) return true;
-  const code = (error as { code?: unknown } | undefined)?.code;
-  return code === "budget_stopped" || code === "quota_exhausted";
+  return false;
 }
 
 function resolveContextReadBudgetChars(

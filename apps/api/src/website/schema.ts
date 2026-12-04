@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 10;
+export const WEBSITE_SCHEMA_VERSION = 11;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -154,6 +154,19 @@ export function migrateWebsite(database: DatabaseSync): void {
           created_at TEXT NOT NULL
         );
         INSERT INTO website_migrations VALUES (10,datetime('now'));
+      `);
+    }
+    if (version < 11) {
+      database.exec(`
+        CREATE INDEX IF NOT EXISTS website_trial_challenges_ip_pending_idx
+          ON website_trial_challenges(ip_hmac, consumed_at, created_at);
+        DELETE FROM website_email_bonus_claims
+        WHERE rowid NOT IN (
+          SELECT MIN(rowid) FROM website_email_bonus_claims GROUP BY user_id
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS website_email_bonus_claims_user_uidx
+          ON website_email_bonus_claims(user_id);
+        INSERT INTO website_migrations VALUES (11,datetime('now'));
       `);
     }
     database.exec("COMMIT");

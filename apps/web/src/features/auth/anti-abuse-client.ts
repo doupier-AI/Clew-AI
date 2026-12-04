@@ -3,6 +3,9 @@ const DEVICE_IDB_NAME = "clew_device_meta_v1";
 const DEVICE_IDB_STORE = "kv";
 const DEVICE_IDB_KEY = "device_nonce";
 const FINGERPRINT_TIMEOUT_MS = 3_000;
+const IDB_TIMEOUT_MS = 1_500;
+const DEFAULT_MAX_POW_SOLVE_MS = 15_000;
+const MAX_CLIENT_POW_DIFFICULTY = 20;
 const POW_BATCH_SIZE = 32;
 
 export interface ClientTrialPowChallenge {
@@ -26,6 +29,39 @@ export interface AnonymousSignInPayload {
   deviceNonce?: string;
   fingerprint?: string;
   pow?: ClientTrialPowSubmission;
+}
+
+/**
+ * 统一带超时兜底的 Promise 包装：
+ * 1. 无论成功、失败或超时都清理定时器，杜绝定时器泄漏；
+ * 2. 吞掉超时后才到达的迟到 rejection，杜绝 unhandledRejection。
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = globalThis.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, Math.max(0, ms));
+    promise.then(
+      (value) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(fallback);
+        }
+      },
+    );
+  });
 }
 
 function generateDeviceNonce(): string {
@@ -61,7 +97,8 @@ function writeLocalStorageNonce(value: string): void {
 
 function openDeviceIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
-  return new Promise((resolve) => {
+  let timedOut = false;
+  const openTask = new Promise<IDBDatabase | null>((resolve) => {
     try {
       const request = indexedDB.open(DEVICE_IDB_NAME, 1);
       request.onupgradeneeded = () => {
@@ -70,62 +107,68 @@ function openDeviceIdb(): Promise<IDBDatabase | null> {
           db.createObjectStore(DEVICE_IDB_STORE);
         }
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        if (timedOut) {
+          try { request.result.close(); } catch { /* ignore */ }
+          resolve(null);
+          return;
+        }
+        resolve(request.result);
+      };
       request.onerror = () => resolve(null);
       request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
+  return withTimeout(openTask, IDB_TIMEOUT_MS, null).then((db) => {
+    if (!db) timedOut = true;
+    return db;
+  });
 }
 
 async function readIdbNonce(): Promise<string | null> {
   const db = await openDeviceIdb();
   if (!db) return null;
-  return new Promise((resolve) => {
+  const readTask = new Promise<string | null>((resolve) => {
     try {
       const tx = db.transaction(DEVICE_IDB_STORE, "readonly");
       const req = tx.objectStore(DEVICE_IDB_STORE).get(DEVICE_IDB_KEY);
       req.onsuccess = () => {
         const value = typeof req.result === "string" ? req.result.trim() : "";
-        db.close();
         resolve(value.length >= 8 ? value : null);
       };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
+      req.onerror = () => resolve(null);
     } catch {
-      try { db.close(); } catch { /* ignore */ }
       resolve(null);
     }
   });
+  try {
+    return await withTimeout(readTask, IDB_TIMEOUT_MS, null);
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
 }
 
 async function writeIdbNonce(value: string): Promise<void> {
   const db = await openDeviceIdb();
   if (!db) return;
-  await new Promise<void>((resolve) => {
+  const writeTask = new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(DEVICE_IDB_STORE, "readwrite");
       tx.objectStore(DEVICE_IDB_STORE).put(value, DEVICE_IDB_KEY);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-      tx.onabort = () => {
-        db.close();
-        resolve();
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
-      try { db.close(); } catch { /* ignore */ }
       resolve();
     }
   });
+  try {
+    await withTimeout(writeTask, IDB_TIMEOUT_MS, undefined);
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
 }
 
 /**
@@ -154,26 +197,19 @@ export async function getOrCreateDeviceNonce(): Promise<string> {
 
 /**
  * L2 浏览器指纹：动态 import() 懒加载纯 MIT @fingerprintjs/fingerprintjs@^5.0.0。
- * 仅在首次创建匿名访客且启用防白嫖时加载，不影响首屏包体积；失败优雅降级不阻塞进入。
+ * 仅在首次创建匿名访客且启用防白嫖指纹去重时加载，不影响首屏包体积；失败或超时优雅降级不阻塞进入。
  */
-export async function collectBrowserFingerprint(): Promise<string | undefined> {
-  try {
-    const task = (async () => {
-      const mod = await import("@fingerprintjs/fingerprintjs");
-      const loader = mod.default ?? mod;
-      const agent = await loader.load();
-      const result = await agent.get();
-      return typeof result?.visitorId === "string" && result.visitorId.trim().length >= 6
-        ? result.visitorId.trim()
-        : undefined;
-    })();
-    const timeout = new Promise<undefined>((resolve) => {
-      globalThis.setTimeout(() => resolve(undefined), FINGERPRINT_TIMEOUT_MS);
-    });
-    return await Promise.race([task, timeout]);
-  } catch {
-    return undefined;
-  }
+export async function collectBrowserFingerprint(timeoutMs = FINGERPRINT_TIMEOUT_MS): Promise<string | undefined> {
+  const task = (async () => {
+    const mod = await import("@fingerprintjs/fingerprintjs");
+    const loader = mod.default ?? mod;
+    const agent = await loader.load();
+    const result = await agent.get();
+    return typeof result?.visitorId === "string" && result.visitorId.trim().length >= 6
+      ? result.visitorId.trim()
+      : undefined;
+  })();
+  return withTimeout(task, timeoutMs, undefined);
 }
 
 export function hasLeadingZeroBits(bytes: Uint8Array, difficulty: number): boolean {
@@ -193,19 +229,33 @@ export function hasLeadingZeroBits(bytes: Uint8Array, difficulty: number): boole
 
 /**
  * L3 自托管动态难度 WebCrypto SHA-256 PoW 求解器（纯浏览器原生 API，零外网依赖）。
+ * 具备过期时间检查与墙钟耗时上限，避免低端设备或高难度下长期阻塞首屏与跨标签页身份锁。
  */
 export async function solveTrialPowChallenge(
   challenge: { challengeId: string; nonce: string; difficulty: number; expiresAt: string; signature: string },
+  options: { maxSolveMs?: number } = {},
 ): Promise<ClientTrialPowSubmission | undefined> {
   if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
     return undefined;
   }
-  const difficulty = Math.max(0, Math.min(24, Math.floor(challenge.difficulty)));
+  const maxSolveMs = Math.max(1, options.maxSolveMs ?? DEFAULT_MAX_POW_SOLVE_MS);
+  const parsedExpiresAt = Date.parse(challenge.expiresAt);
+  const deadlineMs = Number.isFinite(parsedExpiresAt)
+    ? Math.min(Date.now() + maxSolveMs, parsedExpiresAt)
+    : Date.now() + maxSolveMs;
+  if (Date.now() >= deadlineMs) {
+    return undefined;
+  }
+  const difficulty = Math.max(0, Math.min(MAX_CLIENT_POW_DIFFICULTY, Math.floor(challenge.difficulty)));
   const encoder = new TextEncoder();
-  const maxIterations = Math.max(50_000, 1 << Math.min(difficulty + 6, 22));
+  // 与服务端 MAX_POW_DIFFICULTY = 20 数学对齐：difficulty=20 时上限 2^24（16x 期望迭代），受墙钟 deadline 兜底。
+  const maxIterations = Math.max(50_000, 1 << Math.min(difficulty + 4, 24));
   const prefix = `${challenge.challengeId}:${challenge.nonce}:`;
 
   for (let base = 0; base < maxIterations; base += POW_BATCH_SIZE) {
+    if (Date.now() >= deadlineMs) {
+      return undefined;
+    }
     const batchSolutions: string[] = [];
     const tasks: Array<Promise<ArrayBuffer>> = [];
     const limit = Math.min(POW_BATCH_SIZE, maxIterations - base);
@@ -231,20 +281,24 @@ export async function solveTrialPowChallenge(
 }
 
 /**
- * 为首次建立匿名访客收集防白嫖上下文（L1 + L2 + L3）。
- * 任何环节失败都优雅降级，确保正常用户总能建号进入（至多 0 元体验额度）。
+ * 为首次建立匿名访客收集防白嫖上下文（L1 + 可选 L2 + 可选 L3）。
+ * 任何环节失败或超时都优雅降级，确保正常用户总能建号进入（至多 0 元体验额度）。
  */
 export async function prepareAnonymousSignInPayload(options: {
   antiAbuseEnabled: boolean;
   challengeRequired: boolean;
+  fingerprintEnabled?: boolean;
   fetchImpl?: typeof fetch;
+  collectFingerprintImpl?: () => Promise<string | undefined>;
 }): Promise<AnonymousSignInPayload> {
   if (!options.antiAbuseEnabled) {
     return {};
   }
+  const shouldCollectFingerprint = options.fingerprintEnabled === true;
+  const fpCollector = options.collectFingerprintImpl ?? collectBrowserFingerprint;
   const [deviceNonce, fingerprint] = await Promise.all([
     getOrCreateDeviceNonce().catch(() => undefined),
-    collectBrowserFingerprint().catch(() => undefined),
+    shouldCollectFingerprint ? fpCollector().catch(() => undefined) : Promise.resolve(undefined),
   ]);
 
   let pow: ClientTrialPowSubmission | undefined;
@@ -255,7 +309,7 @@ export async function prepareAnonymousSignInPayload(options: {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hasFingerprint: Boolean(fingerprint) }),
+        body: JSON.stringify({}),
       });
       if (res.ok) {
         const challenge = await res.json() as ClientTrialPowChallenge;

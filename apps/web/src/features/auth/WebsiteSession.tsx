@@ -6,7 +6,7 @@ import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT } from "./we
 import { prepareAnonymousSignInPayload } from "./anti-abuse-client";
 
 export interface WebsiteUser { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: "user" | "admin" }
-export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string }
+export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string; emailBindBonusCny?: number }
 const AccountContext = createContext<{ user: WebsiteUser; leave: () => void; refresh: () => void } | undefined>(undefined);
 const SiteRuntimeContext = createContext<SiteRuntime>({});
 export const useWebsiteAccount = () => useContext(AccountContext);
@@ -17,11 +17,13 @@ export function SiteRuntimeProvider({
   onboardingMediaBaseUrl,
   icpNumber,
   psbRecord,
+  emailBindBonusCny,
   children,
 }: {
   onboardingMediaBaseUrl?: string;
   icpNumber?: string;
   psbRecord?: string;
+  emailBindBonusCny?: number;
   children: ReactNode;
 }) {
   const value = useMemo<SiteRuntime>(
@@ -29,8 +31,9 @@ export function SiteRuntimeProvider({
       ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
       ...(icpNumber ? { icpNumber } : {}),
       ...(psbRecord ? { psbRecord } : {}),
+      ...(typeof emailBindBonusCny === "number" && Number.isFinite(emailBindBonusCny) && emailBindBonusCny > 0 ? { emailBindBonusCny } : {}),
     }),
-    [icpNumber, onboardingMediaBaseUrl, psbRecord],
+    [emailBindBonusCny, icpNumber, onboardingMediaBaseUrl, psbRecord],
   );
   return <SiteRuntimeContext.Provider value={value}>{children}</SiteRuntimeContext.Provider>;
 }
@@ -78,6 +81,8 @@ function connectWebsite(): Promise<ConnectResult> {
       emailAvailable?: boolean;
       trialAntiAbuseEnabled?: boolean;
       trialChallengeRequired?: boolean;
+      trialFingerprintEnabled?: boolean;
+      emailBindBonusCny?: unknown;
       onboardingMediaBaseUrl?: unknown;
       icpNumber?: unknown;
       psbRecord?: unknown;
@@ -85,10 +90,14 @@ function connectWebsite(): Promise<ConnectResult> {
     const onboardingMediaBaseUrl = normalizeOnboardingMediaBaseUrl(mode.onboardingMediaBaseUrl);
     const icpNumber = normalizeOptionalString(mode.icpNumber);
     const psbRecord = normalizeOptionalString(mode.psbRecord);
+    const emailBindBonusCny = typeof mode.emailBindBonusCny === "number" && Number.isFinite(mode.emailBindBonusCny) && mode.emailBindBonusCny > 0
+      ? mode.emailBindBonusCny
+      : undefined;
     const runtime: SiteRuntime = {
       ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
       ...(icpNumber ? { icpNumber } : {}),
       ...(psbRecord ? { psbRecord } : {}),
+      ...(emailBindBonusCny !== undefined ? { emailBindBonusCny } : {}),
     };
     if (mode.authentication === "local") return { kind: "legacy", runtime };
     if (mode.authentication !== "guest") throw new Error("服务身份配置无法识别。");
@@ -100,6 +109,7 @@ function connectWebsite(): Promise<ConnectResult> {
       const antiAbusePayload = await prepareAnonymousSignInPayload({
         antiAbuseEnabled: mode.trialAntiAbuseEnabled === true,
         challengeRequired: mode.trialChallengeRequired === true,
+        fingerprintEnabled: mode.trialFingerprintEnabled === true,
       });
       const started = await fetch("/v1/auth/sign-in/anonymous", { method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(antiAbusePayload) });
@@ -347,6 +357,7 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         onboardingMediaBaseUrl={state.runtime.onboardingMediaBaseUrl}
         icpNumber={state.runtime.icpNumber}
         psbRecord={state.runtime.psbRecord}
+        emailBindBonusCny={state.runtime.emailBindBonusCny}
       >
         <AccountContext.Provider value={{ user, leave, refresh }}>
           <div key={user.id} className="website-app">{children}</div>

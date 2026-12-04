@@ -1,4 +1,4 @@
-import type { ResearchTaskError } from "@clew/capture-contracts";
+import { LOCAL_POLICY_ERROR_CODES, type LocalPolicyErrorCode, type ResearchTaskError } from "@clew/capture-contracts";
 import { ChatGptPlanHttpError, ChatGptPlanStreamError, CodexProtocolError, ModelProviderHttpError } from "@clew/model-gateway";
 import { ChatGptPlanConnectionError } from "./chatgpt-plan-connection.js";
 
@@ -7,15 +7,59 @@ export class AnswerExecutionError extends Error {
   constructor(readonly failure: ResearchTaskError) { super(failure.message); }
 }
 
+const LOCAL_POLICY_CODE_SET = new Set<string>(LOCAL_POLICY_ERROR_CODES);
+
+export const LOCAL_POLICY_FAILURE_MAPPING: Record<
+  LocalPolicyErrorCode,
+  { code: ResearchTaskError["code"]; fallbackMessage: string; fatalInTools: boolean }
+> = {
+  quota_exhausted: {
+    code: "quota_exhausted",
+    fallbackMessage: "免费体验额度已用完或不足本次回答，请在设置中配置个人 API Key。",
+    fatalInTools: true,
+  },
+  budget_stopped: {
+    code: "quota_exhausted",
+    fallbackMessage: "免费体验额度已用完，本次生成已停止，请在设置中配置个人 API Key。",
+    fatalInTools: true,
+  },
+  background_quota_skipped: {
+    code: "quota_exhausted",
+    fallbackMessage: "免费体验额度不足，已跳过后台辅助任务。",
+    fatalInTools: true,
+  },
+  platform_model_unavailable: {
+    code: "quota_exhausted",
+    fallbackMessage: "平台模型或价格配置暂不可用，请在设置中配置个人 API Key。",
+    fatalInTools: true,
+  },
+};
+
+export function extractLocalPolicyErrorCode(error: unknown): LocalPolicyErrorCode | undefined {
+  if (error instanceof ModelProviderHttpError && error.code && LOCAL_POLICY_CODE_SET.has(error.code)) {
+    return error.code as LocalPolicyErrorCode;
+  }
+  const code = (error as { code?: unknown } | undefined)?.code;
+  if (typeof code === "string" && LOCAL_POLICY_CODE_SET.has(code)) {
+    return code as LocalPolicyErrorCode;
+  }
+  return undefined;
+}
+
+export function isLocalPolicyError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | undefined)?.status;
+  return extractLocalPolicyErrorCode(error) !== undefined
+    || (error instanceof ModelProviderHttpError && error.status === 402)
+    || status === 402;
+}
+
 export function subscriptionAnswerFailure(error: unknown): ResearchTaskError | undefined {
-  if (
-    error instanceof ModelProviderHttpError
-    && error.status === 402
-    && (error.code === "quota_exhausted" || error.code === "budget_stopped" || error.code === "background_quota_skipped")
-  ) {
+  const localPolicyCode = extractLocalPolicyErrorCode(error);
+  if (localPolicyCode && error instanceof ModelProviderHttpError && error.status === 402) {
+    const mapped = LOCAL_POLICY_FAILURE_MAPPING[localPolicyCode];
     return {
-      code: "quota_exhausted",
-      message: error.message || "免费体验额度已用完或不足本次回答，请在设置中配置个人 API Key。",
+      code: mapped.code,
+      message: error.message || mapped.fallbackMessage,
     };
   }
   if (error instanceof ChatGptPlanConnectionError) return { code: "model_route_unavailable", message: error.message };

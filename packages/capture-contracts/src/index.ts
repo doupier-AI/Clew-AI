@@ -1472,6 +1472,15 @@ export const TRIAL_GRANT_DECISIONS = [
 
 export type TrialGrantDecision = (typeof TRIAL_GRANT_DECISIONS)[number];
 
+export const LOCAL_POLICY_ERROR_CODES = [
+  "quota_exhausted",
+  "budget_stopped",
+  "background_quota_skipped",
+  "platform_model_unavailable",
+] as const;
+
+export type LocalPolicyErrorCode = (typeof LOCAL_POLICY_ERROR_CODES)[number];
+
 export interface TokenUsageNodeRef {
   nodeId: string;
   sessionId: string;

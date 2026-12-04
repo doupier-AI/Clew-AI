@@ -36,6 +36,9 @@ if (-not $packageJson) {
         Add-Issue "error" "orphan-invariant-test" "Required invariant test missing from npm test: $requiredTest"
       }
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root "tests\website-architecture.test.ts"))) {
+      Add-Issue "error" "missing-architecture-test" "Required architecture invariant test missing: tests/website-architecture.test.ts"
+    }
     foreach ($match in [regex]::Matches($testScript, 'src/[A-Za-z0-9_./-]+\.test\.tsx?')) {
       $webTestPath = Join-Path $Root ("apps\web\" + ($match.Value -replace '/', '\'))
       if (-not (Test-Path -LiteralPath $webTestPath)) {
@@ -107,12 +110,26 @@ try {
   Add-Issue "error" "node-missing" "Node.js is unavailable"
 }
 
-$worktreeSafety = & node (Join-Path $Root "scripts\worktree-safety.mjs") check --root $Root 2>&1
-if ($LASTEXITCODE -ne 0) {
-  foreach ($line in @($worktreeSafety)) {
-    if ($line) { Add-Issue "error" "worktree-safety" $line }
+function Invoke-NodeCheck([string[]]$NodeArgs, [string]$IssueCode) {
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $output = & node @NodeArgs 2>&1
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevPref
+  }
+  if ($exitCode -ne 0) {
+    foreach ($line in @($output)) {
+      $text = [string]$line
+      if ($text.Trim()) { Add-Issue "error" $IssueCode $text }
+    }
   }
 }
+
+Invoke-NodeCheck @((Join-Path $Root "scripts\worktree-safety.mjs"), "check", "--root", $Root) "worktree-safety"
+Invoke-NodeCheck @((Join-Path $Root "scripts\check-architecture.mjs"), "--root", $Root) "architecture-lint"
+Invoke-NodeCheck @((Join-Path $Root "scripts\check-open-source.mjs")) "open-source-license"
 
 if (Test-Path -LiteralPath (Join-Path $Root "apps\desktop-capture")) {
   Add-Issue "error" "retired-desktop-source" "apps/desktop-capture must stay removed"

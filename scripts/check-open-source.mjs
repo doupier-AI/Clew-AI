@@ -18,7 +18,14 @@ for (const [path, dependency] of Object.entries(lock.packages)) {
     if (contents.includes("Permission is hereby granted, free of charge")) { license = "MIT (license file)"; break; }
   }
   licenses.set(license, (licenses.get(license) ?? 0) + 1);
-  if (license === "UNKNOWN" || (/(?:^|[^A-Z])(?:[AL]?GPL|SSPL|BUSL)/.test(license) && !/\bMIT OR\b|\bOR MIT\b/.test(license))) review.push({ path, license });
+  if (path.endsWith("node_modules/@fingerprintjs/fingerprintjs")) {
+    const major = Number(String(dependency.version ?? "").split(".")[0]);
+    if (!Number.isInteger(major) || major < 5 || !/^MIT(?:\s|$)/.test(license)) {
+      review.push({ path, version: dependency.version ?? "unknown", license, reason: "@fingerprintjs/fingerprintjs must stay >=5.0.0 (pure MIT, never 4.x BSL-1.1)" });
+      continue;
+    }
+  }
+  if (license === "UNKNOWN" || (/(?:^|[^A-Z])(?:[AL]?GPL|SSPL|BUSL|BSL)/.test(license) && !/\bMIT OR\b|\bOR MIT\b/.test(license))) review.push({ path, license });
 }
 console.log(JSON.stringify({ scannedTrackedFiles: paths.length, possibleSecretFiles: [...new Set(suspicious)], productionDependencyLicenses: Object.fromEntries(licenses), requiresLicenseReview: review }, null, 2));
-if (suspicious.length) process.exitCode = 1;
+if (suspicious.length || review.length) process.exitCode = 1;

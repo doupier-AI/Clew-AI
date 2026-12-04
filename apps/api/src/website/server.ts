@@ -22,6 +22,7 @@ import {
   parseAnonymousAntiAbuseInput,
   WebsiteAntiAbuse,
   type AntiAbuseChallengeVerifier,
+  type ChallengeRateLimitOptions,
   type WebsiteAntiAbuseConfig,
 } from "./anti-abuse.js";
 import { createStaticWebHandler, parseOnboardingMediaBaseUrl } from "../static-web.js";
@@ -38,6 +39,35 @@ import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { listOfficialPriceCatalog } from "./price-catalog.js";
 import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
 import { WebsiteHealthMonitor } from "./system-health.js";
+
+export interface PublicRoutePolicy {
+  readonly method: "GET" | "POST";
+  readonly rateLimit: "read-only-static" | "better-auth" | "custom";
+  readonly writesDb: boolean;
+}
+
+/**
+ * 声明式免登录公开路由安全策略清单（架构 Lint L2 强校验）：
+ * 所有位于 getSession() 鉴权守卫之前的公开 HTTP 路由必须登记于此；
+ * 凡 writesDb 为 true 的公开写入口必须绑定限流策略（better-auth 或 custom），严禁裸露写库。
+ */
+export const PUBLIC_ROUTE_POLICIES: Record<string, PublicRoutePolicy> = {
+  "/health": { method: "GET", rateLimit: "read-only-static", writesDb: false },
+  "/v1/site": { method: "GET", rateLimit: "read-only-static", writesDb: false },
+  "/v1/auth/trial-challenge": { method: "POST", rateLimit: "custom", writesDb: true },
+  "/v1/auth/sign-in/anonymous": { method: "POST", rateLimit: "better-auth", writesDb: true },
+  "/v1/auth/email-otp/send-verification-otp": { method: "POST", rateLimit: "better-auth", writesDb: true },
+  "/v1/auth/sign-in/email-otp": { method: "POST", rateLimit: "better-auth", writesDb: true },
+  "/v1/auth/email-otp/request-email-change": { method: "POST", rateLimit: "better-auth", writesDb: true },
+  "/v1/auth/email-otp/change-email": { method: "POST", rateLimit: "better-auth", writesDb: true },
+  "/v1/auth/sign-out": { method: "POST", rateLimit: "better-auth", writesDb: true },
+};
+
+const AUTH_ALLOWED_POST_PATHS = new Set(
+  Object.entries(PUBLIC_ROUTE_POLICIES)
+    .filter(([pathname, policy]) => pathname.startsWith("/v1/auth/") && policy.method === "POST")
+    .map(([pathname]) => pathname),
+);
 
 export function validateWebsiteRequest(request: IncomingMessage, origin: string): void {
   const expected = new URL(origin);
@@ -62,6 +92,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   recoveryConcurrency?: number;
   challengeVerifier?: AntiAbuseChallengeVerifier;
   antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
+  challengeRateLimit?: ChallengeRateLimitOptions;
 } = {}) {
   for (const entry of config.trustedProxies ?? []) {
     if (!isValidTrustedProxyEntry(entry)) throw new Error(`Invalid trustedProxies entry: ${entry}`);
@@ -86,7 +117,9 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     if (savedSecretId && savedSecretId.value !== secretId) throw new Error("Website secret does not match this data directory; restore its original secret");
     database.prepare("INSERT OR IGNORE INTO website_settings VALUES ('secret_identity',?)").run(secretId);
     const auth = await createWebsiteAuth(database, config, secrets, options.sendOtp);
-    const antiAbuse = new WebsiteAntiAbuse(database, secrets, options.challengeVerifier);
+    const antiAbuse = new WebsiteAntiAbuse(database, secrets, options.challengeVerifier, {
+      challengeRateLimit: options.challengeRateLimit,
+    });
     const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
       environment: config.production ? "production" : "development", testRunId: options.testRunId, antiAbuseDefaults: options.antiAbuseDefaults });
     const validate = (request: IncomingMessage) => validateWebsiteRequest(request, config.origin);
@@ -143,12 +176,15 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const trialActive = cfg.enabled && cfg.trialCny > 0;
           const trialAntiAbuseEnabled = trialActive && cfg.antiAbuse.enabled;
           const trialChallengeRequired = trialAntiAbuseEnabled && cfg.antiAbuse.requirePow;
+          const trialFingerprintEnabled = trialAntiAbuseEnabled && cfg.antiAbuse.dedupeFingerprint;
           return json(response, 200, {
             authentication: "guest",
             guestAccessEnabled: cfg.guestAccessEnabled,
             emailAvailable,
             ...(trialAntiAbuseEnabled ? { trialAntiAbuseEnabled: true } : {}),
             ...(trialChallengeRequired ? { trialChallengeRequired: true } : {}),
+            ...(trialFingerprintEnabled ? { trialFingerprintEnabled: true } : {}),
+            ...(cfg.emailBindBonusCny > 0 ? { emailBindBonusCny: cfg.emailBindBonusCny } : {}),
             ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
             ...(icpNumber ? { icpNumber } : {}),
             ...(psbRecord ? { psbRecord } : {}),
@@ -156,8 +192,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         }
         if (closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
         if (url.pathname.startsWith("/v1/auth/")) {
-          if (request.method !== "POST" || !["/v1/auth/trial-challenge", "/v1/auth/sign-in/anonymous", "/v1/auth/email-otp/send-verification-otp", "/v1/auth/sign-in/email-otp",
-            "/v1/auth/email-otp/request-email-change", "/v1/auth/email-otp/change-email", "/v1/auth/sign-out"].includes(url.pathname)) throw new WebsiteError(404, "not_found", "接口不存在。");
+          if (request.method !== "POST" || !AUTH_ALLOWED_POST_PATHS.has(url.pathname)) throw new WebsiteError(404, "not_found", "接口不存在。");
           const headers = fromNodeHeaders(request.headers);
           headers.delete("x-clew-client-ip");
           const remoteIp = normalizeClientIp(request.socket.remoteAddress);
@@ -168,14 +203,13 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             if (remoteIp) headers.set("x-clew-client-ip", remoteIp);
           }
           if (url.pathname === "/v1/auth/trial-challenge") {
-            const input = await readBody(request);
+            await readBody(request);
             const cfg = billing.config();
             if (!cfg.guestAccessEnabled) {
               throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
             }
             const challenge = antiAbuse.issueChallenge({
               clientIp,
-              hasFingerprint: typeof input.hasFingerprint === "boolean" ? input.hasFingerprint : undefined,
               config: cfg.antiAbuse,
               billingEnabled: cfg.enabled,
               trialCny: cfg.trialCny,
@@ -214,10 +248,12 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const body = JSON.stringify(starting ? {} : input);
           headers.delete("content-length");
           const result = await auth.handler(new Request(url, { method: request.method, headers, body }));
-          forwardCookies(result.headers, response);
-          if (!result.ok) return json(response, result.status, { error: { code: "authentication_failed", message: result.status === 429
-            ? "请求较频繁，请稍后再试。" : result.status >= 500 ? "邮件服务暂时不可用，请稍后重试。"
-              : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
+          if (!result.ok) {
+            forwardCookies(result.headers, response);
+            return json(response, result.status, { error: { code: "authentication_failed", message: result.status === 429
+              ? "请求较频繁，请稍后再试。" : result.status >= 500 ? "邮件服务暂时不可用，请稍后重试。"
+                : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
+          }
           let trialGrantResponse: { grantedCny: number; decision: string; reason?: string } | undefined;
           if (starting && !current) {
             let createdUser: { id: string; email: string; emailVerified: boolean } | undefined;
@@ -265,7 +301,11 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           let emailBindBonusGrantedCny = 0;
           if (url.pathname.endsWith("/change-email") && current) {
-            const boundEmail = typeof input.newEmail === "string" ? input.newEmail.trim().toLowerCase() : "";
+            // 严格从已提交的 "user" 表读取真实 email 与 emailVerified=1，绝不盲信客户端请求体 input.newEmail。
+            const committedUser = database.prepare('SELECT email, emailVerified FROM "user" WHERE id=?').get(current.user.id) as { email?: string | null; emailVerified?: number } | undefined;
+            const boundEmail = committedUser?.emailVerified && typeof committedUser.email === "string"
+              ? committedUser.email.trim().toLowerCase()
+              : "";
             if (boundEmail) {
               const bonus = billing.grantEmailBindBonus({
                 userId: current.user.id,
@@ -283,6 +323,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             await (await runtimes.get(current.user.id)).service.chatGptPlan.invalidateSession(current.session.id);
             for (const pending of sessionResponses.get(current.session.id) ?? []) pending.destroy();
           }
+          // 仅在建号发额、绑定奖励与会话清理全部成功提交后再写出 Set-Cookie 响应头。
+          forwardCookies(result.headers, response);
           return json(response, 200, {
             success: true,
             ...(trialGrantResponse ? { trialGrant: trialGrantResponse } : {}),

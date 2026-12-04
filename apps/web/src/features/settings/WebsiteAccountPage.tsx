@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { useWebsiteAccount } from "../auth/WebsiteSession";
+import { useSiteRuntime, useWebsiteAccount } from "../auth/WebsiteSession";
 import { websiteApi, WEBSITE_USAGE_EVENT } from "../auth/website-session";
 import { IconButton, PageHeader, SegmentedControl, StatusBadge } from "../../components/ui";
 import { AiModelSettingsPage } from "./AiModelSettingsPage";
@@ -12,10 +12,29 @@ interface Usage {
   availableCny: number;
   reconciliationPending: boolean;
   platformAvailable: boolean;
+  emailBindBonusCny?: number;
   trialGrant?: {
     decision: string;
     reason?: string;
   };
+}
+
+const EMAIL_BIND_BONUS_NOTICE_KEY = "clew:website-email-bind-bonus-notice";
+
+function consumeEmailBindBonusNotice(userId: string): string {
+  try {
+    if (typeof sessionStorage === "undefined") return "";
+    const raw = sessionStorage.getItem(EMAIL_BIND_BONUS_NOTICE_KEY);
+    if (!raw) return "";
+    sessionStorage.removeItem(EMAIL_BIND_BONUS_NOTICE_KEY);
+    const parsed = JSON.parse(raw) as { userId?: unknown; grantedCny?: unknown };
+    if (parsed.userId === userId && typeof parsed.grantedCny === "number" && Number.isFinite(parsed.grantedCny) && parsed.grantedCny > 0) {
+      return `邮箱绑定成功！已获赠 ¥${parsed.grantedCny.toLocaleString("zh-CN", { maximumFractionDigits: 6 })} 首次绑定体验额度。`;
+    }
+  } catch {
+    // 忽略不可用的 sessionStorage
+  }
+  return "";
 }
 
 interface Provider {
@@ -117,6 +136,7 @@ export function WebsiteUsageNotice() {
 /** 设置弹窗「免费额度」面板（网站模式专属）。 */
 export function WebsiteQuotaPanel() {
   const account = useWebsiteAccount();
+  const siteRuntime = useSiteRuntime();
   const [usage, setUsage] = useState<Usage>();
   const [error, setError] = useState("");
 
@@ -199,7 +219,11 @@ export function WebsiteQuotaPanel() {
           </>
         )}
 
-        <p className="settings-note">绑定邮箱不会重新发放额度；配置个人 API Key 后将直接使用个人连接。</p>
+        <p className="settings-note">
+          {(usage?.emailBindBonusCny ?? siteRuntime.emailBindBonusCny ?? 0) > 0
+            ? `首次绑定邮箱可获 ¥${amount(usage?.emailBindBonusCny ?? siteRuntime.emailBindBonusCny ?? 0)} 额外体验额度（每个邮箱与账号限领一次）；配置个人 API Key 后将直接使用个人连接。`
+            : "绑定邮箱不会重新发放额度；配置个人 API Key 后将直接使用个人连接。"}
+        </p>
       </section>
     </div>
   );
@@ -210,7 +234,7 @@ export function WebsiteAccountPanel() {
   const account = useWebsiteAccount();
   const [confirmation, setConfirmation] = useState("");
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState(() => (account ? consumeEmailBindBonusNotice(account.user.id) : ""));
   const [error, setError] = useState("");
 
   if (!account) return null;
@@ -244,6 +268,8 @@ export function WebsiteAccountPanel() {
             {account.user.guest ? "访客身份" : account.user.role === "admin" ? "管理员账号" : "已绑定邮箱"}
           </StatusBadge>
         </div>
+
+        {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
 
         {!account.user.guest ? (
           <div className="settings-row__inline">
@@ -315,7 +341,6 @@ export function WebsiteAccountPanel() {
             </div>
           </div>
         </form>
-        {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
         {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
       </section>
     </div>
@@ -329,6 +354,8 @@ const ACCESS_MODE_OPTIONS = [
 
 function WebsiteEmailAccess() {
   const account = useWebsiteAccount()!;
+  const siteRuntime = useSiteRuntime();
+  const emailBindBonusCny = siteRuntime.emailBindBonusCny ?? 0;
   const [mode, setMode] = useState<"bind" | "login">("bind");
   const [email, setEmail] = useState("");
   const [otp, setOtp] = useState("");
@@ -349,11 +376,24 @@ function WebsiteEmailAccess() {
         );
         setSent(true);
       } else {
-        await websiteApi(
+        const res = await websiteApi<{ success?: boolean; emailBindBonusCny?: number }>(
           mode === "bind" ? "/v1/auth/email-otp/change-email" : "/v1/auth/sign-in/email-otp",
           "POST",
           mode === "bind" ? { newEmail: email, otp } : { email, otp },
         );
+        if (mode === "bind" && typeof res?.emailBindBonusCny === "number" && res.emailBindBonusCny > 0) {
+          try {
+            sessionStorage.setItem(
+              EMAIL_BIND_BONUS_NOTICE_KEY,
+              JSON.stringify({ userId: account.user.id, grantedCny: res.emailBindBonusCny }),
+            );
+          } catch {
+            // 忽略禁用 sessionStorage 的环境
+          }
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event(WEBSITE_USAGE_EVENT));
+          }
+        }
         account.refresh();
       }
     } catch (cause) {
@@ -370,6 +410,7 @@ function WebsiteEmailAccess() {
           <h3 className="settings-card__title">保存记录，跨设备使用</h3>
           <p className="settings-card__desc">
             无需注册即可体验；绑定邮箱后会保留当前聊天、材料、个人 Key 和剩余额度，避免清除浏览器数据后丢失。
+            {emailBindBonusCny > 0 ? `首次绑定邮箱还可获赠 ¥${amount(emailBindBonusCny)} 体验额度（每个邮箱与账号限领一次）。` : ""}
           </p>
         </div>
       </div>

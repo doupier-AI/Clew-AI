@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 10);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 11);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -369,7 +369,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
       `);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
       const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(accountCols.includes("has_personal_provider"));
       const replayedBilling = new WebsiteBilling(db, accounts);
@@ -393,12 +393,13 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
       const v9Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v9Tables.has("website_trial_grants"));
       assert.ok(v9Tables.has("website_trial_challenges"));
 
-      // Verify v9 -> v10 migration replay creates wallet adjustment & email-bonus tables.
+      // Verify v9 -> v10 -> v11 migration replay creates wallet adjustment, email-bonus tables,
+      // deduplicates any pre-existing duplicate user_id bonus claims, and adds v11 indexes.
       db.exec(`
         DROP TABLE IF EXISTS website_wallet_adjustments;
         DROP TABLE IF EXISTS website_email_bonus_claims;
@@ -406,10 +407,29 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
       const v10Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v10Tables.has("website_wallet_adjustments"));
       assert.ok(v10Tables.has("website_email_bonus_claims"));
+
+      // Simulate v10 -> v11 upgrade with duplicate user_id rows in website_email_bonus_claims.
+      db.exec(`
+        DROP INDEX IF EXISTS website_trial_challenges_ip_pending_idx;
+        DROP INDEX IF EXISTS website_email_bonus_claims_user_uidx;
+        DELETE FROM website_migrations WHERE version >= 11;
+      `);
+      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('hmac-1', 'alice', 1000000, '2026-12-01T00:00:00.000Z')").run();
+      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('hmac-2', 'alice', 1000000, '2026-12-02T00:00:00.000Z')").run();
+      migrateWebsite(db);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) AS n FROM website_email_bonus_claims WHERE user_id = 'alice'").get() as { n: number }).n,
+        1,
+        "v11 migration must deduplicate pre-existing duplicate user_id claims before creating unique index",
+      );
+      const v11ChallengeIdx = (db.prepare("PRAGMA index_list(website_trial_challenges)").all() as Array<{ name: string }>).map(r => r.name);
+      assert.ok(v11ChallengeIdx.includes("website_trial_challenges_ip_pending_idx"));
 
       db.prepare('INSERT INTO "user" VALUES (?,?)').run("lazy-check", "lazy@example.com");
       accounts.ensure({ id: "lazy-check", email: "lazy@example.com", emailVerified: true });
@@ -425,144 +445,118 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   }
 });
 
-test("per-user concurrency and hourly platform spend rate guards silently skip background_auxiliary and never block personal keys", () => {
-  const { db, billing } = fixture();
+test("billing hardening: legacy config compatibility, cross-field PoW validation, quota charged lower bound, deleted account guard, and user-level email bonus dedup", () => {
+  const { db, accounts, billing } = fixture();
   try {
+    // 1) Legacy website_settings('billing') JSON with retired rate-guard fields and legacy 24-bit PoW loads safely.
+    db.prepare("INSERT INTO website_settings VALUES ('billing', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
+      JSON.stringify({
+        trialCny: 2,
+        totalBudgetCny: 20,
+        enabled: true,
+        emailBindBonusCny: 1.5,
+        maxConcurrentCallsPerUser: 3,
+        maxHourlySpendCnyPerUser: 5,
+        antiAbuse: {
+          enabled: true,
+          requirePow: true,
+          powBaseDifficulty: 12,
+          powMaxDifficulty: 24,
+          dedupeDeviceNonce: true,
+          dedupeFingerprint: true,
+          maxGrantsPerIp: 3,
+          maxGrantsPerSubnet: 12,
+          windowHours: 24,
+        },
+      }),
+    );
+    const loaded = billing.config();
+    assert.equal(loaded.trialCny, 2);
+    assert.equal(loaded.emailBindBonusCny, 1.5);
+    assert.equal(loaded.antiAbuse.powMaxDifficulty, 20, "legacy 24-bit PoW difficulty clamps cleanly to MAX_POW_DIFFICULTY (20)");
+    assert.equal("maxConcurrentCallsPerUser" in loaded, false);
+    assert.equal("maxHourlySpendCnyPerUser" in loaded, false);
+
+    // 2) Partial antiAbuse update must reject merged powMaxDifficulty < powBaseDifficulty instead of silently raising max.
     billing.configure({
       enabled: true,
-      trialCny: 5,
+      trialCny: 2,
       totalBudgetCny: 20,
-      maxConcurrentCallsPerUser: 2,
-      maxHourlySpendCnyPerUser: 0.5,
+      emailBindBonusCny: 1.5,
+      antiAbuse: { powBaseDifficulty: 12, powMaxDifficulty: 16 },
     });
-    // Top up alice to 5 CNY so balance is not the limiting factor.
+    assert.throws(
+      () => billing.configure({
+        enabled: true,
+        trialCny: 2,
+        totalBudgetCny: 20,
+        antiAbuse: { powBaseDifficulty: 18 },
+      }),
+      /最高 PoW 难度不能低于基础难度/,
+    );
+    assert.throws(
+      () => billing.configure({
+        enabled: true,
+        trialCny: 2,
+        totalBudgetCny: 20,
+        antiAbuse: { powMaxDifficulty: 21 },
+      }),
+      /0 到 20/,
+    );
+
+    // 3) adjustWalletQuota enforces afterGranted >= charged and rejects deleted/deleting accounts.
     billing.adjustWalletQuota({
       userId: "alice",
       adminUserId: "admin",
       deltaCny: 4,
-      reason: "rate-guard-test",
-      eventId: "rate-guard-topup-1",
+      reason: "topup-before-spend",
+      eventId: "hardening-topup-1",
     });
-
-    // 1) Concurrency guard: 2 concurrent platform calls succeed; 3rd foreground throws 429, background_auxiliary throws background_quota_skipped, personal succeeds!
-    const p1 = billing.planAdmission({
-      userId: "alice",
-      source: "platform",
-      model: "deepseek-flash",
-      category: "foreground_stream",
-      inputCost: money(0.05),
-      estimatedInputTokens: 10,
-      estimatedOutputCost: money(0.05),
-      price: platform.prices,
-    });
-    const p2 = billing.planAdmission({
-      userId: "alice",
-      source: "platform",
-      model: "deepseek-flash",
-      category: "foreground_stream",
-      inputCost: money(0.05),
-      estimatedInputTokens: 10,
-      estimatedOutputCost: money(0.05),
-      price: platform.prices,
-    });
-
+    const callId = billing.admit("alice", "platform", "deepseek-flash", money(2));
+    billing.settle(callId, money(2)); // alice now has granted=5, charged=2
     assert.throws(
-      () => billing.planAdmission({
+      () => billing.adjustWalletQuota({
         userId: "alice",
-        source: "platform",
-        model: "deepseek-flash",
-        category: "foreground_stream",
-        inputCost: money(0.05),
-        estimatedInputTokens: 10,
-        estimatedOutputCost: money(0.05),
-        price: platform.prices,
+        adminUserId: "admin",
+        deltaCny: -3.5, // would make granted=1.5 < charged=2
+        reason: "below-charged",
+        eventId: "hardening-below-charged-1",
       }),
-      (err: unknown) => err instanceof ModelProviderHttpError && err.status === 429 && err.code === "concurrent_limit_exceeded",
+      /不能低于该账号已消费金额/,
+    );
+    // Deducting right down to charged (granted = 2, available = 0) is allowed.
+    const exactFloor = billing.adjustWalletQuota({
+      userId: "alice",
+      adminUserId: "admin",
+      deltaCny: -3,
+      reason: "exact-charged-floor",
+      eventId: "hardening-exact-floor-1",
+    });
+    assert.equal(exactFloor.wallet.grantedCny, 2);
+    assert.equal(exactFloor.wallet.availableCny, 0);
+
+    // Deleting/deleted account cannot be adjusted.
+    db.exec('CREATE TABLE IF NOT EXISTS "session"("userId" TEXT);');
+    accounts.beginDeletion("bob");
+    assert.throws(
+      () => billing.adjustWalletQuota({
+        userId: "bob",
+        adminUserId: "admin",
+        deltaCny: 1,
+        reason: "deleting-account",
+        eventId: "hardening-deleting-1",
+      }),
+      /已注销或正在注销/,
     );
 
-    assert.throws(
-      () => billing.planAdmission({
-        userId: "alice",
-        source: "platform",
-        model: "deepseek-flash",
-        category: "background_auxiliary",
-        inputCost: money(0.01),
-        estimatedInputTokens: 10,
-        estimatedOutputCost: money(0.01),
-        price: platform.prices,
-      }),
-      (err: unknown) => err instanceof ModelProviderHttpError && err.code === "background_quota_skipped",
-      "background_auxiliary must silently skip on concurrency guard",
-    );
-
-    const personalWhileBusy = billing.planAdmission({
-      userId: "alice",
-      source: "personal",
-      model: "deepseek-flash",
-      category: "foreground_stream",
-      inputCost: 0,
-      estimatedInputTokens: 10,
-      estimatedOutputCost: 0,
-    });
-    billing.settle(personalWhileBusy.id, 0);
-
-    // 2) Settle p1 + p2 with 0.50 CNY total to hit the 0.50 CNY hourly spend guard.
-    billing.settle(p1.id, money(0.25));
-    billing.settle(p2.id, money(0.25));
-
-    assert.throws(
-      () => billing.planAdmission({
-        userId: "alice",
-        source: "platform",
-        model: "deepseek-flash",
-        category: "foreground_stream",
-        inputCost: money(0.01),
-        estimatedInputTokens: 10,
-        estimatedOutputCost: money(0.01),
-        price: platform.prices,
-      }),
-      (err: unknown) => err instanceof ModelProviderHttpError && err.status === 429 && err.code === "hourly_spend_limit_exceeded",
-    );
-
-    assert.throws(
-      () => billing.planAdmission({
-        userId: "alice",
-        source: "platform",
-        model: "deepseek-flash",
-        category: "background_auxiliary",
-        inputCost: money(0.01),
-        estimatedInputTokens: 10,
-        estimatedOutputCost: money(0.01),
-        price: platform.prices,
-      }),
-      (err: unknown) => err instanceof ModelProviderHttpError && err.code === "background_quota_skipped",
-      "background_auxiliary must silently skip on hourly spend guard",
-    );
-
-    // Personal key is never blocked by platform hourly spend limit!
-    const personalAfterHourly = billing.planAdmission({
-      userId: "alice",
-      source: "personal",
-      model: "deepseek-flash",
-      category: "foreground_stream",
-      inputCost: 0,
-      estimatedInputTokens: 10,
-      estimatedOutputCost: 0,
-    });
-    billing.settle(personalAfterHourly.id, 0);
-
-    // Another user (bob) has an independent hourly bucket and still succeeds.
-    const bobCall = billing.planAdmission({
-      userId: "bob",
-      source: "platform",
-      model: "deepseek-flash",
-      category: "foreground_stream",
-      inputCost: money(0.01),
-      estimatedInputTokens: 10,
-      estimatedOutputCost: money(0.01),
-      price: platform.prices,
-    });
-    billing.settle(bobCall.id, money(0.01));
+    // 4) grantEmailBindBonus enforces BOTH email_hmac and user_id lifetime uniqueness.
+    const firstBonus = billing.grantEmailBindBonus({ userId: "alice", emailHmac: "email-hmac-A" });
+    assert.equal(firstBonus.grantedCny, 1.5);
+    assert.equal(firstBonus.alreadyClaimed, false);
+    const secondDifferentEmailSameUser = billing.grantEmailBindBonus({ userId: "alice", emailHmac: "email-hmac-B" });
+    assert.equal(secondDifferentEmailSameUser.grantedCny, 0);
+    assert.equal(secondDifferentEmailSameUser.alreadyClaimed, true);
+    assert.equal(billing.view("alice").grantedCny, 3.5);
   } finally {
     db.close();
   }
