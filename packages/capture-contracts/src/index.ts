@@ -1458,6 +1458,20 @@ export const KNOWN_CALL_PURPOSES = [
 
 export type KnownCallPurpose = (typeof KNOWN_CALL_PURPOSES)[number];
 
+export const TRIAL_GRANT_DECISIONS = [
+  "granted",
+  "disabled_or_zero",
+  "already_claimed",
+  "pow_invalid",
+  "duplicate_device",
+  "duplicate_fingerprint",
+  "ip_rate_limited",
+  "subnet_rate_limited",
+  "challenge_rejected",
+] as const;
+
+export type TrialGrantDecision = (typeof TRIAL_GRANT_DECISIONS)[number];
+
 export interface TokenUsageNodeRef {
   nodeId: string;
   sessionId: string;

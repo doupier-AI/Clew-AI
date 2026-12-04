@@ -13,9 +13,16 @@ import {
   matchesTrustedProxy,
   normalizeClientIp,
   parseOptionalFilingRecord,
+  resolveClientIp,
   WEBSITE_MODELS,
   type WebsiteConfig,
 } from "./config.js";
+import {
+  parseAnonymousAntiAbuseInput,
+  WebsiteAntiAbuse,
+  type AntiAbuseChallengeVerifier,
+  type WebsiteAntiAbuseConfig,
+} from "./anti-abuse.js";
 import { createStaticWebHandler, parseOnboardingMediaBaseUrl } from "../static-web.js";
 import type { ResearchGenerationProvider } from "../research.js";
 import { WebsiteBilling, money, type WebsiteBillingConfig } from "./billing.js";
@@ -52,6 +59,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   trashCleanupIntervalMs?: number;
   trashRetentionDays?: number;
   recoveryConcurrency?: number;
+  challengeVerifier?: AntiAbuseChallengeVerifier;
+  antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
 } = {}) {
   for (const entry of config.trustedProxies ?? []) {
     if (!isValidTrustedProxyEntry(entry)) throw new Error(`Invalid trustedProxies entry: ${entry}`);
@@ -76,8 +85,9 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     if (savedSecretId && savedSecretId.value !== secretId) throw new Error("Website secret does not match this data directory; restore its original secret");
     database.prepare("INSERT OR IGNORE INTO website_settings VALUES ('secret_identity',?)").run(secretId);
     const auth = await createWebsiteAuth(database, config, secrets, options.sendOtp);
+    const antiAbuse = new WebsiteAntiAbuse(database, secrets, options.challengeVerifier);
     const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
-      environment: config.production ? "production" : "development", testRunId: options.testRunId });
+      environment: config.production ? "production" : "development", testRunId: options.testRunId, antiAbuseDefaults: options.antiAbuseDefaults });
     const validate = (request: IncomingMessage) => validateWebsiteRequest(request, config.origin);
     const connections = new WebsiteConnections(database, secrets, config.platform);
     const healthMonitor = new WebsiteHealthMonitor(config.dataRoot);
@@ -128,10 +138,16 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (url.pathname === "/health" && request.method === "GET") return json(response, closing ? 503 : 200, { status: closing ? "maintenance" : "ok", version: process.env.CLEW_RELEASE_SHA ?? "development" });
         if (staticWeb && await staticWeb.tryServe(request, response, url)) return;
         if (url.pathname === "/v1/site" && request.method === "GET") {
+          const cfg = billing.config();
+          const trialActive = cfg.enabled && cfg.trialCny > 0;
+          const trialAntiAbuseEnabled = trialActive && cfg.antiAbuse.enabled;
+          const trialChallengeRequired = trialAntiAbuseEnabled && cfg.antiAbuse.requirePow;
           return json(response, 200, {
             authentication: "guest",
-            guestAccessEnabled: billing.config().guestAccessEnabled,
+            guestAccessEnabled: cfg.guestAccessEnabled,
             emailAvailable,
+            ...(trialAntiAbuseEnabled ? { trialAntiAbuseEnabled: true } : {}),
+            ...(trialChallengeRequired ? { trialChallengeRequired: true } : {}),
             ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
             ...(icpNumber ? { icpNumber } : {}),
             ...(psbRecord ? { psbRecord } : {}),
@@ -139,17 +155,33 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         }
         if (closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
         if (url.pathname.startsWith("/v1/auth/")) {
-          if (request.method !== "POST" || !["/v1/auth/sign-in/anonymous", "/v1/auth/email-otp/send-verification-otp", "/v1/auth/sign-in/email-otp",
+          if (request.method !== "POST" || !["/v1/auth/trial-challenge", "/v1/auth/sign-in/anonymous", "/v1/auth/email-otp/send-verification-otp", "/v1/auth/sign-in/email-otp",
             "/v1/auth/email-otp/request-email-change", "/v1/auth/email-otp/change-email", "/v1/auth/sign-out"].includes(url.pathname)) throw new WebsiteError(404, "not_found", "接口不存在。");
-          const current = await getSession(request, response);
           const headers = fromNodeHeaders(request.headers);
           headers.delete("x-clew-client-ip");
           const remoteIp = normalizeClientIp(request.socket.remoteAddress);
           const forwardedFor = headers.get("x-forwarded-for")?.trim();
+          const clientIp = resolveClientIp(request.socket.remoteAddress, forwardedFor, config.trustedProxies);
           if (!(matchesTrustedProxy(remoteIp, config.trustedProxies) && forwardedFor)) {
             headers.delete("x-forwarded-for");
             if (remoteIp) headers.set("x-clew-client-ip", remoteIp);
           }
+          if (url.pathname === "/v1/auth/trial-challenge") {
+            const input = await readBody(request);
+            const cfg = billing.config();
+            if (!cfg.guestAccessEnabled) {
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+            }
+            const challenge = antiAbuse.issueChallenge({
+              clientIp,
+              hasFingerprint: typeof input.hasFingerprint === "boolean" ? input.hasFingerprint : undefined,
+              config: cfg.antiAbuse,
+              billingEnabled: cfg.enabled,
+              trialCny: cfg.trialCny,
+            });
+            return json(response, 200, challenge);
+          }
+          const current = await getSession(request, response);
           const starting = url.pathname.endsWith("/sign-in/anonymous");
           if (current) {
             accounts.ensure(current.user);
@@ -174,6 +206,10 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           if (typeof input.email === "string") input.email = input.email.trim().toLowerCase();
           if (url.pathname.endsWith("send-verification-otp") && input.type !== "sign-in") throw new WebsiteError(400, "invalid_request", "请使用邮箱登录。");
+          const antiAbuseInput = starting ? parseAnonymousAntiAbuseInput(input) : undefined;
+          const verifierResult = starting && antiAbuseInput
+            ? await antiAbuse.verifyExternalChallenge({ clientIp, antiAbuseInput })
+            : { ok: true };
           const body = JSON.stringify(starting ? {} : input);
           headers.delete("content-length");
           const result = await auth.handler(new Request(url, { method: request.method, headers, body }));
@@ -181,6 +217,51 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           if (!result.ok) return json(response, result.status, { error: { code: "authentication_failed", message: result.status === 429
             ? "请求较频繁，请稍后再试。" : result.status >= 500 ? "邮件服务暂时不可用，请稍后重试。"
               : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
+          let trialGrantResponse: { grantedCny: number; decision: string; reason?: string } | undefined;
+          if (starting && !current) {
+            let createdUser: { id: string; email: string; emailVerified: boolean } | undefined;
+            try {
+              const authPayload = await result.clone().json() as { user?: { id?: unknown; email?: unknown; emailVerified?: unknown } };
+              if (typeof authPayload?.user?.id === "string") {
+                createdUser = {
+                  id: authPayload.user.id,
+                  email: typeof authPayload.user.email === "string" ? authPayload.user.email : "",
+                  emailVerified: Boolean(authPayload.user.emailVerified),
+                };
+              }
+            } catch { /* Fallback to newly issued session cookie below. */ }
+            if (!createdUser) {
+              const issuedCookies = result.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+              if (issuedCookies) {
+                const probeHeaders = new Headers();
+                probeHeaders.set("cookie", issuedCookies);
+                const createdSession = await auth.getSession(probeHeaders);
+                if (createdSession.response?.user) {
+                  createdUser = {
+                    id: createdSession.response.user.id,
+                    email: createdSession.response.user.email,
+                    emailVerified: createdSession.response.user.emailVerified,
+                  };
+                }
+              }
+            }
+            if (createdUser) {
+              const provisioned = billing.provisionGuestAccount({
+                user: createdUser,
+                antiAbuse,
+                clientIp,
+                antiAbuseInput: antiAbuseInput ?? {},
+                verifierResult,
+              });
+              if (provisioned.decision !== "disabled_or_zero") {
+                trialGrantResponse = {
+                  grantedCny: provisioned.grantedCny,
+                  decision: provisioned.decision,
+                  ...(provisioned.reason ? { reason: provisioned.reason } : {}),
+                };
+              }
+            }
+          }
           if (url.pathname.endsWith("/change-email") && current) database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(current.user.id);
           if (current && (url.pathname.endsWith("/sign-out") || url.pathname.endsWith("/sign-in/email-otp"))) {
             database.prepare('DELETE FROM "session" WHERE id=?').run(current.session.id);
@@ -188,7 +269,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             await (await runtimes.get(current.user.id)).service.chatGptPlan.invalidateSession(current.session.id);
             for (const pending of sessionResponses.get(current.session.id) ?? []) pending.destroy();
           }
-          return json(response, 200, { success: true });
+          return json(response, 200, { success: true, ...(trialGrantResponse ? { trialGrant: trialGrantResponse } : {}) });
         }
         const session = await getSession(request, response);
         if (!session) throw new WebsiteError(401, "unauthorized", "请重新连接 Clew。");
@@ -546,7 +627,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     }, trashCleanupIntervalMs);
     trashCleanupTimer.unref?.();
 
-    return { server, auth, accounts, runtimes, database, billing, healthMonitor, close() {
+    return { server, auth, accounts, runtimes, database, billing, antiAbuse, healthMonitor, close() {
       return closingPromise ??= (async () => {
       closing = true;
       healthMonitor.recordEvent({ category: "lifecycle", code: "server_closing", message: "Website server shutting down" });

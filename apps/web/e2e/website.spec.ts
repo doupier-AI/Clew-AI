@@ -229,3 +229,62 @@ test("visiting another instance on the same host preserves an existing login and
     expect((await (await page.request.get(`${baseURL}/v1/me`)).json()).id).toBe(original.id);
   } finally { await other.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("4-layer anti-abuse grants trial once via WebCrypto PoW + lazy FingerprintJS v5 and recovers L1 nonce from IndexedDB after clearing cookies & localStorage", async ({ page }) => {
+  const root = await mkdtemp(join(resolve("e2e/.runtime"), "website-anti-abuse-"));
+  const reservation = createServer();
+  await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
+  const port = (reservation.address() as { port: number }).port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const server = await createWebsiteServer({
+    origin,
+    dataRoot: root,
+    port,
+    host: "127.0.0.1",
+    secret: "synthetic-anti-abuse-e2e-secret-".repeat(3),
+    production: false,
+    adminEmails: [],
+    webRoot: resolve("dist"),
+  }, { autoRunTasks: false });
+  server.billing.configure({
+    trialCny: 1,
+    totalBudgetCny: 10,
+    enabled: true,
+    antiAbuse: {
+      enabled: true,
+      requirePow: true,
+      powBaseDifficulty: 6,
+      powMaxDifficulty: 10,
+      dedupeDeviceNonce: true,
+      dedupeFingerprint: true,
+      maxGrantsPerIp: 3,
+      maxGrantsPerSubnet: 12,
+      windowHours: 24,
+    },
+  });
+  try {
+    await new Promise<void>(resolve => server.server.listen(port, "127.0.0.1", resolve));
+    await page.goto(`${origin}/settings/quota`);
+    await ready(page);
+    const firstUser = await (await page.request.get(`${origin}/v1/me`)).json();
+    const firstUsage = await (await page.request.get(`${origin}/v1/account/usage`)).json();
+    expect(firstUsage.grantedCny).toBe(1);
+
+    // Clear session cookies AND localStorage (leaving IndexedDB intact) to verify L1 redundant recovery
+    // still creates a fresh ¥0 guest account without reusing the old identity.
+    await page.context().clearCookies();
+    await page.evaluate(() => { localStorage.clear(); });
+    await page.goto(`${origin}/settings/quota`);
+    await ready(page);
+    const secondUser = await (await page.request.get(`${origin}/v1/me`)).json();
+    expect(secondUser.id).not.toBe(firstUser.id);
+    const secondUsage = await (await page.request.get(`${origin}/v1/account/usage`)).json();
+    expect(secondUsage.grantedCny).toBe(0);
+    expect(secondUsage.trialGrant?.decision).toBe("duplicate_device");
+    await expect(page.getByText(/当前设备已领取过免费体验额度/).first()).toBeVisible();
+  } finally {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

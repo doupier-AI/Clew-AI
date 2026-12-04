@@ -11,12 +11,15 @@ import { randomUUID } from "node:crypto";
 import { createWebsiteServer } from "../apps/api/dist/website/server.js";
 import type { WebsiteConfig } from "../apps/api/dist/website/config.js";
 import {
+  clientIpSubnet,
   isValidTrustedProxyEntry,
   matchesTrustedProxy,
   normalizeClientIp,
+  resolveClientIp,
   websiteConfig,
 } from "../apps/api/dist/website/config.js";
 import { money } from "../apps/api/dist/website/billing.js";
+import { solveTrialPow, type TrialChallengeResponse } from "../apps/api/dist/website/anti-abuse.js";
 import { listenOnFetchSafePort } from "./test-http-server.js";
 import { researchBodyVersionId } from "@clew/capture-contracts";
 import { CaptureService } from "../apps/api/dist/service.js";
@@ -31,7 +34,12 @@ async function websiteHarness(options: Parameters<typeof createWebsiteServer>[1]
   const config: WebsiteConfig = { origin, port, host: "127.0.0.1", dataRoot: root, secret: "test-only-website-secret-".repeat(3), production: false, adminEmails: ["admin@example.com"] };
   configure?.(config);
   const mail = new Map<string, string>();
-  const app = await createWebsiteServer(config, { autoRunTasks: false, sendOtp: async (email, otp) => { mail.set(email, otp); }, ...options });
+  const app = await createWebsiteServer(config, {
+    autoRunTasks: false,
+    antiAbuseDefaults: { powBaseDifficulty: 2, powMaxDifficulty: 4, maxGrantsPerIp: 50, maxGrantsPerSubnet: 100 },
+    sendOtp: async (email, otp) => { mail.set(email, otp); },
+    ...options,
+  });
   await new Promise<void>(resolve => app.server.listen(port, "127.0.0.1", resolve));
   function request(path: string, cookie = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) {
     return fetch(`${origin}${path}`, { method, headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -44,7 +52,27 @@ async function websiteHarness(options: Parameters<typeof createWebsiteServer>[1]
     assert.equal(me.status, 200, await me.clone().text());
     return { cookie, user: await me.json() as { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: string } };
   }
-  async function guest(cookie = "") { return identity(await request("/v1/auth/sign-in/anonymous", cookie, "POST", {}), cookie); }
+  async function guest(cookie = "", extra: Record<string, string> = {}) {
+    if (cookie) return identity(await request("/v1/auth/sign-in/anonymous", cookie, "POST", {}, extra), cookie);
+    const deviceNonce = randomUUID().replace(/-/g, "");
+    const fingerprint = `fp-${randomUUID().slice(0, 12)}`;
+    const challengeRes = await request("/v1/auth/trial-challenge", "", "POST", { hasFingerprint: true }, extra);
+    let pow: unknown;
+    if (challengeRes.status === 200) {
+      const challenge = await challengeRes.json() as TrialChallengeResponse;
+      if (challenge.required) {
+        const solution = solveTrialPow(challenge);
+        pow = {
+          challengeId: challenge.challengeId,
+          nonce: challenge.nonce,
+          solution,
+          expiresAt: challenge.expiresAt,
+          signature: challenge.signature,
+        };
+      }
+    }
+    return identity(await request("/v1/auth/sign-in/anonymous", "", "POST", { deviceNonce, fingerprint, ...(pow ? { pow } : {}) }, extra), "");
+  }
   async function bind(cookie: string, email: string) {
     const sent = await request("/v1/auth/email-otp/request-email-change", cookie, "POST", { newEmail: email });
     assert.equal(sent.status, 200, await sent.clone().text());
@@ -1725,7 +1753,7 @@ test("admin /v1/admin/accounts exposes single-JOIN metadata & filters, /v1/admin
     prices: pricePayload,
   };
   h.billing.configure({ enabled: true, trialCny: 2, totalBudgetCny: 20 });
-  h.billing.ensureWallet(emailUser.user.id);
+  h.billing.grantInitialTrial(emailUser.user.id);
   h.billing.startPhysical(emailUser.user.id, {
     connectionId: "website-platform",
     connectionVersion: 1,
@@ -1930,4 +1958,216 @@ test("backfillHasPersonalProviderOnce isolates corrupt user SQLite without crash
   assert.equal(healthyRow.has_personal_provider, 1);
   const marker = h.database.prepare("SELECT value FROM website_settings WHERE key = 'backfilled_has_personal_provider_v1'").get();
   assert.equal(marker, undefined, "marker stays unset until all accounts succeed cleanly");
+});
+
+test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/replay), L4 IP & /24 subnet, atomic concurrent grants, HMAC-only storage, and no lazy /v1/me grant", async (t) => {
+  let rejectExternalChallenge = false;
+  const h = await websiteHarness({
+    antiAbuseDefaults: {
+      enabled: true,
+      requirePow: true,
+      powBaseDifficulty: 4,
+      powMaxDifficulty: 8,
+      dedupeDeviceNonce: true,
+      dedupeFingerprint: true,
+      maxGrantsPerIp: 2,
+      maxGrantsPerSubnet: 3,
+      windowHours: 24,
+    },
+    challengeVerifier: {
+      name: "test-verifier",
+      verify() {
+        return rejectExternalChallenge ? { ok: false, reason: "自定义风控拒绝发额" } : { ok: true };
+      },
+    },
+  }, (config) => {
+    config.trustedProxies = ["127.0.0.1"];
+  });
+  t.after(() => h.dispose());
+
+  // Helper to solve PoW for a specific forwarded client IP.
+  async function fetchChallengeAndSolve(ip: string, hasFingerprint = true) {
+    const res = await h.request("/v1/auth/trial-challenge", "", "POST", { hasFingerprint }, { "X-Forwarded-For": ip });
+    assert.equal(res.status, 200);
+    const challenge = await res.json() as TrialChallengeResponse;
+    assert.equal(challenge.required, true);
+    if (!challenge.required) throw new Error("expected required challenge");
+    const solution = solveTrialPow(challenge);
+    return {
+      challenge,
+      pow: {
+        challengeId: challenge.challengeId,
+        nonce: challenge.nonce,
+        solution,
+        expiresAt: challenge.expiresAt,
+        signature: challenge.signature,
+      },
+    };
+  }
+
+  // Verify resolveClientIp & clientIpSubnet helpers for IPv4 /24 and IPv6 /56.
+  assert.equal(resolveClientIp("127.0.0.1", "1.1.1.1, 203.0.113.42, 127.0.0.1", ["127.0.0.1"]), "203.0.113.42");
+  assert.equal(clientIpSubnet("203.0.113.42"), "203.0.113.0/24");
+  assert.equal(clientIpSubnet("2001:db8:abcd:1234::99"), "2001:db8:abcd:1200::/56");
+
+  h.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 100 });
+
+  // /v1/site advertises anti-abuse challenge when trial is active.
+  const site = await (await h.request("/v1/site")).json() as { trialAntiAbuseEnabled: boolean; trialChallengeRequired: boolean };
+  assert.equal(site.trialAntiAbuseEnabled, true);
+  assert.equal(site.trialChallengeRequired, true);
+
+  // 1) Missing PoW still creates a ¥0 guest account (never blocks NAT/legitimate access) and explains why.
+  const noPowRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "device-no-pow-0001",
+    fingerprint: "fp-no-pow-0001",
+  }, { "X-Forwarded-For": "198.51.100.10" });
+  assert.equal(noPowRes.status, 200);
+  const noPowBody = await noPowRes.json() as { success: boolean; trialGrant: { grantedCny: number; decision: string; reason?: string } };
+  assert.equal(noPowBody.success, true);
+  assert.equal(noPowBody.trialGrant.grantedCny, 0);
+  assert.equal(noPowBody.trialGrant.decision, "pow_invalid");
+  assert.match(noPowBody.trialGrant.reason ?? "", /个人 API Key/);
+  const noPowCookie = noPowRes.headers.getSetCookie().map(v => v.split(";")[0]).join("; ");
+  const noPowMe = await (await h.request("/v1/me", noPowCookie)).json() as { id: string };
+  assert.equal(h.billing.view(noPowMe.id).grantedCny, 0, "/v1/me must NEVER lazy-grant trialCny");
+  const noPowUsage = await (await h.request("/v1/account/usage", noPowCookie)).json() as { grantedCny: number; trialGrant?: { decision: string; reason?: string } };
+  assert.equal(noPowUsage.grantedCny, 0);
+  assert.equal(noPowUsage.trialGrant?.decision, "pow_invalid");
+
+  // 2) Valid PoW + fresh device + fresh fingerprint -> atomic grant of ¥1.
+  const firstPow = await fetchChallengeAndSolve("203.0.113.10");
+  assert.equal(firstPow.challenge.difficulty, 4);
+  const firstRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "raw-device-secret-1111",
+    fingerprint: "raw-fp-secret-1111",
+    pow: firstPow.pow,
+  }, { "X-Forwarded-For": "203.0.113.10" });
+  assert.equal(firstRes.status, 200);
+  const firstBody = await firstRes.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(firstBody.trialGrant.grantedCny, 1);
+  assert.equal(firstBody.trialGrant.decision, "granted");
+  const firstCookie = firstRes.headers.getSetCookie().map(v => v.split(";")[0]).join("; ");
+  const firstMe = await (await h.request("/v1/me", firstCookie)).json() as { id: string };
+  assert.equal(h.billing.view(firstMe.id).grantedCny, 1);
+
+  // 3) Replaying the exact same PoW challenge fails with pow_invalid (one-time consumption), still creates a ¥0 guest.
+  const replayRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "fresh-device-after-replay",
+    fingerprint: "fresh-fp-after-replay",
+    pow: firstPow.pow,
+  }, { "X-Forwarded-For": "203.0.113.10" });
+  assert.equal(replayRes.status, 200);
+  const replayBody = await replayRes.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(replayBody.trialGrant.grantedCny, 0);
+  assert.equal(replayBody.trialGrant.decision, "pow_invalid");
+
+  // 4) Dynamic difficulty increases after a grant on the same IP, and rises further when hasFingerprint=false.
+  const raisedWithFp = await fetchChallengeAndSolve("203.0.113.10", true);
+  assert.equal(raisedWithFp.challenge.difficulty, 6);
+  const raisedNoFp = await fetchChallengeAndSolve("203.0.113.10", false);
+  assert.equal(raisedNoFp.challenge.difficulty, 8);
+
+  // 5) L1 duplicate device nonce -> ¥0 new guest account (never reuses firstMe's identity).
+  const dupDeviceRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "raw-device-secret-1111",
+    fingerprint: "completely-different-fp-2222",
+    pow: raisedWithFp.pow,
+  }, { "X-Forwarded-For": "203.0.113.10" });
+  assert.equal(dupDeviceRes.status, 200);
+  const dupDeviceBody = await dupDeviceRes.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(dupDeviceBody.trialGrant.grantedCny, 0);
+  assert.equal(dupDeviceBody.trialGrant.decision, "duplicate_device");
+  const dupDeviceCookie = dupDeviceRes.headers.getSetCookie().map(v => v.split(";")[0]).join("; ");
+  const dupDeviceMe = await (await h.request("/v1/me", dupDeviceCookie)).json() as { id: string };
+  assert.notEqual(dupDeviceMe.id, firstMe.id, "device nonce must never take over or reuse an existing account");
+
+  // 6) L2 duplicate browser fingerprint -> ¥0 new guest account.
+  const dupFpPow = await fetchChallengeAndSolve("203.0.113.11");
+  const dupFpRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "completely-different-dev-3333",
+    fingerprint: "raw-fp-secret-1111",
+    pow: dupFpPow.pow,
+  }, { "X-Forwarded-For": "203.0.113.11" });
+  assert.equal(dupFpRes.status, 200);
+  const dupFpBody = await dupFpRes.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(dupFpBody.trialGrant.grantedCny, 0);
+  assert.equal(dupFpBody.trialGrant.decision, "duplicate_fingerprint");
+
+  // 7) L4 single-IP sliding window limit (maxGrantsPerIp = 2) and /24 subnet limit (maxGrantsPerSubnet = 3).
+  const ipGrant2Pow = await fetchChallengeAndSolve("203.0.113.10");
+  const ipGrant2 = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-ip-grant-2",
+    fingerprint: "fp-ip-grant-2",
+    pow: ipGrant2Pow.pow,
+  }, { "X-Forwarded-For": "203.0.113.10" });
+  assert.equal((await ipGrant2.json() as { trialGrant: { grantedCny: number } }).trialGrant.grantedCny, 1);
+
+  const ipGrant3Pow = await fetchChallengeAndSolve("203.0.113.10");
+  const ipGrant3 = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-ip-grant-3",
+    fingerprint: "fp-ip-grant-3",
+    pow: ipGrant3Pow.pow,
+  }, { "X-Forwarded-For": "203.0.113.10" });
+  const ipGrant3Body = await ipGrant3.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(ipGrant3Body.trialGrant.grantedCny, 0);
+  assert.equal(ipGrant3Body.trialGrant.decision, "ip_rate_limited");
+
+  // Another IP in the same /24 gets the 3rd subnet grant, then a 4th in the same /24 hits subnet_rate_limited.
+  const subGrant3Pow = await fetchChallengeAndSolve("203.0.113.99");
+  const subGrant3 = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-sub-grant-3",
+    fingerprint: "fp-sub-grant-3",
+    pow: subGrant3Pow.pow,
+  }, { "X-Forwarded-For": "203.0.113.99" });
+  assert.equal((await subGrant3.json() as { trialGrant: { grantedCny: number } }).trialGrant.grantedCny, 1);
+
+  const subGrant4Pow = await fetchChallengeAndSolve("203.0.113.120");
+  const subGrant4 = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-sub-grant-4",
+    fingerprint: "fp-sub-grant-4",
+    pow: subGrant4Pow.pow,
+  }, { "X-Forwarded-For": "203.0.113.120" });
+  const subGrant4Body = await subGrant4.json() as { trialGrant: { grantedCny: number; decision: string } };
+  assert.equal(subGrant4Body.trialGrant.grantedCny, 0);
+  assert.equal(subGrant4Body.trialGrant.decision, "subnet_rate_limited");
+
+  // 8) Concurrent sign-in/anonymous requests sharing one deviceNonce or one IP never over-grant.
+  const concPows = await Promise.all([
+    fetchChallengeAndSolve("198.51.100.77"),
+    fetchChallengeAndSolve("198.51.100.77"),
+    fetchChallengeAndSolve("198.51.100.77"),
+    fetchChallengeAndSolve("198.51.100.77"),
+  ]);
+  const concResults = await Promise.all(concPows.map((item, idx) =>
+    h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+      deviceNonce: "shared-concurrent-device-nonce",
+      fingerprint: `conc-fp-${idx}`,
+      pow: item.pow,
+    }, { "X-Forwarded-For": "198.51.100.77" }).then(r => r.json() as Promise<{ trialGrant: { grantedCny: number } }>),
+  ));
+  const concGrantedCount = concResults.filter(r => r.trialGrant.grantedCny > 0).length;
+  assert.equal(concGrantedCount, 1, "concurrent anonymous sign-ins with same deviceNonce must grant at most once");
+
+  // 9) Reserved AntiAbuseChallengeVerifier hook can deny trial grant while still creating a ¥0 guest account.
+  rejectExternalChallenge = true;
+  const verifierPow = await fetchChallengeAndSolve("192.0.2.55");
+  const verifierRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    deviceNonce: "dev-verifier-test",
+    fingerprint: "fp-verifier-test",
+    pow: verifierPow.pow,
+  }, { "X-Forwarded-For": "192.0.2.55" });
+  assert.equal(verifierRes.status, 200);
+  const verifierBody = await verifierRes.json() as { trialGrant: { grantedCny: number; decision: string; reason?: string } };
+  assert.equal(verifierBody.trialGrant.grantedCny, 0);
+  assert.equal(verifierBody.trialGrant.decision, "challenge_rejected");
+  assert.equal(verifierBody.trialGrant.reason, "自定义风控拒绝发额");
+
+  // 10) Privacy invariant: zero plaintext deviceNonce / fingerprint / IP / subnet persisted in SQLite.
+  const grantsDump = JSON.stringify(h.database.prepare("SELECT * FROM website_trial_grants").all());
+  const challengesDump = JSON.stringify(h.database.prepare("SELECT * FROM website_trial_challenges").all());
+  for (const rawSecret of ["raw-device-secret-1111", "raw-fp-secret-1111", "203.0.113.10", "203.0.113.0/24", "198.51.100.77"]) {
+    assert.equal(grantsDump.includes(rawSecret), false, `website_trial_grants must never store plaintext ${rawSecret}`);
+    assert.equal(challengesDump.includes(rawSecret), false, `website_trial_challenges must never store plaintext ${rawSecret}`);
+  }
 });

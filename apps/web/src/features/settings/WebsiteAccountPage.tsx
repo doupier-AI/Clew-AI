@@ -12,6 +12,10 @@ interface Usage {
   availableCny: number;
   reconciliationPending: boolean;
   platformAvailable: boolean;
+  trialGrant?: {
+    decision: string;
+    reason?: string;
+  };
 }
 
 interface Provider {
@@ -78,11 +82,14 @@ export function WebsiteUsageNotice() {
   if (!unavailable) return null;
 
   const isSettings = location.pathname === "/settings" || location.pathname.startsWith("/settings/");
+  const noticeLead = usage.grantedCny === 0 && usage.trialGrant?.reason
+    ? usage.trialGrant.reason
+    : "平台免费额度暂不可用，已保存内容仍可阅读。";
   return (
     <div className="website-usage" role="status">
       <span className="website-usage__dot" aria-hidden="true" />
       <span className="website-usage__text">
-        平台免费额度暂不可用，已保存内容仍可阅读。{" "}
+        {noticeLead}{" "}
         <Link
           to="/settings/providers"
           state={isSettings ? location.state : { backgroundLocation: location }}
@@ -185,6 +192,9 @@ export function WebsiteQuotaPanel() {
             ) : null}
             {!usage.platformAvailable ? (
               <p className="settings-banner settings-banner--error">平台免费调用当前未开放或全站预算已用完。</p>
+            ) : null}
+            {usage.grantedCny === 0 && usage.trialGrant?.reason ? (
+              <p className="settings-banner" role="status">{usage.trialGrant.reason}</p>
             ) : null}
           </>
         )}

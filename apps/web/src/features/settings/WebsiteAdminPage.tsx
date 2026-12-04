@@ -5,7 +5,7 @@ import { websiteApi } from "../auth/website-session";
 import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
 import { WebsiteModelAdmin } from "./WebsiteModelAdmin";
 import { WebsiteUsageAdmin, type UnknownBillingCall } from "./WebsiteUsageAdmin";
-import { formatCallPurpose } from "./usage-labels";
+import { formatCallPurpose, getTrialGrantDecisionMeta } from "./usage-labels";
 
 interface DailyTrendPoint {
   date: string;
@@ -136,6 +136,30 @@ interface SystemHealthSnapshot {
   checkupBundle: Record<string, unknown>;
 }
 
+interface AntiAbuseConfig {
+  enabled: boolean;
+  requirePow: boolean;
+  powBaseDifficulty: number;
+  powMaxDifficulty: number;
+  dedupeDeviceNonce: boolean;
+  dedupeFingerprint: boolean;
+  maxGrantsPerIp: number;
+  maxGrantsPerSubnet: number;
+  windowHours: number;
+}
+
+const DEFAULT_ADMIN_ANTI_ABUSE: AntiAbuseConfig = {
+  enabled: true,
+  requirePow: true,
+  powBaseDifficulty: 12,
+  powMaxDifficulty: 17,
+  dedupeDeviceNonce: true,
+  dedupeFingerprint: true,
+  maxGrantsPerIp: 3,
+  maxGrantsPerSubnet: 12,
+  windowHours: 24,
+};
+
 interface AdminData {
   configured: boolean;
   model?: string;
@@ -146,6 +170,7 @@ interface AdminData {
     enabled: boolean;
     allowOverrunLastTask?: boolean;
     guestAccessEnabled?: boolean;
+    antiAbuse?: AntiAbuseConfig;
   };
   availableCny: number;
   spentCny?: number;
@@ -165,6 +190,7 @@ interface AdminUserRow {
   requestCount?: number;
   accountType?: "guest" | "email";
   hasPersonalProvider?: boolean;
+  trialGrantDecision?: string | null;
   wallet?: {
     grantedCny: number;
     spentCny: number;
@@ -1010,6 +1036,147 @@ export function WebsiteAdminPage() {
                         />
                       </div>
                     </div>
+
+                    {(() => {
+                      const aa = data.config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
+                      const updateAntiAbuse = (patch: Partial<AntiAbuseConfig>) =>
+                        setData({
+                          ...data,
+                          config: {
+                            ...data.config,
+                            antiAbuse: { ...aa, ...patch },
+                          },
+                        });
+                      return (
+                        <>
+                          <div className="settings-row settings-row--switch">
+                            <div className="settings-row__meta">
+                              <span className="settings-row__label">启用四层防白嫖领额校验</span>
+                              <p className="settings-row__hint">
+                                结合设备标识、浏览器指纹、自托管动态 SHA-256 PoW 与 IP/网段滑动限额判定是否发放免费体验额度；未通过时仍允许创建 ¥0 访客账号，不阻断校园/企业共享 NAT 访问。
+                              </p>
+                            </div>
+                            <div className="settings-row__control settings-row__control--end">
+                              <Switch
+                                checked={aa.enabled}
+                                ariaLabel="启用四层防白嫖领额校验"
+                                onChange={(enabled) => updateAntiAbuse({ enabled })}
+                              />
+                            </div>
+                          </div>
+
+                          {aa.enabled ? (
+                            <>
+                              <div className="settings-row settings-row--switch">
+                                <div className="settings-row__meta">
+                                  <span className="settings-row__label">要求 WebCrypto SHA-256 PoW 挑战</span>
+                                  <p className="settings-row__hint">
+                                    纯本地算力挑战（零外网依赖），根据同 IP/网段近期领额频次动态抬升难度。
+                                  </p>
+                                </div>
+                                <div className="settings-row__control settings-row__control--end">
+                                  <Switch
+                                    checked={aa.requirePow}
+                                    ariaLabel="要求 WebCrypto SHA-256 PoW 挑战"
+                                    onChange={(requirePow) => updateAntiAbuse({ requirePow })}
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="settings-row settings-row--switch">
+                                <div className="settings-row__meta">
+                                  <span className="settings-row__label">设备标识（L1）与浏览器指纹（L2）去重</span>
+                                  <p className="settings-row__hint">
+                                    同设备或同浏览器指纹仅首次发放体验额度，服务端仅保存不可逆 HMAC-SHA256 摘要。
+                                  </p>
+                                </div>
+                                <div className="settings-row__control settings-row__control--end">
+                                  <div className="settings-row__inline">
+                                    <label className="settings-note" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                                      <span>设备 L1</span>
+                                      <Switch
+                                        checked={aa.dedupeDeviceNonce}
+                                        ariaLabel="设备标识去重"
+                                        onChange={(dedupeDeviceNonce) => updateAntiAbuse({ dedupeDeviceNonce })}
+                                      />
+                                    </label>
+                                    <label className="settings-note" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                                      <span>指纹 L2</span>
+                                      <Switch
+                                        checked={aa.dedupeFingerprint}
+                                        ariaLabel="浏览器指纹去重"
+                                        onChange={(dedupeFingerprint) => updateAntiAbuse({ dedupeFingerprint })}
+                                      />
+                                    </label>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="admin-form-grid">
+                                <label className="admin-field">
+                                  <span className="admin-field__label">基础 PoW 难度（0–24 bit）</span>
+                                  <input
+                                    className="settings-input"
+                                    type="number"
+                                    min="0"
+                                    max="24"
+                                    step="1"
+                                    value={aa.powBaseDifficulty}
+                                    onChange={(event) => updateAntiAbuse({ powBaseDifficulty: Number(event.target.value) })}
+                                  />
+                                </label>
+                                <label className="admin-field">
+                                  <span className="admin-field__label">最高动态 PoW 难度（0–24 bit）</span>
+                                  <input
+                                    className="settings-input"
+                                    type="number"
+                                    min="0"
+                                    max="24"
+                                    step="1"
+                                    value={aa.powMaxDifficulty}
+                                    onChange={(event) => updateAntiAbuse({ powMaxDifficulty: Number(event.target.value) })}
+                                  />
+                                </label>
+                                <label className="admin-field">
+                                  <span className="admin-field__label">单 IP 窗口领额上限（0 不限）</span>
+                                  <input
+                                    className="settings-input"
+                                    type="number"
+                                    min="0"
+                                    step="1"
+                                    value={aa.maxGrantsPerIp}
+                                    onChange={(event) => updateAntiAbuse({ maxGrantsPerIp: Number(event.target.value) })}
+                                  />
+                                </label>
+                                <label className="admin-field">
+                                  <span className="admin-field__label">同 /24 网段窗口领额上限（0 不限）</span>
+                                  <input
+                                    className="settings-input"
+                                    type="number"
+                                    min="0"
+                                    step="1"
+                                    value={aa.maxGrantsPerSubnet}
+                                    onChange={(event) => updateAntiAbuse({ maxGrantsPerSubnet: Number(event.target.value) })}
+                                  />
+                                </label>
+                                <label className="admin-field">
+                                  <span className="admin-field__label">IP / 网段统计窗口（小时）</span>
+                                  <input
+                                    className="settings-input"
+                                    type="number"
+                                    min="1"
+                                    max="720"
+                                    step="1"
+                                    value={aa.windowHours}
+                                    onChange={(event) => updateAntiAbuse({ windowHours: Number(event.target.value) })}
+                                  />
+                                </label>
+                              </div>
+                            </>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                   </div>
 
                   <div className="settings-foot">
@@ -1114,6 +1281,14 @@ export function WebsiteAdminPage() {
                           <StatusBadge tone={user.accountType === "email" ? "accent" : "neutral"}>
                             {user.accountType === "email" ? "邮箱" : "访客"}
                           </StatusBadge>
+                          {(() => {
+                            const grantMeta = getTrialGrantDecisionMeta(user.trialGrantDecision);
+                            return grantMeta ? (
+                              <div className="settings-note" style={{ marginTop: "4px" }}>
+                                <StatusBadge tone={grantMeta.tone}>{grantMeta.label}</StatusBadge>
+                              </div>
+                            ) : null;
+                          })()}
                         </td>
                         <td>
                           <div>{user.role === "admin" ? "管理员" : "普通用户"}</div>

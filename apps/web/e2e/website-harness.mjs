@@ -33,7 +33,22 @@ const app = await createWebsiteServer({ origin: `http://127.0.0.1:${port}`, data
     },
   }),
 });
-app.billing.configure({ trialCny: 1, totalBudgetCny: 10, enabled: true });
+app.billing.configure({
+  trialCny: 1,
+  totalBudgetCny: 10,
+  enabled: true,
+  antiAbuse: {
+    enabled: true,
+    requirePow: true,
+    powBaseDifficulty: 4,
+    powMaxDifficulty: 6,
+    dedupeDeviceNonce: true,
+    dedupeFingerprint: false,
+    maxGrantsPerIp: 20,
+    maxGrantsPerSubnet: 50,
+    windowHours: 24,
+  },
+});
 await new Promise(resolve => app.server.listen(port, "127.0.0.1", resolve));
 let closing = false;
 async function close() { if (closing) return; closing = true; await app.close(); await rm(root, { recursive: true, force: true }); }

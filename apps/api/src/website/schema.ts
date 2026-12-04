@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 8;
+export const WEBSITE_SCHEMA_VERSION = 9;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -100,6 +100,38 @@ export function migrateWebsite(database: DatabaseSync): void {
         CREATE INDEX IF NOT EXISTS website_physical_requests_cost_idx ON website_physical_requests(funding_source, test_run_id, record_kind, created_at);
         CREATE INDEX IF NOT EXISTS website_physical_requests_status_idx ON website_physical_requests(status, created_at);
         INSERT INTO website_migrations VALUES (8,datetime('now'));
+      `);
+    }
+    if (version < 9) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS website_trial_grants (
+          user_id TEXT PRIMARY KEY REFERENCES website_accounts(user_id),
+          device_nonce_hmac TEXT,
+          fingerprint_hmac TEXT,
+          ip_hmac TEXT,
+          subnet_hmac TEXT,
+          granted_micro_cny INTEGER NOT NULL DEFAULT 0,
+          decision TEXT NOT NULL,
+          pow_difficulty INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS website_trial_grants_device_idx ON website_trial_grants(device_nonce_hmac, created_at);
+        CREATE INDEX IF NOT EXISTS website_trial_grants_fp_idx ON website_trial_grants(fingerprint_hmac, created_at);
+        CREATE INDEX IF NOT EXISTS website_trial_grants_ip_idx ON website_trial_grants(ip_hmac, created_at);
+        CREATE INDEX IF NOT EXISTS website_trial_grants_subnet_idx ON website_trial_grants(subnet_hmac, created_at);
+        CREATE INDEX IF NOT EXISTS website_trial_grants_created_idx ON website_trial_grants(created_at);
+        CREATE TABLE IF NOT EXISTS website_trial_challenges (
+          challenge_id TEXT PRIMARY KEY,
+          nonce TEXT NOT NULL,
+          difficulty INTEGER NOT NULL,
+          ip_hmac TEXT,
+          subnet_hmac TEXT,
+          expires_at TEXT NOT NULL,
+          consumed_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS website_trial_challenges_expires_idx ON website_trial_challenges(expires_at);
+        INSERT INTO website_migrations VALUES (9,datetime('now'));
       `);
     }
     database.exec("COMMIT");

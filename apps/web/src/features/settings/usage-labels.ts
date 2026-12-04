@@ -1,4 +1,4 @@
-import type { KnownCallPurpose, TokenUsageCallStatus } from "@clew/capture-contracts";
+import type { KnownCallPurpose, TokenUsageCallStatus, TrialGrantDecision } from "@clew/capture-contracts";
 
 export const CALL_PURPOSE_LABELS: Record<KnownCallPurpose, string> = {
   direct_chat: "直接对话",
@@ -42,4 +42,25 @@ export function formatCallPurpose(purpose?: string | null, fallback = "—"): st
 export function getCallStatusMeta(status: string): { label: string; tone: "success" | "danger" | "accent" | "neutral" } {
   return (CALL_STATUS_META as Record<string, { label: string; tone: "success" | "danger" | "accent" | "neutral" } | undefined>)[status]
     ?? { label: status, tone: "neutral" };
+}
+
+export const TRIAL_GRANT_DECISION_META: Record<
+  TrialGrantDecision,
+  { label: string; tone: "success" | "danger" | "accent" | "neutral" }
+> = {
+  granted: { label: "已发体验额", tone: "success" },
+  disabled_or_zero: { label: "未开放赠送", tone: "neutral" },
+  already_claimed: { label: "已领取过", tone: "neutral" },
+  pow_invalid: { label: "PoW 未通过", tone: "danger" },
+  duplicate_device: { label: "重复设备", tone: "accent" },
+  duplicate_fingerprint: { label: "重复指纹", tone: "accent" },
+  ip_rate_limited: { label: "IP 窗口限额", tone: "accent" },
+  subnet_rate_limited: { label: "网段窗口限额", tone: "accent" },
+  challenge_rejected: { label: "挑战校验拒绝", tone: "danger" },
+};
+
+export function getTrialGrantDecisionMeta(decision?: string | null): { label: string; tone: "success" | "danger" | "accent" | "neutral" } | null {
+  if (!decision) return null;
+  return (TRIAL_GRANT_DECISION_META as Record<string, { label: string; tone: "success" | "danger" | "accent" | "neutral" } | undefined>)[decision]
+    ?? { label: decision, tone: "neutral" };
 }

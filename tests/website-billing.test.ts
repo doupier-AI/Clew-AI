@@ -20,7 +20,7 @@ function fixture() {
   const accounts = new WebsiteAccounts(db);
   const billing = new WebsiteBilling(db, accounts);
   billing.configure({ trialCny: 1, totalBudgetCny: 2, enabled: true });
-  for (const id of ["alice", "bob"]) { db.prepare('INSERT INTO "user" VALUES (?,?)').run(id, `${id}@example.com`); accounts.ensure({ id, email: `${id}@example.com`, emailVerified: true }); billing.ensureWallet(id); }
+  for (const id of ["alice", "bob"]) { db.prepare('INSERT INTO "user" VALUES (?,?)').run(id, `${id}@example.com`); accounts.ensure({ id, email: `${id}@example.com`, emailVerified: true }); billing.grantInitialTrial(id); }
   return { db, accounts, billing, secrets };
 }
 const profile = (id = "website-platform"): ProviderProfile => ({ id, providerId: "deepseek", displayName: "Test", baseUrl: "https://api.deepseek.com", model: "deepseek-flash", enabled: true, credentialConfigured: true, configurationVersion: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" });
@@ -146,7 +146,7 @@ test("planAdmission uses tiered model output ceiling when requestedMaxTokens is 
     db.prepare('INSERT INTO "user" VALUES (?,?)').run("carol", "carol@example.com");
     const accounts = new WebsiteAccounts(db);
     accounts.ensure({ id: "carol", email: "carol@example.com", emailVerified: true });
-    billing.ensureWallet("carol");
+    billing.grantInitialTrial("carol");
     const prices = { input: "0", cachedInput: "0", output: "10", search: "0", currency: "CNY" as const };
     const largePlan = billing.planAdmission({
       userId: "carol",
@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 8);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 9);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 8);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -275,7 +275,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       for (const uid of ["alice", "bob"]) {
         db.prepare('INSERT INTO "user" VALUES (?,?)').run(uid, `${uid}@example.com`);
         accounts.ensure({ id: uid, email: `${uid}@example.com`, emailVerified: true });
-        billing.ensureWallet(uid);
+        billing.grantInitialTrial(uid);
       }
 
       const frozen = freezePrice(
@@ -369,7 +369,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
       `);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 8);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
       const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(accountCols.includes("has_personal_provider"));
       const replayedBilling = new WebsiteBilling(db, accounts);
@@ -384,6 +384,25 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       } finally {
         replayedBilling.close();
       }
+
+      // Verify v8 -> v9 migration replay and ensureWallet() never lazy-grants trialCny.
+      db.exec(`
+        DROP TABLE IF EXISTS website_trial_grants;
+        DROP TABLE IF EXISTS website_trial_challenges;
+        DELETE FROM website_migrations WHERE version >= 9;
+      `);
+      migrateWebsite(db);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
+      const v9Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
+      assert.ok(v9Tables.has("website_trial_grants"));
+      assert.ok(v9Tables.has("website_trial_challenges"));
+
+      db.prepare('INSERT INTO "user" VALUES (?,?)').run("lazy-check", "lazy@example.com");
+      accounts.ensure({ id: "lazy-check", email: "lazy@example.com", emailVerified: true });
+      billing.ensureWallet("lazy-check");
+      assert.equal(billing.view("lazy-check").grantedCny, 0, "ensureWallet must only ensure an empty (0, 0) wallet row");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM website_claims WHERE subject_id='lazy-check'").get()?.n, 0);
     } finally {
       billing.close();
     }

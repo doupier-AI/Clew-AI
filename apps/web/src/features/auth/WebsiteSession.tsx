@@ -3,6 +3,7 @@ import { SiteFooter } from "../../components/SiteFooter";
 import { Button } from "../../components/ui";
 import { LocalSessionBoundary } from "./LocalSession";
 import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT } from "./website-session";
+import { prepareAnonymousSignInPayload } from "./anti-abuse-client";
 
 export interface WebsiteUser { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: "user" | "admin" }
 export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string }
@@ -75,6 +76,8 @@ function connectWebsite(): Promise<ConnectResult> {
       authentication: string;
       guestAccessEnabled?: boolean;
       emailAvailable?: boolean;
+      trialAntiAbuseEnabled?: boolean;
+      trialChallengeRequired?: boolean;
       onboardingMediaBaseUrl?: unknown;
       icpNumber?: unknown;
       psbRecord?: unknown;
@@ -94,8 +97,12 @@ function connectWebsite(): Promise<ConnectResult> {
       if (mode.guestAccessEnabled === false) {
         return { kind: "auth_required", emailAvailable: Boolean(mode.emailAvailable), runtime };
       }
+      const antiAbusePayload = await prepareAnonymousSignInPayload({
+        antiAbuseEnabled: mode.trialAntiAbuseEnabled === true,
+        challengeRequired: mode.trialChallengeRequired === true,
+      });
       const started = await fetch("/v1/auth/sign-in/anonymous", { method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json" }, body: "{}" });
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(antiAbusePayload) });
       if (!started.ok) {
         if (started.status === 403) {
           const payload = await started.json().catch(() => undefined) as { error?: { code?: string } } | undefined;

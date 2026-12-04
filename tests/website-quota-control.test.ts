@@ -47,7 +47,7 @@ function setupBilling(trialCny: number, allowOverrunLastTask = false) {
   billing.configure({ trialCny, totalBudgetCny: 100, enabled: true, allowOverrunLastTask, guestAccessEnabled: true });
   db.prepare('INSERT INTO "user" VALUES (?,?,1)').run("user-1", "user-1@example.com");
   accounts.ensure({ id: "user-1", email: "user-1@example.com", emailVerified: true });
-  billing.ensureWallet("user-1");
+  billing.grantInitialTrial("user-1");
   return { db, accounts, billing };
 }
 

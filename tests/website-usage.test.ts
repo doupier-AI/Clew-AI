@@ -22,7 +22,7 @@ function setup(auditPath?: string, testRunId?: string) {
   const db = new DatabaseSync(":memory:"); db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT); INSERT INTO "user" VALUES (\'alice\',\'alice@example.com\');');
   const accounts = new WebsiteAccounts(db); accounts.ensure({ id: "alice", email: "alice@example.com", emailVerified: true });
   const billing = new WebsiteBilling(db, accounts, { auditPath, testRunId, instanceId: "test-instance" });
-  billing.configure({ enabled: true, trialCny: 10, totalBudgetCny: 20 }); billing.ensureWallet("alice");
+  billing.configure({ enabled: true, trialCny: 10, totalBudgetCny: 20 }); billing.grantInitialTrial("alice");
   return { db, billing, meter: new WebsiteMeter(billing, "alice", () => new AbortController().signal, { model: profile.model, prices }) };
 }
 
@@ -520,7 +520,7 @@ test("UsageAudit upgrades legacy table, backfills indexed columns, filters witho
     const billing = new WebsiteBilling(db, accounts, { auditPath, instanceId: "inst-1" });
     try {
       billing.configure({ enabled: true, trialCny: 10, totalBudgetCny: 50 });
-      billing.ensureWallet("alice");
+      billing.grantInitialTrial("alice");
 
       // Add a MinerU parser record (must be excluded from costMetrics) and a test_run_id probe (also excluded).
       billing.recordServiceOperation({

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { KNOWN_CALL_PURPOSES, type TokenUsageCallStatus } from "@clew/capture-contracts";
-import { CALL_PURPOSE_LABELS, CALL_STATUS_META, formatCallPurpose, getCallStatusMeta } from "./usage-labels";
+import { KNOWN_CALL_PURPOSES, TRIAL_GRANT_DECISIONS, type TokenUsageCallStatus } from "@clew/capture-contracts";
+import {
+  CALL_PURPOSE_LABELS,
+  CALL_STATUS_META,
+  TRIAL_GRANT_DECISION_META,
+  formatCallPurpose,
+  getCallStatusMeta,
+  getTrialGrantDecisionMeta,
+} from "./usage-labels";
 
 describe("管理台用途与状态字典与共享契约对齐", () => {
   it("所有 KNOWN_CALL_PURPOSES 均有中文展示名且不含历史拼写错配", () => {
@@ -36,5 +43,13 @@ describe("管理台用途与状态字典与共享契约对齐", () => {
       expect(CALL_STATUS_META[status].label).toBeTruthy();
       expect(getCallStatusMeta(status)).toEqual(CALL_STATUS_META[status]);
     }
+  });
+
+  it("所有 TRIAL_GRANT_DECISIONS 均有中文展示标签", () => {
+    for (const decision of TRIAL_GRANT_DECISIONS) {
+      expect(TRIAL_GRANT_DECISION_META[decision].label).toBeTruthy();
+      expect(getTrialGrantDecisionMeta(decision)).toEqual(TRIAL_GRANT_DECISION_META[decision]);
+    }
+    expect(getTrialGrantDecisionMeta(null)).toBeNull();
   });
 });

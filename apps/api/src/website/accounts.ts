@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { migrateWebsite } from "./schema.js";
+import type { TrialGrantDecision } from "./anti-abuse.js";
 
 export interface WebsiteAccount { userId: string; dataKey: string; role: "user" | "admin"; status: "active" | "disabled" | "deleting" | "deleted"; }
 export class WebsiteError extends Error {
@@ -14,6 +15,7 @@ export interface WebsiteAccountListItem extends WebsiteAccount {
   requestCount: number;
   accountType: "guest" | "email";
   hasPersonalProvider: boolean;
+  trialGrantDecision?: TrialGrantDecision | null;
   wallet?: {
     grantedCny: number;
     spentCny: number;
@@ -163,10 +165,12 @@ export class WebsiteAccounts {
         COALESCE(w.granted, 0) AS grantedMicro,
         COALESCE(w.charged, 0) AS chargedMicro,
         COALESCE(c.hold_micro, 0) AS holdMicro,
-        COALESCE(c.unknown_count, 0) AS unknownCount
+        COALESCE(c.unknown_count, 0) AS unknownCount,
+        tg.decision AS trialGrantDecision
       FROM website_accounts a
       JOIN "user" u ON u.id = a.user_id
       LEFT JOIN website_wallets w ON w.user_id = a.user_id
+      LEFT JOIN website_trial_grants tg ON tg.user_id = a.user_id
       ${callsAggSubquery}
       ${pageSql}
       ORDER BY a.created_at DESC, a.user_id DESC
@@ -186,6 +190,7 @@ export class WebsiteAccounts {
       chargedMicro: number;
       holdMicro: number;
       unknownCount: number;
+      trialGrantDecision: TrialGrantDecision | null;
     }>;
 
     const hasMore = rows.length > limit;
@@ -204,6 +209,7 @@ export class WebsiteAccounts {
       requestCount: row.requestCount,
       accountType: row.accountType,
       hasPersonalProvider: row.hasPersonalProvider === 1,
+      trialGrantDecision: row.trialGrantDecision ?? null,
       wallet: {
         grantedCny: row.grantedMicro / 1_000_000,
         spentCny: row.chargedMicro / 1_000_000,

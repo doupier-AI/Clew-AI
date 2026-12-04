@@ -1,7 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderHttpError, resolveModelBudgetLimits, sanitizeSensitiveText, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
-import { WebsiteAccounts, WebsiteError } from "./accounts.js";
+import { WebsiteAccounts, WebsiteError, type WebsiteAccount } from "./accounts.js";
+import {
+  defaultAntiAbuseConfig,
+  normalizeAntiAbuseConfig,
+  trialGrantDecisionReason,
+  validateAntiAbuseConfigInput,
+  type AnonymousSignInAntiAbuseInput,
+  type AntiAbuseChallengeResult,
+  type TrialGrantDecision,
+  type WebsiteAntiAbuse,
+  type WebsiteAntiAbuseConfig,
+} from "./anti-abuse.js";
 import { amountFromMicroCny, billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
 import {
   UsageAudit,
@@ -26,6 +37,16 @@ export interface WebsiteBillingConfig {
   allowOverrunLastTask: boolean;
   /** 默认 true：是否允许新访客匿名体验；关闭后仅已注册邮箱账号可登录访问。 */
   guestAccessEnabled: boolean;
+  /** 大陆零外网四层防白嫖策略配置（向后兼容旧配置缺省值）。 */
+  antiAbuse: WebsiteAntiAbuseConfig;
+}
+
+export interface GuestProvisionResult {
+  account: WebsiteAccount;
+  grantedMicroCny: number;
+  grantedCny: number;
+  decision: TrialGrantDecision;
+  reason?: string;
 }
 
 export interface AdmissionPlan {
@@ -77,9 +98,17 @@ export function usageCost(usage: ProviderUsage, price: WebsitePrices): number | 
 export class WebsiteBilling {
   private readonly audit?: UsageAudit;
   private readonly instanceId: string;
+  private readonly antiAbuseFallback: WebsiteAntiAbuseConfig;
   constructor(readonly database: DatabaseSync, private readonly accounts: WebsiteAccounts,
-    private readonly options: { auditPath?: string; instanceId?: string; environment?: string; testRunId?: string } = {}) {
+    private readonly options: {
+      auditPath?: string;
+      instanceId?: string;
+      environment?: string;
+      testRunId?: string;
+      antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
+    } = {}) {
     this.instanceId = options.instanceId ?? process.env.CLEW_INSTANCE_ID ?? randomUUID();
+    this.antiAbuseFallback = defaultAntiAbuseConfig(options.antiAbuseDefaults);
     const path = options.auditPath ?? process.env.CLEW_USAGE_AUDIT_DB;
     if (path) this.audit = new UsageAudit(path);
     // A process died after admission. Never release its reservation or replay a charge blindly.
@@ -100,38 +129,141 @@ export class WebsiteBilling {
       enabled: raw?.enabled === true,
       allowOverrunLastTask: raw?.allowOverrunLastTask === true,
       guestAccessEnabled: raw?.guestAccessEnabled !== false,
+      antiAbuse: normalizeAntiAbuseConfig(raw?.antiAbuse, this.antiAbuseFallback),
     };
   }
-  configure(input: Partial<WebsiteBillingConfig> & Pick<WebsiteBillingConfig, "trialCny" | "totalBudgetCny" | "enabled">): void {
+  configure(input: Partial<Omit<WebsiteBillingConfig, "antiAbuse">> & Pick<WebsiteBillingConfig, "trialCny" | "totalBudgetCny" | "enabled"> & { antiAbuse?: Partial<WebsiteAntiAbuseConfig> }): void {
     money(input.trialCny); money(input.totalBudgetCny);
     if (typeof input.enabled !== "boolean") throw new WebsiteError(400, "invalid_request", "请选择是否开放平台额度。");
+    if (input.antiAbuse !== undefined) {
+      if (!input.antiAbuse || typeof input.antiAbuse !== "object" || Array.isArray(input.antiAbuse)) {
+        throw new WebsiteError(400, "invalid_request", "防白嫖策略配置格式无效。");
+      }
+      validateAntiAbuseConfigInput(input.antiAbuse);
+    }
     const current = this.config();
     const allowOverrunLastTask = input.allowOverrunLastTask !== undefined ? Boolean(input.allowOverrunLastTask) : current.allowOverrunLastTask;
     const guestAccessEnabled = input.guestAccessEnabled !== undefined ? Boolean(input.guestAccessEnabled) : current.guestAccessEnabled;
+    const antiAbuse = input.antiAbuse !== undefined
+      ? normalizeAntiAbuseConfig({ ...current.antiAbuse, ...input.antiAbuse }, this.antiAbuseFallback)
+      : current.antiAbuse;
+    if (antiAbuse.powMaxDifficulty < antiAbuse.powBaseDifficulty) {
+      throw new WebsiteError(400, "invalid_request", "最高 PoW 难度不能低于基础难度。");
+    }
     this.database.prepare("INSERT INTO website_settings VALUES ('billing',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({
       trialCny: input.trialCny,
       totalBudgetCny: input.totalBudgetCny,
       enabled: input.enabled,
       allowOverrunLastTask,
       guestAccessEnabled,
+      antiAbuse,
     }));
   }
+  /** 仅幂等确保钱包行存在（0, 0），严禁在 /v1/me 等读路径绕过防白嫖逻辑懒发 trialCny。 */
   ensureWallet(userId: string): void {
-    this.transaction(() => {
+    this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(userId);
+  }
+  /** 显式事务内原子发放初始体验额度（供建号初始化或测试夹具使用，幂等且受 website_claims 保护）。 */
+  grantInitialTrial(userId: string, amountMicroCny?: number): boolean {
+    return this.transaction(() => {
       this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(userId);
       const config = this.config();
-      if (config.enabled && config.trialCny > 0 && this.accounts.claimTrial(userId)) {
-        this.database.prepare("UPDATE website_wallets SET granted = ? WHERE user_id = ?").run(money(config.trialCny), userId);
+      const targetMicro = amountMicroCny ?? (config.enabled && config.trialCny > 0 ? money(config.trialCny) : 0);
+      if (targetMicro <= 0) return false;
+      if (!this.accounts.claimTrial(userId)) return false;
+      this.database.prepare("UPDATE website_wallets SET granted = granted + ? WHERE user_id = ?").run(targetMicro, userId);
+      return true;
+    });
+  }
+  /**
+   * 建号同事务原子落库：在单一 SQLite BEGIN IMMEDIATE 事务内完成
+   * website_accounts + website_wallets + 四层防白嫖实时判定 + PoW 一次性消费 + website_claims + website_trial_grants。
+   * 未通过防白嫖校验时仍正常建 0 元访客账号，绝不阻断共享 NAT 用户访问。
+   */
+  provisionGuestAccount(input: {
+    user: { id: string; email: string; emailVerified: boolean };
+    antiAbuse: WebsiteAntiAbuse;
+    clientIp?: string;
+    antiAbuseInput: AnonymousSignInAntiAbuseInput;
+    verifierResult: AntiAbuseChallengeResult;
+    now?: Date;
+  }): GuestProvisionResult {
+    const now = input.now ?? new Date();
+    const nowIso = now.toISOString();
+    return this.transaction(() => {
+      const account = this.accounts.ensure(input.user);
+      this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(account.userId);
+
+      const existingGrant = this.database.prepare(
+        "SELECT granted_micro_cny, decision FROM website_trial_grants WHERE user_id = ?",
+      ).get(account.userId) as { granted_micro_cny: number; decision: TrialGrantDecision } | undefined;
+      if (existingGrant) {
+        const reason = existingGrant.granted_micro_cny === 0 ? trialGrantDecisionReason(existingGrant.decision) : undefined;
+        return {
+          account,
+          grantedMicroCny: existingGrant.granted_micro_cny,
+          grantedCny: existingGrant.granted_micro_cny / MONEY_SCALE,
+          decision: existingGrant.decision,
+          ...(reason ? { reason } : {}),
+        };
       }
+
+      const cfg = this.config();
+      const evaluation = input.antiAbuse.evaluateInTransaction({
+        clientIp: input.clientIp,
+        antiAbuseInput: input.antiAbuseInput,
+        verifierResult: input.verifierResult,
+        config: cfg.antiAbuse,
+        billingEnabled: cfg.enabled,
+        trialCny: cfg.trialCny,
+        now,
+      });
+
+      let decision: TrialGrantDecision = evaluation.decision;
+      let grantedMicroCny = 0;
+      if (evaluation.granted && cfg.enabled && cfg.trialCny > 0) {
+        const trialMicro = money(cfg.trialCny);
+        if (trialMicro > 0 && this.accounts.claimTrial(account.userId)) {
+          this.database.prepare("UPDATE website_wallets SET granted = granted + ? WHERE user_id = ?").run(trialMicro, account.userId);
+          grantedMicroCny = trialMicro;
+          decision = "granted";
+        } else {
+          decision = "already_claimed";
+        }
+      }
+
+      input.antiAbuse.recordGrantInTransaction(
+        account.userId,
+        { ...evaluation, decision, granted: grantedMicroCny > 0 },
+        grantedMicroCny,
+        nowIso,
+      );
+
+      const reason = grantedMicroCny === 0 ? (evaluation.reason ?? trialGrantDecisionReason(decision)) : undefined;
+      return {
+        account,
+        grantedMicroCny,
+        grantedCny: grantedMicroCny / MONEY_SCALE,
+        decision,
+        ...(reason ? { reason } : {}),
+      };
     });
   }
   view(userId: string) {
     const row = this.database.prepare("SELECT granted, charged FROM website_wallets WHERE user_id=?").get(userId) as { granted: number; charged: number } | undefined;
     const hold = this.sum("SELECT COALESCE(SUM(reserved),0) AS total FROM website_calls WHERE user_id=? AND source='platform' AND state!='settled'", userId);
     const unknown = this.sum("SELECT COUNT(*) AS total FROM website_calls WHERE user_id=? AND source='platform' AND state='unknown'", userId);
-    return { grantedCny: (row?.granted ?? 0) / MONEY_SCALE, spentCny: (row?.charged ?? 0) / MONEY_SCALE,
-      reservedCny: hold / MONEY_SCALE, availableCny: Math.max(0, (row?.granted ?? 0) - (row?.charged ?? 0) - hold) / MONEY_SCALE,
-      reconciliationPending: unknown > 0, platformAvailable: this.config().enabled && this.globalAvailable() > 0 };
+    const grantRow = this.database.prepare("SELECT decision, granted_micro_cny FROM website_trial_grants WHERE user_id=?").get(userId) as { decision: TrialGrantDecision; granted_micro_cny: number } | undefined;
+    const deniedReason = grantRow && (row?.granted ?? 0) === 0 ? trialGrantDecisionReason(grantRow.decision) : undefined;
+    return {
+      grantedCny: (row?.granted ?? 0) / MONEY_SCALE,
+      spentCny: (row?.charged ?? 0) / MONEY_SCALE,
+      reservedCny: hold / MONEY_SCALE,
+      availableCny: Math.max(0, (row?.granted ?? 0) - (row?.charged ?? 0) - hold) / MONEY_SCALE,
+      reconciliationPending: unknown > 0,
+      platformAvailable: this.config().enabled && this.globalAvailable() > 0,
+      ...(deniedReason && grantRow ? { trialGrant: { decision: grantRow.decision, reason: deniedReason } } : {}),
+    };
   }
   globalSpentMicroCny(): number {
     return this.sum(`

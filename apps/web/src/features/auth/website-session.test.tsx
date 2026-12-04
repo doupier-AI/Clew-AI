@@ -450,4 +450,27 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
     expect(getCachePartitionKey()).toBe("local");
     expect(getLastWebsitePartitionKey()).toBeUndefined();
   });
+
+  it("preserves L1 device nonce across clearWebsiteDrafts and solves WebCrypto PoW when trialChallengeRequired is true", async () => {
+    const { getOrCreateDeviceNonce, solveTrialPowChallenge, hasLeadingZeroBits } = await import("./anti-abuse-client");
+    const nonce = await getOrCreateDeviceNonce();
+    expect(nonce.length).toBeGreaterThanOrEqual(24);
+    expect(localStorage.getItem("clew.device.nonce.v1")).toBe(nonce);
+
+    clearWebsiteDrafts();
+    expect(localStorage.getItem("clew.device.nonce.v1")).toBe(nonce);
+
+    const solved = await solveTrialPowChallenge({
+      challengeId: "test-challenge-id",
+      nonce: "test-nonce-1234",
+      difficulty: 4,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      signature: "test-sig-1234567890",
+    });
+    expect(solved).toBeTruthy();
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`test-challenge-id:test-nonce-1234:${solved!.solution}`)),
+    );
+    expect(hasLeadingZeroBits(digest, 4)).toBe(true);
+  });
 });

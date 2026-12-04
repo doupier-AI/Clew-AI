@@ -162,6 +162,48 @@ export function matchesTrustedProxy(ip: string | undefined, trustedProxies?: rea
   return false;
 }
 
+/**
+ * 与 Better Auth 的 trustedProxies 语义一致：仅当直连对端命中 trustedProxies 时，
+ * 从右向左剥离 X-Forwarded-For 中的可信代理跳，取首个不可信的真实客户端 IP。
+ */
+export function resolveClientIp(
+  remoteAddress: string | undefined,
+  forwardedFor: string | undefined,
+  trustedProxies?: readonly string[],
+): string | undefined {
+  const remoteIp = normalizeClientIp(remoteAddress);
+  if (!remoteIp) return undefined;
+  if (!forwardedFor || !matchesTrustedProxy(remoteIp, trustedProxies)) {
+    return remoteIp;
+  }
+  const hops = forwardedFor
+    .split(",")
+    .map(part => normalizeClientIp(part))
+    .filter((ip): ip is string => Boolean(ip));
+  for (let i = hops.length - 1; i >= 0; i--) {
+    const candidate = hops[i]!;
+    if (!matchesTrustedProxy(candidate, trustedProxies)) {
+      return candidate;
+    }
+  }
+  return hops[0] ?? remoteIp;
+}
+
+/**
+ * 将已规范化的客户端 IP 归组为网段标识：IPv4 按 /24，IPv6 按 /56。
+ */
+export function clientIpSubnet(ip: string | undefined): string | undefined {
+  if (!ip) return undefined;
+  const parsed = parseNormalizedIpBytes(ip);
+  if (!parsed) return undefined;
+  if (parsed.family === 4) {
+    return `${parsed.bytes[0]}.${parsed.bytes[1]}.${parsed.bytes[2]}.0/24`;
+  }
+  const masked = new Uint8Array(16);
+  for (let i = 0; i < 7; i++) masked[i] = parsed.bytes[i]!;
+  return `${formatIpv6(masked)}/56`;
+}
+
 export function parseOptionalFilingRecord(raw: string | undefined, envName: string): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
