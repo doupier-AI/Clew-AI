@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+compose=(docker compose --env-file .env.production -f deploy/compose.yml)
+
+read_env_path() {
+  local key=$1 fallback=$2
+  if [[ -f .env.production ]]; then
+    local val
+    val=$(grep -E "^${key}=" .env.production | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed -E "s/^['\"]|['\"]$//g" || true)
+    if [[ -n "$val" ]]; then
+      printf '%s\n' "$val"
+      return
+    fi
+  fi
+  printf '%s\n' "$fallback"
+}
+
+sanitize_logs() {
+  sed -E \
+    -e 's/Bearer[[:space:]]+[A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/gI' \
+    -e 's/(Cookie|Set-Cookie|Authorization)[[:space:]]*[:=][[:space:]]*[^;\r\n]+/\1: [REDACTED]/gI' \
+    -e 's/sk-[A-Za-z0-9_-]{12,}/[REDACTED_KEY]/g' \
+    -e 's/((apiKey|api_key|secret|password|token|pass)[[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"',;\r\n} ]+/\1[REDACTED]/gI'
+}
+
+data_path=${CLEW_DATA_PATH:-$(read_env_path CLEW_DATA_PATH /srv/clew/data)}
+backup_path=${CLEW_BACKUP_PATH:-$(read_env_path CLEW_BACKUP_PATH /srv/clew/backups)}
+
+echo "=== Clew System & Resource Summary ==="
+date -u
+uptime || true
+free -m || true
+df -h "$data_path" "$backup_path" / 2>/dev/null || df -h / || true
+
+echo ""
+echo "=== Container Status ==="
+if [[ -f .env.production ]]; then
+  "${compose[@]}" ps -a || true
+  for service in app caddy; do
+    cid=$("${compose[@]}" ps -a -q "$service" 2>/dev/null || true)
+    if [[ -n "$cid" ]]; then
+      echo "-- inspect $service ($cid) --"
+      docker inspect --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} RestartCount={{.RestartCount}} StartedAt={{.State.StartedAt}} Health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" || true
+    else
+      echo "-- inspect $service: not found --"
+    fi
+  done
+else
+  echo ".env.production not found; skipping docker compose inspect."
+fi
+
+echo ""
+echo "=== Backup Status ==="
+if [[ -f "$data_path/backup-status.json" ]]; then
+  echo "data/backup-status.json:"
+  cat "$data_path/backup-status.json"
+  echo ""
+else
+  echo "data/backup-status.json: missing"
+fi
+if [[ -f "$backup_path/last-success.json" ]]; then
+  echo "backups/last-success.json:"
+  cat "$backup_path/last-success.json"
+  echo ""
+else
+  echo "backups/last-success.json: missing"
+fi
+
+echo ""
+echo "=== Kernel OOM Check ==="
+(dmesg -T 2>/dev/null || dmesg 2>/dev/null || true) | grep -iE 'oom|out of memory|killed process' | tail -n 20 || true
+
+echo ""
+echo "=== Sanitized App & Caddy Logs (Last 15m) ==="
+if [[ -f .env.production ]]; then
+  ("${compose[@]}" logs --since=15m --no-color app caddy 2>&1 || true) | tail -n 300 | sanitize_logs
+else
+  echo ".env.production not found; skipping container logs."
+fi

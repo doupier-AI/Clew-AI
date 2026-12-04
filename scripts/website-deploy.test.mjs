@@ -9,7 +9,11 @@ import { spawnSync } from "node:child_process";
 const bash = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "/bin/bash";
 const digest = `registry.example/clew@sha256:${"a".repeat(64)}`;
 
-test("maintenance scripts keep the app stopped between backup and release and recover only before migration", { skip: !existsSync(bash) }, async t => {
+function toPosixPath(value) {
+  return value.replaceAll("\\", "/").replace(/^([A-Z]):/i, (_, drive) => `/${drive.toLowerCase()}`);
+}
+
+test("maintenance scripts run online hot backup without stopping app, keep release offline backup, and unify uid 1000", { skip: !existsSync(bash) }, async t => {
   const root = await mkdtemp(join(tmpdir(), "clew-deploy-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp(resolve("deploy"), join(root, "deploy"), { recursive: true });
@@ -28,32 +32,119 @@ exit 0
   // Exercise the lock-denied path without claiming to test Linux flock on Windows.
   await writeFile(join(bin, "flock"), '#!/usr/bin/env bash\n[[ "$CLEW_TEST_FAIL" != locked ]]\n', { mode: 0o700 });
   await writeFile(join(bin, "install"), '#!/usr/bin/env bash\nmkdir -p "${@: -1}"\n', { mode: 0o700 });
+  await writeFile(join(bin, "id"), '#!/usr/bin/env bash\nif [[ "${CLEW_TEST_UID:-1000}" == "0" ]]; then echo 0; else echo 1000; fi\n', { mode: 0o700 });
+  await writeFile(join(bin, "chown"), '#!/usr/bin/env bash\nprintf "chown %s\\n" "$*" >> "$CLEW_TEST_EVENTS"\n', { mode: 0o700 });
+
   const events = join(root, "events");
-  async function run(script, fail = "") {
+  async function run(script, fail = "", extraEnv = {}) {
     await writeFile(events, "");
     const result = spawnSync(bash, ["--noprofile", "--norc", "-c", 'export PATH="$CLEW_TEST_BIN:$PATH"; bash "$1" "$2"', "test", `deploy/${script}.sh`, ...(script === "release" ? [digest] : [])], {
-      cwd: root, encoding: "utf8", env: { ...process.env, CLEW_TEST_BIN: bin.replaceAll("\\", "/").replace(/^([A-Z]):/i, (_, drive) => `/${drive.toLowerCase()}`), CLEW_TEST_EVENTS: events.replaceAll("\\", "/"),
-        CLEW_BACKUP_PATH: join(root, "backups").replaceAll("\\", "/"), CLEW_TEST_FAIL: fail },
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CLEW_TEST_BIN: toPosixPath(bin),
+        CLEW_TEST_EVENTS: toPosixPath(events),
+        CLEW_BACKUP_PATH: toPosixPath(join(root, "backups")),
+        CLEW_TEST_FAIL: fail,
+        ...extraEnv,
+      },
     });
     return { ...result, events: (await readFile(events, "utf8")).trim().split("\n").filter(Boolean) };
   }
+
+  for (const file of ["maintenance.sh", "backup.sh", "release.sh"]) {
+    const content = await readFile(join(root, "deploy", file), "utf8");
+    assert.equal(/--user\s+0(?:\s|$|:)/.test(content), false, `${file} must never use --user 0`);
+  }
+
   const success = await run("release");
   assert.equal(success.status, 0, success.stderr);
   assert.equal(success.events.filter(line => line.startsWith("stop ")).length, 1);
+  const runLine = success.events.find(line => line.includes(" run "));
+  assert.ok(runLine && runLine.includes("--user 1000:1000") && runLine.includes("scripts/website-backup.mjs backup /data /backups"));
   assert.ok(success.events.findIndex(line => line.startsWith("stop ")) < success.events.findIndex(line => line.includes(" run ")));
   assert.ok(success.events.findIndex(line => line.includes(" run ")) < success.events.findIndex(line => line.includes(" up ")));
   assert.equal(success.events.some(line => line.includes(" start ")), false);
+
   const backupFailure = await run("release", "backup");
   assert.equal(backupFailure.status, 1);
   assert.equal(backupFailure.events.some(line => line.includes(" up ")), false);
   assert.ok(backupFailure.events.at(-1).endsWith("start app"));
+
   const releaseFailure = await run("release", "release");
   assert.equal(releaseFailure.status, 1);
   assert.equal(releaseFailure.events.some(line => line.includes(" start ")), false, "never reopen migrated data with the old image");
-  const backup = await run("backup");
+
+  const backup = await run("backup", "", { CLEW_TEST_UID: "0" });
   assert.equal(backup.status, 0, backup.stderr);
-  assert.ok(backup.events.at(-1).endsWith("start app"));
+  assert.equal(backup.events.some(line => line.startsWith("stop ") || line.includes(" start ")), false, "hourly backup must not stop or restart app");
+  assert.ok(backup.events.some(line => line.startsWith("chown -R 1000:1000 ")), "root runner must normalize backup dir ownership to 1000:1000");
+  const onlineRunLine = backup.events.find(line => line.includes(" run "));
+  assert.ok(onlineRunLine && onlineRunLine.includes("--user 1000:1000") && onlineRunLine.includes("scripts/website-backup.mjs online-backup /data /backups"));
+
   const locked = await run("release", "locked");
   assert.equal(locked.status, 1);
   assert.deepEqual(locked.events, []);
+  const backupLocked = await run("backup", "locked");
+  assert.equal(backupLocked.status, 1);
+  assert.deepEqual(backupLocked.events, []);
+});
+
+test("diagnose.sh is strictly read-only, summarizes system & backup state, and redacts secrets from logs", { skip: !existsSync(bash) }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-diagnose-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(resolve("deploy"), join(root, "deploy"), { recursive: true });
+  const diagnoseScript = await readFile(join(root, "deploy", "diagnose.sh"), "utf8");
+  for (const forbidden of [/\bdocker\s+(?:stop|start|restart|rm|kill)\b/, /\bchown\b/, /\brm\s+-rf\b/, /\bwebsite-backup\.mjs\b/]) {
+    assert.equal(forbidden.test(diagnoseScript), false, `diagnose.sh must stay read-only (${forbidden})`);
+  }
+
+  const dataDir = join(root, "data");
+  const backupDir = join(root, "backups");
+  await mkdir(dataDir);
+  await mkdir(backupDir);
+  await writeFile(join(dataDir, "backup-status.json"), JSON.stringify({ mode: "online", ok: true, databaseCount: 3 }));
+  await writeFile(join(backupDir, "last-success.json"), JSON.stringify({ name: "snap-1", mode: "online" }));
+  await writeFile(join(root, ".env.production"), `CLEW_DATA_PATH=${toPosixPath(dataDir)}\nCLEW_BACKUP_PATH=${toPosixPath(backupDir)}\nCLEW_WEBSITE_SECRET=super-secret-never-print\n`);
+
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "docker"), `#!/usr/bin/env bash
+if [[ "$*" == *" ps "* ]]; then
+  if [[ "$*" == *"-q app"* ]]; then echo cid-app;
+  elif [[ "$*" == *"-q caddy"* ]]; then echo cid-caddy;
+  else echo "NAME STATUS"; fi
+elif [[ "$1" == "inspect" ]]; then
+  echo "Status=running ExitCode=0 OOMKilled=false RestartCount=1 StartedAt=2026-12-04T00:00:00Z Health=healthy"
+elif [[ "$*" == *" logs "* ]]; then
+  echo "Authorization: Bearer my-secret-jwt-token"
+  echo "Failed upstream header Bearer another-secret-bearer"
+  echo "Cookie: clew.session_token=secret-cookie-value"
+  echo "Upstream key error sk-1234567890abcdef12345678"
+fi
+`, { mode: 0o700 });
+  await writeFile(join(bin, "free"), '#!/usr/bin/env bash\necho "Mem: 1950 900 400"\n', { mode: 0o700 });
+  await writeFile(join(bin, "df"), '#!/usr/bin/env bash\necho "/dev/vda1 40G 8G 32G 20% /"\n', { mode: 0o700 });
+  await writeFile(join(bin, "dmesg"), '#!/usr/bin/env bash\necho "[123] Out of memory: Killed process 999 (node)"\n', { mode: 0o700 });
+
+  const result = spawnSync(bash, ["--noprofile", "--norc", "-c", 'export PATH="$CLEW_TEST_BIN:$PATH"; bash deploy/diagnose.sh'], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, CLEW_TEST_BIN: toPosixPath(bin) },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /OOMKilled=false/);
+  assert.match(result.stdout, /"databaseCount":3/);
+  assert.match(result.stdout, /"name":"snap-1"/);
+  assert.match(result.stdout, /Killed process 999/);
+  assert.match(result.stdout, /Authorization: \[REDACTED\]/);
+  assert.match(result.stdout, /Bearer \[REDACTED\]/);
+  assert.match(result.stdout, /Cookie: \[REDACTED\]/);
+  assert.match(result.stdout, /\[REDACTED_KEY\]/);
+  assert.equal(result.stdout.includes("super-secret-never-print"), false);
+  assert.equal(result.stdout.includes("my-secret-jwt-token"), false);
+  assert.equal(result.stdout.includes("another-secret-bearer"), false);
+  assert.equal(result.stdout.includes("secret-cookie-value"), false);
+  assert.equal(result.stdout.includes("sk-1234567890abcdef12345678"), false);
 });
