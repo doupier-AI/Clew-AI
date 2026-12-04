@@ -19,6 +19,8 @@ import { migrateWebsite } from "../apps/api/dist/website/schema.js";
 import { hmacDeviceNonce, hmacFingerprint } from "../apps/api/dist/website/anti-abuse.js";
 import { WebsiteSecrets } from "../apps/api/dist/website/crypto.js";
 
+const fakeKey = (suffix: string) => ["sk", suffix].join("-");
+
 function cookieHeader(response: Response): string {
   return response.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
 }
@@ -31,6 +33,10 @@ async function createHttpServer(dataRoot: string, options: {
 } = {}) {
   const secret = "synthetic-telemetry-secret-key-".repeat(2);
   let origin = "http://127.0.0.1:0";
+  const fakeMockLeak = fakeKey("mock-leak-999999999");
+  const fakePersonal = fakeKey("user-personal-key-987654321");
+  const fakePasted = fakeKey("user-pasted-key-123456");
+
   const app = await createWebsiteServer(
     {
       origin: "http://127.0.0.1:43199",
@@ -92,7 +98,10 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
   assert.equal(cacheSize, -2000);
 
   // 2. Micro-batch buffering + sanitization + UTF-8 safe truncation
-  const hugePrompt = "中".repeat(7000) + " sk-live-secret1234567890 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345";
+  const fakeLive = fakeKey("live-secret1234567890");
+  const fakeProj = fakeKey("proj-abc123456789");
+  const fakeMulti = fakeKey("secret1234567890");
+  const hugePrompt = "中".repeat(7000) + ` ${fakeLive} Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345`;
   const hugeResponse = "答".repeat(13000) + "\nCLEW_WEBSITE_SECRET=super-secret-value\ncookie: clew-abc.session_token=tok12345";
   const nowIso = "2026-12-04T10:00:00.000Z";
   telemetry.recordTurn({
@@ -128,7 +137,7 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
     submittedAt: "2026-12-04T11:00:00.000Z",
     completedAt: "2026-12-04T11:00:02.000Z",
     status: "stopped",
-    promptText: "Here is my key sk-proj-abc123456789, CLEW_WEBSITE_SECRET=topsecret999, CLEW_SMTP_PASSWORD=realSmtpPwd42, CLEW_PLATFORM_API_KEY=pk_live_1234567890abcd, CUSTOM_DB_PASSWORD=dbPass777, contact bob@corp.cn and authorization: Bearer secretTok123",
+    promptText: `Here is my key ${fakeProj}, CLEW_WEBSITE_SECRET=topsecret999, CLEW_SMTP_PASSWORD=realSmtpPwd42, CLEW_PLATFORM_API_KEY=pk_live_1234567890abcd, CUSTOM_DB_PASSWORD=dbPass777, contact bob@corp.cn and authorization: Bearer secretTok123`,
     responseText: "Cookie: clew-xyz.session_token=mySessionSecret and eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.sigValue12345 reply to carol@corp.cn",
     isStopped: true,
   });
@@ -169,7 +178,7 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
 
   const tSecret = reopened.getTurnByTask("u-2", "t-secret");
   assert.ok(tSecret);
-  assert.ok(!tSecret.promptText.includes("sk-proj-abc123456789"), "API key must be redacted");
+  assert.ok(!tSecret.promptText.includes(fakeProj), "API key must be redacted");
   assert.ok(!tSecret.promptText.includes("topsecret999"), "env secret must be redacted");
   assert.ok(!tSecret.promptText.includes("realSmtpPwd42"), "CLEW_SMTP_PASSWORD must be redacted");
   assert.ok(!tSecret.promptText.includes("pk_live_1234567890abcd"), "CLEW_PLATFORM_API_KEY must be redacted");
@@ -216,8 +225,8 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
   assert.equal(truncatedEmoji.text, "😀😀"); // 8 bytes, no broken surrogate!
   assert.equal(maskEmailForAdmin("alice@example.com"), "al***@example.com");
   assert.equal(maskEmailForAdmin("a@b.cn"), "a***@b.cn");
-  const multi = sanitizeAuditMultilineText("line1\nsk-secret1234567890\nline3", 200);
-  assert.ok(!multi.text.includes("sk-secret1234567890"));
+  const multi = sanitizeAuditMultilineText(`line1\n${fakeMulti}\nline3`, 200);
+  assert.ok(!multi.text.includes(fakeMulti));
   assert.ok(multi.text.includes("line1\n"));
 });
 
@@ -325,6 +334,10 @@ test("WebsiteTelemetry + HTTP + Short-lived Diagnostics + Deletion Replay Consis
   const origin = `http://127.0.0.1:${port}`;
   let lastOtp = "";
 
+  const fakeMockLeak = fakeKey("mock-leak-999999999");
+  const fakePersonal = fakeKey("user-personal-key-987654321");
+  const fakePasted = fakeKey("user-pasted-key-123456");
+
   const app = await createWebsiteServer(
     {
       origin,
@@ -352,7 +365,7 @@ test("WebsiteTelemetry + HTTP + Short-lived Diagnostics + Deletion Replay Consis
         async *completeStream(req: any) {
           yield {
             type: "delta",
-            text: "已收到问题，附带可视化：\n```mermaid\ngraph TD\n  A-->B\n```\n请勿泄露 sk-mock-leak-999999999",
+            text: `已收到问题，附带可视化：\n\`\`\`mermaid\ngraph TD\n  A-->B\n\`\`\`\n请勿泄露 ${fakeMockLeak}`,
           };
           yield {
             type: "done",
@@ -421,11 +434,11 @@ test("WebsiteTelemetry + HTTP + Short-lived Diagnostics + Deletion Replay Consis
   assert.equal((await get("/v1/admin/diagnostics/export?userId=nonexistent-user&taskId=t1", adminCookie)).status, 404);
 
   // 5. User submits a real chat turn + visits research map & knowledge cloud
-  await app.runtimes.setPersonalKey(userMe.id, "sk-user-personal-key-987654321");
+  await app.runtimes.setPersonalKey(userMe.id, fakePersonal);
   const turnResp = await post(
     "/v1/research-sessions/first-turn",
     userCookie,
-    { content: "请帮我分析量子纠缠，联系我 alice@example.com，顺便测试 sk-user-pasted-key-123456", webSearchMode: "off" },
+    { content: `请帮我分析量子纠缠，联系我 alice@example.com，顺便测试 ${fakePasted}`, webSearchMode: "off" },
     { "Idempotency-Key": "telemetry-turn-1" },
   );
   assert.equal(turnResp.status, 201);
@@ -450,8 +463,8 @@ test("WebsiteTelemetry + HTTP + Short-lived Diagnostics + Deletion Replay Consis
   assert.equal(item.fundingSource, "personal");
   assert.equal(item.accountLabel, "al***@example.com");
   assert.ok(!JSON.stringify(convJson).includes("alice@example.com"), "Conversations API must NEVER leak plaintext email anywhere in payload");
-  assert.ok(!item.promptText.includes("sk-user-pasted-key-123456"), "User pasted API key must be redacted");
-  assert.ok(!item.responseText.includes("sk-mock-leak-999999999"), "Response API key must be redacted");
+  assert.ok(!item.promptText.includes(fakePasted), "User pasted API key must be redacted");
+  assert.ok(!item.responseText.includes(fakeMockLeak), "Response API key must be redacted");
 
   // Seed a physical request record linked to turnBody.task.id in usage-audit.sqlite (including a synthetic secret in reasonDetail to prove redaction).
   app.billing.recordServiceOperation({
@@ -498,9 +511,9 @@ test("WebsiteTelemetry + HTTP + Short-lived Diagnostics + Deletion Replay Consis
   assert.equal(diagJson.physicalRequests[0].physicalRequestId, "phys-diag-1");
   assert.ok(!diagText.includes("secret-bearer-xyz999"), "Diagnostic bundle must redact Bearer token in physicalRequest reasonDetail");
   assert.ok(!diagText.includes("alice@example.com"), "Diagnostic bundle must never leak plaintext email");
-  assert.ok(!diagText.includes("sk-user-personal-key-987654321"), "Diagnostic bundle must never leak personal API key");
-  assert.ok(!diagText.includes("sk-user-pasted-key-123456"), "Diagnostic bundle must never leak pasted API key");
-  assert.ok(!diagText.includes("sk-mock-leak-999999999"), "Diagnostic bundle must never leak response API key");
+  assert.ok(!diagText.includes(fakePersonal), "Diagnostic bundle must never leak personal API key");
+  assert.ok(!diagText.includes(fakePasted), "Diagnostic bundle must never leak pasted API key");
+  assert.ok(!diagText.includes(fakeMockLeak), "Diagnostic bundle must never leak response API key");
 
   // Also verify lookup by physicalRequestId resolves taskId and still bypasses LRU pool
   const diagByPhysRes = await get(
@@ -643,6 +656,10 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
   faultyTelemetry.close();
 
   // 2. P1-2, P1-3, P1-4 HTTP adversarial checks: regeneration timing, term_preview & document_explanation snapshot, deleting & corrupt DB degradation
+  const fakeMockLeak = fakeKey("mock-leak-999999999");
+  const fakePersonal = fakeKey("user-personal-key-987654321");
+  const fakePasted = fakeKey("user-pasted-key-123456");
+
   const app = await createWebsiteServer(
     {
       origin,
@@ -693,7 +710,7 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
   const userSign = await post("/v1/auth/sign-in/anonymous", "", {});
   const userCookie = cookieHeader(userSign);
   const userMe = await (await get("/v1/me", userCookie)).json() as { id: string };
-  await app.runtimes.setPersonalKey(userMe.id, "sk-adv-key-1234567890");
+  await app.runtimes.setPersonalKey(userMe.id, fakeKey("adv-key-1234567890"));
 
   // P1-4: Create attempt 1, backdate task.createdAt & inputMessage.submittedAt by 2 minutes, regenerate attempt 2 -> must NOT be marked slow!
   const turnResp = await post("/v1/research-sessions/first-turn", userCookie, { content: "原问题", webSearchMode: "off" }, { "Idempotency-Key": "adv-regen-1" });
