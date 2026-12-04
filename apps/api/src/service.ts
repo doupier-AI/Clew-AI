@@ -223,9 +223,13 @@ export class CaptureService {
   readonly projects: ResearchProjectService;
 
   private tokenUsageExternalSource?: TokenUsageExternalSource;
+  private onProviderProfilesChanged?: () => void;
   setTokenUsageExternalSource(source: TokenUsageExternalSource | undefined): void {
     this.tokenUsageExternalSource = source;
     this.tokenUsage.setExternalSource(source);
+  }
+  setProviderProfilesChangedListener(listener: (() => void) | undefined): void {
+    this.onProviderProfilesChanged = listener;
   }
 
   constructor(
@@ -241,6 +245,7 @@ export class CaptureService {
       }
       this.purposeGatewaysStale = true;
       await this.rebuildDefaultGateway();
+      this.onProviderProfilesChanged?.();
     }, { storage: options.subscriptionStorage, manualCallback: Boolean(options.subscriptionStorage), fetchImpl: options.subscriptionFetch });
     this.codexSubscription = new CodexSubscriptionConnection(options.subscriptionStorage ?? {
       load: async channel => { const raw = this.store.getSetting(`subscription:${channel}`); return raw ? JSON.parse(raw) : undefined; },
@@ -251,6 +256,7 @@ export class CaptureService {
       }
       this.purposeGatewaysStale = true;
       await this.rebuildDefaultGateway();
+      this.onProviderProfilesChanged?.();
     }, options.subscriptionFetch);
     this.chatRunRecords = new ChatRunRecordsService(this.store);
     this.tokenUsage = new TokenUsageService(this.store);
@@ -1450,6 +1456,7 @@ export class CaptureService {
       updatedAt: now,
     };
     await this.store.saveProviderProfile(profile);
+    this.onProviderProfilesChanged?.();
     return profile;
   }
 
@@ -1459,6 +1466,7 @@ export class CaptureService {
     if (deleted) {
       this.purposeGatewaysStale = true;
       await this.rebuildDefaultGateway();
+      this.onProviderProfilesChanged?.();
     }
     return deleted;
   }
@@ -1521,6 +1529,7 @@ export class CaptureService {
     }
     await this.rebuildDefaultGateway();
     await this.refreshPurposeGateways();
+    this.onProviderProfilesChanged?.();
   }
 
   /** 读取按用途的模型分配（chat / auxiliary / translation）。 */

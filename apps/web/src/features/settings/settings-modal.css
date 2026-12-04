@@ -1513,6 +1513,51 @@
   color: var(--ink);
 }
 
+.admin-metrics-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.admin-metrics-box {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.admin-status-explain {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.admin-inline-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@media (max-width: 960px) {
+  .admin-metrics-split {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ── Visualization Settings Inline Feature Guide ───────────────────── */
 
 .viz-settings-guide {

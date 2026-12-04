@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 7);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 8);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 7);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 8);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -356,6 +356,34 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       assert.equal(billing.view("alice").reservedCny, 0);
       assert.equal(billing.globalAvailable(), beforeGlobalAvail, "estimated abort must not inflate globalSpentMicroCny");
       assert.equal(billing.overview().estimatedSettledCny, 0.6);
+
+      // Verify v7 -> v8 upgrade adds has_personal_provider + indexed physical request columns and backfills historical rows.
+      db.exec(`
+        DROP INDEX IF EXISTS website_calls_user_created;
+        DROP INDEX IF EXISTS website_physical_requests_created_idx;
+        DROP INDEX IF EXISTS website_physical_requests_user_idx;
+        DROP INDEX IF EXISTS website_physical_requests_task_idx;
+        DROP INDEX IF EXISTS website_physical_requests_cost_idx;
+        DROP INDEX IF EXISTS website_physical_requests_status_idx;
+        DELETE FROM website_migrations WHERE version >= 8;
+        UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
+      `);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 8);
+      const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
+      assert.ok(accountCols.includes("has_personal_provider"));
+      const replayedBilling = new WebsiteBilling(db, accounts);
+      try {
+        const backfilled = db.prepare(
+          "SELECT user_id, task_id, status, purpose, input_tokens FROM website_physical_requests WHERE id = 'req-by-task'",
+        ).get() as { user_id: string; task_id: string; status: string; input_tokens: number };
+        assert.equal(backfilled.user_id, "alice");
+        assert.equal(backfilled.task_id, "task-alice-1");
+        assert.equal(backfilled.status, "completed");
+        assert.equal(backfilled.input_tokens, 100);
+      } finally {
+        replayedBilling.close();
+      }
     } finally {
       billing.close();
     }

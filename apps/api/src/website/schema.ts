@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 7;
+export const WEBSITE_SCHEMA_VERSION = 8;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -57,6 +57,50 @@ export function migrateWebsite(database: DatabaseSync): void {
         database.exec("ALTER TABLE website_calls ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 0");
       }
       database.exec("INSERT INTO website_migrations VALUES (7,datetime('now'))");
+    }
+    if (version < 8) {
+      const accountCols = database.prepare("PRAGMA table_info(website_accounts)").all() as { name: string }[];
+      if (!accountCols.some(column => column.name === "has_personal_provider")) {
+        database.exec("ALTER TABLE website_accounts ADD COLUMN has_personal_provider INTEGER NOT NULL DEFAULT 0");
+      }
+      database.exec("CREATE INDEX IF NOT EXISTS website_calls_user_created ON website_calls(user_id, created_at)");
+      const physicalCols = new Set(
+        (database.prepare("PRAGMA table_info(website_physical_requests)").all() as { name: string }[]).map(col => col.name),
+      );
+      const physicalAdditions: Array<[string, string]> = [
+        ["instance_id", "TEXT"],
+        ["user_id", "TEXT"],
+        ["task_id", "TEXT"],
+        ["model", "TEXT"],
+        ["test_run_id", "TEXT"],
+        ["created_at", "TEXT"],
+        ["completed_at", "TEXT"],
+        ["first_byte_at", "TEXT"],
+        ["status", "TEXT"],
+        ["reason_code", "TEXT"],
+        ["purpose", "TEXT"],
+        ["funding_source", "TEXT"],
+        ["record_kind", "TEXT"],
+        ["input_tokens", "INTEGER"],
+        ["cache_hit_tokens", "INTEGER"],
+        ["cache_write_tokens", "INTEGER"],
+        ["output_tokens", "INTEGER"],
+        ["supplier_micro_cny", "INTEGER"],
+        ["user_charged_micro_cny", "INTEGER"],
+      ];
+      for (const [col, type] of physicalAdditions) {
+        if (!physicalCols.has(col)) {
+          database.exec(`ALTER TABLE website_physical_requests ADD COLUMN ${col} ${type}`);
+        }
+      }
+      database.exec(`
+        CREATE INDEX IF NOT EXISTS website_physical_requests_created_idx ON website_physical_requests(created_at);
+        CREATE INDEX IF NOT EXISTS website_physical_requests_user_idx ON website_physical_requests(user_id, created_at);
+        CREATE INDEX IF NOT EXISTS website_physical_requests_task_idx ON website_physical_requests(user_id, task_id);
+        CREATE INDEX IF NOT EXISTS website_physical_requests_cost_idx ON website_physical_requests(funding_source, test_run_id, record_kind, created_at);
+        CREATE INDEX IF NOT EXISTS website_physical_requests_status_idx ON website_physical_requests(status, created_at);
+        INSERT INTO website_migrations VALUES (8,datetime('now'));
+      `);
     }
     database.exec("COMMIT");
   } catch (error) { database.exec("ROLLBACK"); throw error; }

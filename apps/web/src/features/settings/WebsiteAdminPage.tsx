@@ -13,6 +13,67 @@ interface DailyTrendPoint {
   userChargedCny: number;
 }
 
+interface CostMetricsReport {
+  days: 1 | 7 | 30;
+  source: "platform" | "personal" | "all";
+  from: string;
+  to: string;
+  summary: {
+    requests: number;
+    completedRequests: number;
+    totalSpendCny: number;
+    totalUserChargedCny: number;
+    inputTokens: number;
+    cacheHitTokens: number;
+    cacheMissTokens: number;
+    cacheWriteTokens: number;
+    outputTokens: number;
+    weightedCacheHitRate: number;
+    estimatedCacheSavingsCny: number;
+  };
+  byPurpose: Array<{
+    purpose: string;
+    requests: number;
+    inputTokens: number;
+    cacheHitTokens: number;
+    cacheMissTokens: number;
+    cacheWriteTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    spendCny: number;
+    estimatedSavingsCny: number;
+  }>;
+  byModel: Array<{
+    model: string;
+    requests: number;
+    inputTokens: number;
+    cacheHitTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    spendCny: number;
+  }>;
+  daily: Array<{
+    date: string;
+    requests: number;
+    spendCny: number;
+    userChargedCny: number;
+    inputTokens: number;
+    cacheHitTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+  }>;
+  topAccounts: Array<{
+    userId: string;
+    email: string | null;
+    requests: number;
+    inputTokens: number;
+    cacheHitTokens: number;
+    outputTokens: number;
+    spendCny: number;
+    userChargedCny: number;
+  }>;
+}
+
 interface AdminData {
   configured: boolean;
   model?: string;
@@ -26,6 +87,7 @@ interface AdminData {
   };
   availableCny: number;
   spentCny?: number;
+  estimatedSettledCny?: number;
   dailyTrend?: DailyTrendPoint[];
   accountSummary?: { total: number; active: number; disabled: number };
   unknown: UnknownBillingCall[];
@@ -36,6 +98,11 @@ interface AdminUserRow {
   email: string | null;
   status: string;
   role: string;
+  createdAt?: string;
+  lastActiveAt?: string | null;
+  requestCount?: number;
+  accountType?: "guest" | "email";
+  hasPersonalProvider?: boolean;
   wallet?: {
     grantedCny: number;
     spentCny: number;
@@ -58,11 +125,63 @@ const TREND_RANGE_OPTIONS = [
   { value: "30", label: "近 30 天" },
 ] as const;
 
+const COST_DAYS_OPTIONS = [
+  { value: "1", label: "近 1 天" },
+  { value: "7", label: "近 7 天" },
+  { value: "30", label: "近 30 天" },
+] as const;
+
+const COST_SOURCE_OPTIONS = [
+  { value: "platform", label: "仅平台免费额度" },
+  { value: "personal", label: "仅个人 Key / 订阅" },
+  { value: "all", label: "全部来源" },
+] as const;
+
 const ACCOUNT_FILTER_OPTIONS = [
   { value: "all", label: "全部" },
   { value: "active", label: "正常" },
   { value: "disabled", label: "已停用" },
 ] as const;
+
+const ACCOUNT_ACTIVITY_OPTIONS = [
+  { value: "all", label: "全部活跃度" },
+  { value: "active_only", label: "隐藏 0 调用" },
+  { value: "zero_only", label: "仅 0 调用僵尸号" },
+] as const;
+
+const ACCOUNT_TYPE_OPTIONS = [
+  { value: "all", label: "全部类型" },
+  { value: "email", label: "仅邮箱" },
+  { value: "guest", label: "仅访客" },
+] as const;
+
+const PURPOSE_LABELS: Record<string, string> = {
+  direct_chat: "直接对话",
+  research_chat: "研究问答",
+  term_preview: "划词解释",
+  document_explanation: "文档解释",
+  document_translation: "文档翻译",
+  node_naming: "节点命名",
+  session_title: "标题生成",
+  term_marker: "术语提取",
+  knowledge_cloud: "知识云图",
+  memory_summary: "记忆提炼",
+  external_search: "外部检索",
+  connection_test: "连通测试",
+};
+
+const formatDateShort = (iso?: string | null) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+};
 
 const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
 
@@ -86,14 +205,19 @@ export function WebsiteAdminPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // Tab 1: 趋势天数切换
+  // Tab 1: 趋势天数切换 & 成本/缓存看板
   const [trendRange, setTrendRange] = useState<"7" | "30">("7");
+  const [costDays, setCostDays] = useState<"1" | "7" | "30">("7");
+  const [costSource, setCostSource] = useState<"platform" | "personal" | "all">("platform");
+  const [costMetrics, setCostMetrics] = useState<CostMetricsReport>();
   // Tab 3: 从概览 KPI 快捷跳转至「待核对」筛选
   const [usageInitialMode, setUsageInitialMode] = useState<"all" | "pending">("all");
   // Tab 4: 账号搜索与筛选 + 游标分页
   const [accountQuery, setAccountQuery] = useState("");
   const [debouncedAccountQuery, setDebouncedAccountQuery] = useState("");
   const [accountFilter, setAccountFilter] = useState<"all" | "active" | "disabled">("all");
+  const [accountActivity, setAccountActivity] = useState<"all" | "active_only" | "zero_only">("all");
+  const [accountTypeFilter, setAccountTypeFilter] = useState<"all" | "email" | "guest">("all");
   const [accountsTotal, setAccountsTotal] = useState<number>();
   const [accountsNextCursor, setAccountsNextCursor] = useState<string | null>(null);
   const [accountsHasMore, setAccountsHasMore] = useState(false);
@@ -119,6 +243,8 @@ export function WebsiteAdminPage() {
     const seq = ++accountsSeqRef.current;
     const params = new URLSearchParams({ paginated: "1", limit: "50" });
     if (accountFilter !== "all") params.set("status", accountFilter);
+    if (accountActivity !== "all") params.set("activity", accountActivity);
+    if (accountTypeFilter !== "all") params.set("accountType", accountTypeFilter);
     if (debouncedAccountQuery) params.set("query", debouncedAccountQuery);
     if (options.cursor) params.set("cursor", options.cursor);
     if (options.append) setAccountsLoadingMore(true);
@@ -147,7 +273,7 @@ export function WebsiteAdminPage() {
         setAccountsLoadingMore(false);
       }
     }
-  }, [isAdmin, accountFilter, debouncedAccountQuery]);
+  }, [isAdmin, accountFilter, accountActivity, accountTypeFilter, debouncedAccountQuery]);
 
   const refreshBilling = useCallback(async () => {
     if (!isAdmin) return;
@@ -159,15 +285,29 @@ export function WebsiteAdminPage() {
     }
   }, [isAdmin]);
 
+  const refreshCostMetrics = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const report = await websiteApi<CostMetricsReport>(`/v1/admin/metrics/cost?days=${costDays}&source=${costSource}`);
+      setCostMetrics(report);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取成本与缓存指标失败。");
+    }
+  }, [isAdmin, costDays, costSource]);
+
   const refresh = useCallback(async () => {
     if (!isAdmin) return;
     setError("");
-    await Promise.all([refreshBilling(), loadAccounts({ append: false })]);
-  }, [isAdmin, refreshBilling, loadAccounts]);
+    await Promise.all([refreshBilling(), refreshCostMetrics(), loadAccounts({ append: false })]);
+  }, [isAdmin, refreshBilling, refreshCostMetrics, loadAccounts]);
 
   useEffect(() => {
     if (isAdmin) void refreshBilling();
   }, [isAdmin, refreshBilling]);
+
+  useEffect(() => {
+    if (isAdmin) void refreshCostMetrics();
+  }, [isAdmin, refreshCostMetrics]);
 
   useEffect(() => {
     if (isAdmin) void loadAccounts({ append: false });
@@ -198,10 +338,14 @@ export function WebsiteAdminPage() {
     return users.filter((u) => {
       if (accountFilter === "active" && u.status !== "active") return false;
       if (accountFilter === "disabled" && u.status === "active") return false;
+      if (accountActivity === "active_only" && (u.requestCount ?? 0) <= 0) return false;
+      if (accountActivity === "zero_only" && (u.requestCount ?? 0) > 0) return false;
+      if (accountTypeFilter === "email" && u.accountType !== "email") return false;
+      if (accountTypeFilter === "guest" && u.accountType !== "guest") return false;
       if (!q) return true;
       return `${u.email ?? ""} ${u.userId}`.toLowerCase().includes(q);
     });
-  }, [users, accountFilter, accountQuery]);
+  }, [users, accountFilter, accountActivity, accountTypeFilter, accountQuery]);
 
   if (!isAdmin) {
     return <Navigate to="/" replace />;
@@ -336,12 +480,219 @@ export function WebsiteAdminPage() {
                   onClick={() => selectTab("accounts")}
                 >
                   <span className="admin-kpi-card__label">网站账号</span>
-                  <span className="admin-kpi-card__value">{users.length}</span>
+                  <span className="admin-kpi-card__value">{data.accountSummary?.total ?? accountsTotal ?? users.length}</span>
                   <span className="admin-kpi-card__sub">
                     正常 {activeCount} · 已停用 {disabledCount}
                   </span>
                 </button>
               </div>
+
+              {/* 成本与缓存命中率看板 */}
+              <section className="settings-card" aria-label="成本与缓存命中率看板">
+                <div className="settings-card__head">
+                  <div>
+                    <h2 className="settings-card__title">成本与缓存命中率看板</h2>
+                    <p className="settings-card__desc">
+                      默认只统计正式平台流量（自动剔除测试探测与文档解析），追踪各调用用途的 Prompt Cache 命中率与节省金额。
+                    </p>
+                  </div>
+                  <div className="settings-row__inline" style={{ flexWrap: "wrap", gap: "8px" }}>
+                    <SegmentedControl
+                      value={costDays}
+                      options={COST_DAYS_OPTIONS}
+                      ariaLabel="成本统计天数"
+                      onChange={setCostDays}
+                    />
+                    <SegmentedControl
+                      value={costSource}
+                      options={COST_SOURCE_OPTIONS}
+                      ariaLabel="成本资金来源"
+                      onChange={setCostSource}
+                    />
+                  </div>
+                </div>
+
+                {costMetrics ? (
+                  <>
+                    <div className="admin-kpi-grid">
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">区间供应商支出</span>
+                        <span className="admin-kpi-card__value">¥{amount(costMetrics.summary.totalSpendCny)}</span>
+                        <span className="admin-kpi-card__sub">
+                          用户实际扣减 ¥{amount(costMetrics.summary.totalUserChargedCny)}
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">加权缓存命中率</span>
+                        <span className="admin-kpi-card__value">
+                          {(costMetrics.summary.weightedCacheHitRate * 100).toFixed(1)}%
+                        </span>
+                        <span className="admin-kpi-card__sub">
+                          预估缓存节省 ¥{amount(costMetrics.summary.estimatedCacheSavingsCny)}
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">总输入 Token</span>
+                        <span className="admin-kpi-card__value">{costMetrics.summary.inputTokens.toLocaleString()}</span>
+                        <span className="admin-kpi-card__sub">
+                          命中 {costMetrics.summary.cacheHitTokens.toLocaleString()} · 未命中 {costMetrics.summary.cacheMissTokens.toLocaleString()}
+                          {costMetrics.summary.cacheWriteTokens > 0 ? ` · 写入 ${costMetrics.summary.cacheWriteTokens.toLocaleString()}` : ""}
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">总输出 Token</span>
+                        <span className="admin-kpi-card__value">{costMetrics.summary.outputTokens.toLocaleString()}</span>
+                        <span className="admin-kpi-card__sub">
+                          有效完成 {costMetrics.summary.completedRequests} / {costMetrics.summary.requests} 次请求
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="admin-metrics-split">
+                      <div className="admin-metrics-box">
+                        <h3 className="admin-model-fieldset__title">按调用用途（purpose）拆解</h3>
+                        <div className="admin-table-wrap">
+                          <table className="admin-table">
+                            <thead>
+                              <tr>
+                                <th>用途</th>
+                                <th>次数</th>
+                                <th>输入 / 命中</th>
+                                <th>命中率</th>
+                                <th>支出</th>
+                                <th>节省</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {costMetrics.byPurpose.length === 0 ? (
+                                <tr><td colSpan={6}>区间内暂无请求记录。</td></tr>
+                              ) : (
+                                costMetrics.byPurpose.map((item) => (
+                                  <tr key={item.purpose}>
+                                    <td>{PURPOSE_LABELS[item.purpose] ?? item.purpose}</td>
+                                    <td>{item.requests}</td>
+                                    <td>{item.inputTokens.toLocaleString()} / {item.cacheHitTokens.toLocaleString()}</td>
+                                    <td>{(item.cacheHitRate * 100).toFixed(1)}%</td>
+                                    <td>¥{amount(item.spendCny)}</td>
+                                    <td>¥{amount(item.estimatedSavingsCny)}</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      <div className="admin-metrics-box">
+                        <h3 className="admin-model-fieldset__title">按模型拆解</h3>
+                        <div className="admin-table-wrap">
+                          <table className="admin-table">
+                            <thead>
+                              <tr>
+                                <th>模型</th>
+                                <th>次数</th>
+                                <th>输入 / 输出</th>
+                                <th>命中率</th>
+                                <th>支出</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {costMetrics.byModel.length === 0 ? (
+                                <tr><td colSpan={5}>区间内暂无模型消费记录。</td></tr>
+                              ) : (
+                                costMetrics.byModel.map((item) => (
+                                  <tr key={item.model}>
+                                    <td style={{ fontFamily: "var(--font-mono)" }}>{item.model}</td>
+                                    <td>{item.requests}</td>
+                                    <td>{item.inputTokens.toLocaleString()} / {item.outputTokens.toLocaleString()}</td>
+                                    <td>{(item.cacheHitRate * 100).toFixed(1)}%</td>
+                                    <td>¥{amount(item.spendCny)}</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="admin-metrics-split">
+                      <div className="admin-metrics-box">
+                        <h3 className="admin-model-fieldset__title">每日缓存命中率趋势</h3>
+                        <div className="admin-table-wrap">
+                          <table className="admin-table">
+                            <thead>
+                              <tr>
+                                <th>日期</th>
+                                <th>调用次</th>
+                                <th>输入 Token</th>
+                                <th>命中率</th>
+                                <th>支出</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {costMetrics.daily.filter((d) => d.requests > 0).length === 0 ? (
+                                <tr><td colSpan={5}>区间内暂无活跃消耗日。</td></tr>
+                              ) : (
+                                costMetrics.daily
+                                  .filter((d) => d.requests > 0)
+                                  .slice()
+                                  .reverse()
+                                  .map((day) => (
+                                    <tr key={day.date}>
+                                      <td style={{ fontFamily: "var(--font-mono)" }}>{day.date}</td>
+                                      <td>{day.requests}</td>
+                                      <td>{day.inputTokens.toLocaleString()}</td>
+                                      <td>{(day.cacheHitRate * 100).toFixed(1)}%</td>
+                                      <td>¥{amount(day.spendCny)}</td>
+                                    </tr>
+                                  ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      <div className="admin-metrics-box">
+                        <h3 className="admin-model-fieldset__title">Top 消耗账号榜</h3>
+                        <div className="admin-table-wrap">
+                          <table className="admin-table">
+                            <thead>
+                              <tr>
+                                <th>账号</th>
+                                <th>调用次</th>
+                                <th>输入 / 输出</th>
+                                <th>支出</th>
+                                <th>用户扣减</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {costMetrics.topAccounts.length === 0 ? (
+                                <tr><td colSpan={5}>区间内暂无账号消费记录。</td></tr>
+                              ) : (
+                                costMetrics.topAccounts.map((acc) => (
+                                  <tr key={acc.userId}>
+                                    <td>
+                                      <div>{acc.email ?? `访客 ${acc.userId.slice(0, 12)}`}</div>
+                                      <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>{acc.userId}</div>
+                                    </td>
+                                    <td>{acc.requests}</td>
+                                    <td>{acc.inputTokens.toLocaleString()} / {acc.outputTokens.toLocaleString()}</td>
+                                    <td>¥{amount(acc.spendCny)}</td>
+                                    <td>¥{amount(acc.userChargedCny)}</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <p className="settings-note">正在汇总成本与缓存指标…</p>
+                )}
+              </section>
 
               {/* 每日消耗趋势 */}
               <section className="settings-card" aria-label="平台消耗趋势">
@@ -545,6 +896,18 @@ export function WebsiteAdminPage() {
                 ariaLabel="账号状态筛选"
                 onChange={setAccountFilter}
               />
+              <SegmentedControl
+                value={accountActivity}
+                options={ACCOUNT_ACTIVITY_OPTIONS}
+                ariaLabel="账号活跃度筛选"
+                onChange={setAccountActivity}
+              />
+              <SegmentedControl
+                value={accountTypeFilter}
+                options={ACCOUNT_TYPE_OPTIONS}
+                ariaLabel="账号类型筛选"
+                onChange={setAccountTypeFilter}
+              />
               <div className="settings-search-box" style={{ minWidth: "240px", flex: "0 1 320px" }}>
                 <Icon name="search" size={14} className="settings-search-box__icon" />
                 <input
@@ -563,7 +926,10 @@ export function WebsiteAdminPage() {
                 <thead>
                   <tr>
                     <th>账号</th>
-                    <th>角色</th>
+                    <th>类型</th>
+                    <th>角色 / 个人 Key</th>
+                    <th>创建 / 最近活跃</th>
+                    <th>调用次</th>
                     <th>状态</th>
                     <th>免费额度（已用 / 赠送 / 剩余）</th>
                     <th>操作</th>
@@ -572,7 +938,7 @@ export function WebsiteAdminPage() {
                 <tbody>
                   {filteredUsers.length === 0 ? (
                     <tr>
-                      <td colSpan={5}>暂无符合条件的账号记录。</td>
+                      <td colSpan={8}>暂无符合条件的账号记录。</td>
                     </tr>
                   ) : (
                     filteredUsers.map((user) => (
@@ -581,7 +947,24 @@ export function WebsiteAdminPage() {
                           <div>{user.email ?? `访客 ${user.userId.slice(0, 12)}`}</div>
                           <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>{user.userId}</div>
                         </td>
-                        <td>{user.role === "admin" ? "管理员" : "普通用户"}</td>
+                        <td>
+                          <StatusBadge tone={user.accountType === "email" ? "accent" : "neutral"}>
+                            {user.accountType === "email" ? "邮箱" : "访客"}
+                          </StatusBadge>
+                        </td>
+                        <td>
+                          <div>{user.role === "admin" ? "管理员" : "普通用户"}</div>
+                          <div className="settings-note">
+                            {user.hasPersonalProvider ? "已配个人 Key" : "未配个人 Key"}
+                          </div>
+                        </td>
+                        <td>
+                          <div>创建 {formatDateShort(user.createdAt)}</div>
+                          <div className="settings-note">
+                            活跃 {user.lastActiveAt ? formatDateShort(user.lastActiveAt) : "暂无调用"}
+                          </div>
+                        </td>
+                        <td>{user.requestCount ?? 0}</td>
                         <td>
                           <StatusBadge tone={user.status === "active" ? "success" : "danger"} dot>
                             {user.status === "active" ? "正常" : "已停用"}

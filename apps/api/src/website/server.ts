@@ -83,6 +83,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     startupRuntimes = runtimes;
     const deletions = new WebsiteDeletions(join(config.dataRoot, "privacy"), accounts, runtimes);
     await deletions.recover();
+    await runtimes.backfillHasPersonalProviderOnce();
     if (options.autoRunTasks !== false) await runtimes.recoverPendingAccounts({ concurrency: options.recoveryConcurrency });
     const staticWeb = config.webRoot
       ? createStaticWebHandler(config.webRoot, onboardingMediaOrigin ? { onboardingMediaOrigin } : undefined)
@@ -198,7 +199,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (url.pathname === "/v1/admin/accounts") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           if (request.method === "GET") {
-            const hasPaginationOrFilter = ["limit", "cursor", "status", "query", "paginated"].some((key) => url.searchParams.has(key));
+            const hasPaginationOrFilter = ["limit", "cursor", "status", "query", "activity", "accountType", "paginated"].some((key) => url.searchParams.has(key));
             let limit = hasPaginationOrFilter ? 50 : 200;
             if (url.searchParams.has("limit")) {
               const rawLimit = url.searchParams.get("limit")!;
@@ -212,13 +213,34 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
               if (rawStatus !== "active" && rawStatus !== "disabled") throw new WebsiteError(400, "invalid_request", "status 参数无效。");
               status = rawStatus;
             }
+            const rawActivity = url.searchParams.get("activity")?.trim();
+            let activity: "all" | "active_only" | "zero_only" | undefined;
+            if (rawActivity) {
+              if (rawActivity !== "all" && rawActivity !== "active_only" && rawActivity !== "zero_only") {
+                throw new WebsiteError(400, "invalid_request", "activity 参数无效。");
+              }
+              activity = rawActivity;
+            }
+            const rawAccountType = url.searchParams.get("accountType")?.trim();
+            let accountType: "all" | "guest" | "email" | undefined;
+            if (rawAccountType) {
+              if (rawAccountType !== "all" && rawAccountType !== "guest" && rawAccountType !== "email") {
+                throw new WebsiteError(400, "invalid_request", "accountType 参数无效。");
+              }
+              accountType = rawAccountType;
+            }
             const cursor = url.searchParams.get("cursor")?.trim() || undefined;
             const query = url.searchParams.get("query")?.trim() || undefined;
-            const page = accounts.listPage({ limit, cursor, status, query });
-            const items = page.accounts.map(({ dataKey: _dataKey, ...item }) => ({
-              ...item,
-              wallet: billing.view(item.userId),
-            }));
+            const page = accounts.listPage({
+              limit,
+              cursor,
+              status,
+              query,
+              activity,
+              accountType,
+              platformAvailable: billing.config().enabled && billing.globalAvailable() > 0,
+            });
+            const items = page.accounts.map(({ dataKey: _dataKey, ...item }) => item);
             response.setHeader("X-Total-Count", String(page.total));
             if (page.nextCursor) response.setHeader("X-Next-Cursor", page.nextCursor);
             return json(response, 200, hasPaginationOrFilter
@@ -320,7 +342,13 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         }
         if (url.pathname === "/v1/admin/usage" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          const filters = Object.fromEntries(["instanceId", "userId", "taskId", "model", "testRunId"].flatMap(key => url.searchParams.has(key) ? [[key, url.searchParams.get(key)!]] : []));
+          const filterKeys = ["instanceId", "userId", "taskId", "model", "testRunId", "from", "to", "status", "purpose", "fundingSource"] as const;
+          const filters = Object.fromEntries(
+            filterKeys.flatMap((key) => {
+              const val = url.searchParams.get(key)?.trim();
+              return val ? [[key, val]] : [];
+            }),
+          );
           let limit = 100;
           if (url.searchParams.has("limit")) {
             const rawLimit = url.searchParams.get("limit")!;
@@ -330,10 +358,33 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           const cursor = url.searchParams.get("cursor")?.trim() || undefined;
           const page = billing.requestsPage(filters, { limit, cursor });
-          const rows = (page.requests as Array<Record<string, any>>).map((row) => {
+          const rawRows = page.requests as Array<Record<string, any>>;
+          const userIds = [...new Set(rawRows.map((row) => (typeof row.userId === "string" ? row.userId : "")).filter(Boolean))];
+          const emailByUserId = new Map<string, string>();
+          if (userIds.length > 0) {
+            const placeholders = userIds.map(() => "?").join(", ");
+            const emailRows = database.prepare(
+              `SELECT id, email FROM "user" WHERE emailVerified != 0 AND id IN (${placeholders})`,
+            ).all(...userIds) as Array<{ id: string; email: string }>;
+            for (const er of emailRows) emailByUserId.set(er.id, er.email);
+          }
+          const rows = rawRows.map((row) => {
             const frozen = row.price as FrozenPrice | undefined;
             const breakdown = row.usage && frozen?.prices ? explainUsagePricing(row.usage, frozen.prices) : undefined;
-            return breakdown ? { ...row, pricingBreakdown: breakdown } : row;
+            const startMs = typeof row.createdAt === "string" ? Date.parse(row.createdAt) : Number.NaN;
+            const endMs = typeof row.completedAt === "string" ? Date.parse(row.completedAt) : Number.NaN;
+            const latencyMs = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
+            const inputTokens = typeof row.usage?.inputTokens === "number" ? row.usage.inputTokens : 0;
+            const cacheHitTokens = typeof row.usage?.inputCacheHitTokens === "number" ? row.usage.inputCacheHitTokens : 0;
+            const cacheHitRate = inputTokens > 0 ? cacheHitTokens / inputTokens : null;
+            const accountEmail = typeof row.userId === "string" ? (emailByUserId.get(row.userId) ?? null) : null;
+            return {
+              ...row,
+              accountEmail,
+              latencyMs,
+              cacheHitRate,
+              ...(breakdown ? { pricingBreakdown: breakdown } : {}),
+            };
           });
           return json(response, 200, {
             requests: rows,
@@ -341,6 +392,17 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             nextCursor: page.nextCursor,
             hasMore: page.hasMore,
           });
+        }
+        if (url.pathname === "/v1/admin/metrics/cost" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let days = 7;
+          if (url.searchParams.has("days")) {
+            const rawDays = url.searchParams.get("days")!;
+            if (!/^\d+$/.test(rawDays)) throw new WebsiteError(400, "invalid_request", "days 仅支持 1、7 或 30。");
+            days = Number(rawDays);
+          }
+          const source = url.searchParams.get("source")?.trim() || "platform";
+          return json(response, 200, billing.costMetrics({ days, source }));
         }
         if (url.pathname === "/v1/account/provider") {
           const runtime = await runtimes.get(account.userId);

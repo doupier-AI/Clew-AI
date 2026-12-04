@@ -478,3 +478,105 @@ test("billing.reconcile quick resolutions (settle_estimated & release_zero) rele
     assert.throws(() => billing.reconcile("u-zero", { eventId: "ev-zero", evidence: "other", resolution: "settle_estimated" }), /标识/);
   } finally { billing.close(); db.close(); }
 });
+
+test("UsageAudit upgrades legacy table, backfills indexed columns, filters without json_extract, and costMetrics excludes tests & parser ops", async () => {
+  const root = await mkdtemp(join(tmpdir(), "clew-usage-audit-v8-"));
+  try {
+    const auditPath = join(root, "usage-audit.sqlite");
+    const legacyDb = new DatabaseSync(auditPath);
+    legacyDb.exec(`
+      CREATE TABLE usage_events(event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE usage_requests(request_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, instance_id TEXT NOT NULL, environment TEXT NOT NULL, user_id TEXT NOT NULL, task_id TEXT, model TEXT NOT NULL, test_run_id TEXT, payload TEXT NOT NULL);
+    `);
+    const nowIso = new Date().toISOString();
+    const frozen = freezePrice({ providerId: "deepseek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat" }, { input: "2", cachedInput: "0.2", output: "8", search: "0", currency: "CNY" }, nowIso);
+    const legacyPayload = {
+      physicalRequestId: "req-legacy-1",
+      instanceId: "inst-1",
+      environment: "production",
+      userId: "alice",
+      requestedModel: "deepseek-chat",
+      fundingSource: "platform",
+      purpose: "research_chat",
+      status: "completed",
+      createdAt: nowIso,
+      completedAt: nowIso,
+      usage: { inputTokens: 1_000_000, inputCacheHitTokens: 800_000, outputTokens: 100_000 },
+      price: frozen,
+      supplierUsageAmount: { cny: "1.36" },
+      userSettlementAmount: { cny: "1.36" },
+      userChargedCny: 1.36,
+    };
+    legacyDb.prepare("INSERT INTO usage_requests VALUES (?,?,?,?,?,?,?,?,?)")
+      .run("req-legacy-1", "ev-1", "inst-1", "production", "alice", null, "deepseek-chat", null, JSON.stringify(legacyPayload));
+    legacyDb.close();
+
+    const db = new DatabaseSync(":memory:");
+    db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT); INSERT INTO "user" VALUES (\'alice\',\'alice@example.com\');');
+    const accounts = new WebsiteAccounts(db);
+    accounts.ensure({ id: "alice", email: "alice@example.com", emailVerified: true });
+    const billing = new WebsiteBilling(db, accounts, { auditPath, instanceId: "inst-1" });
+    try {
+      billing.configure({ enabled: true, trialCny: 10, totalBudgetCny: 50 });
+      billing.ensureWallet("alice");
+
+      // Add a MinerU parser record (must be excluded from costMetrics) and a test_run_id probe (also excluded).
+      billing.recordServiceOperation({
+        physicalRequestId: "mineru-op-1",
+        userId: "alice",
+        requestedModel: "mineru",
+        recordKind: "parser_operation",
+        fundingSource: "infrastructure",
+        status: "completed",
+        createdAt: nowIso,
+        completedAt: nowIso,
+        supplierUsageAmount: { cny: "0.5" },
+      });
+      const probeAudit = new UsageAudit(auditPath);
+      probeAudit.collect({
+        id: "ev-probe",
+        request_id: "probe-1",
+        payload: JSON.stringify({
+          physicalRequestId: "probe-1",
+          instanceId: "inst-1",
+          environment: "production",
+          userId: "alice",
+          requestedModel: "deepseek-chat",
+          testRunId: "canary-1",
+          fundingSource: "platform",
+          purpose: "research_chat",
+          status: "completed",
+          createdAt: nowIso,
+          completedAt: nowIso,
+          usage: { inputTokens: 500_000, inputCacheHitTokens: 0, outputTokens: 10_000 },
+          supplierUsageAmount: { cny: "1.0" },
+        }),
+      });
+      probeAudit.close();
+
+      // Indexed date/status/purpose filtering works on backfilled + new rows.
+      const today = nowIso.slice(0, 10);
+      const filtered = billing.requestsPage({ from: today, to: today, status: "completed", purpose: "research_chat", fundingSource: "platform" });
+      assert.equal(filtered.total, 2);
+
+      // costMetrics(platform) includes only real platform LLM call (req-legacy-1), excluding probe-1 & mineru-op-1.
+      const report = billing.costMetrics({ days: 7, source: "platform" });
+      assert.equal(report.summary.requests, 1);
+      assert.equal(report.summary.inputTokens, 1_000_000);
+      assert.equal(report.summary.cacheHitTokens, 800_000);
+      assert.equal(report.summary.cacheMissTokens, 200_000);
+      assert.equal(report.summary.weightedCacheHitRate, 0.8);
+      assert.ok(Math.abs(report.summary.totalSpendCny - 1.36) < 1e-6);
+      assert.ok(Math.abs(report.summary.estimatedCacheSavingsCny - 1.44) < 1e-6);
+      assert.equal(report.byPurpose.length, 1);
+      assert.equal(report.byPurpose[0]!.purpose, "research_chat");
+      assert.equal(report.topAccounts[0]!.userId, "alice");
+      assert.equal(report.topAccounts[0]!.email, "alice@example.com");
+    } finally {
+      billing.close();
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

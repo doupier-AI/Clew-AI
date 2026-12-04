@@ -1693,3 +1693,126 @@ test("CLEW_ICP_NUMBER and CLEW_PSB_RECORD omit blank values, reject control char
     psbRecord: "京公网安备 11010502000001号",
   });
 });
+
+test("admin /v1/admin/accounts exposes single-JOIN metadata & filters, /v1/admin/usage returns latency/cacheHitRate, and /v1/admin/metrics/cost aggregates live spend", async (t) => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+
+  const admin = await h.login("admin@example.com");
+  const emailUser = await h.login("paying@example.com");
+  const zeroGuest = await h.guest();
+
+  // Set personal provider key on emailUser via /v1/account/provider to verify hasPersonalProvider sync.
+  const putKey = await h.request("/v1/account/provider", emailUser.cookie, "PUT", {
+    apiKey: "sk-personal-test-key-123",
+  });
+  assert.equal(putKey.status, 200);
+
+  // Record a platform call for emailUser with frozen pricing + cache hits.
+  const callId = randomUUID();
+  const createdAt = new Date(Date.now() - 2500).toISOString();
+  const completedAt = new Date().toISOString();
+  const priceRes = await h.request("/v1/admin/model-prices/deepseek?model=deepseek-flash", admin.cookie);
+  assert.equal(priceRes.status, 200);
+  const pricePayload = await priceRes.json();
+  const frozen = {
+    id: "price-test-1",
+    providerId: "deepseek",
+    baseUrl: "https://api.deepseek.com",
+    model: "deepseek-flash",
+    capturedAt: createdAt,
+    period: "fixed" as const,
+    prices: pricePayload,
+  };
+  h.billing.configure({ enabled: true, trialCny: 2, totalBudgetCny: 20 });
+  h.billing.ensureWallet(emailUser.user.id);
+  h.billing.startPhysical(emailUser.user.id, {
+    connectionId: "website-platform",
+    connectionVersion: 1,
+    providerId: "deepseek",
+    authorizationChannel: "api_key",
+    fundingSource: "platform",
+    price: frozen,
+    supplierPrice: frozen,
+  }, {
+    physicalRequestId: callId,
+    requestedModel: "deepseek-flash",
+    endpoint: "https://api.deepseek.com/chat/completions",
+    createdAt,
+    status: "started",
+    purpose: "research_chat",
+    outputTokenEstimate: 100,
+  }, 10_000);
+  h.billing.updatePhysical({
+    physicalRequestId: callId,
+    requestedModel: "deepseek-flash",
+    endpoint: "https://api.deepseek.com/chat/completions",
+    createdAt,
+    completedAt,
+    status: "completed",
+    purpose: "research_chat",
+    usageFinal: true,
+    outputTokenEstimate: 100,
+    usage: { inputTokens: 10_000, inputCacheHitTokens: 6_000, outputTokens: 200 },
+  }, { original: "0.02", currency: "CNY", cny: "0.02", roundingCny: "0", microCny: 20_000 }, { original: "0.02", currency: "CNY", cny: "0.02", roundingCny: "0", microCny: 20_000 });
+
+  // Verify /v1/admin/accounts returns enriched metadata and activity/accountType filters.
+  const activeOnlyRes = await h.request("/v1/admin/accounts?activity=active_only", admin.cookie);
+  assert.equal(activeOnlyRes.status, 200);
+  const activeOnlyBody = await activeOnlyRes.json() as {
+    accounts: Array<{ userId: string; requestCount: number; accountType: string; hasPersonalProvider: boolean; createdAt: string; lastActiveAt: string | null }>;
+    total: number;
+  };
+  assert.equal(activeOnlyBody.total, 1);
+  assert.equal(activeOnlyBody.accounts[0]!.userId, emailUser.user.id);
+  assert.equal(activeOnlyBody.accounts[0]!.requestCount, 1);
+  assert.equal(activeOnlyBody.accounts[0]!.accountType, "email");
+  assert.equal(activeOnlyBody.accounts[0]!.hasPersonalProvider, true);
+  assert.ok(activeOnlyBody.accounts[0]!.createdAt);
+  assert.ok(activeOnlyBody.accounts[0]!.lastActiveAt);
+
+  const guestRes = await h.request("/v1/admin/accounts?accountType=guest", admin.cookie);
+  assert.equal(guestRes.status, 200);
+  const guestBody = await guestRes.json() as { accounts: Array<{ userId: string; accountType: string; requestCount: number }>; total: number };
+  assert.equal(guestBody.total, 1);
+  assert.equal(guestBody.accounts[0]!.userId, zeroGuest.user.id);
+  assert.equal(guestBody.accounts[0]!.accountType, "guest");
+  assert.equal(guestBody.accounts[0]!.requestCount, 0);
+
+  // Verify /v1/admin/usage filtering & pricingBreakdown field contract (unitPrice / subtotalCny).
+  const usageRes = await h.request(`/v1/admin/usage?purpose=research_chat&status=completed&fundingSource=platform`, admin.cookie);
+  assert.equal(usageRes.status, 200);
+  const usageBody = await usageRes.json() as {
+    requests: Array<{
+      physicalRequestId: string;
+      accountEmail: string | null;
+      latencyMs: number | null;
+      cacheHitRate: number | null;
+      pricingBreakdown?: { lines: Array<{ unitPrice?: string; subtotalCny?: string }> };
+    }>;
+    total: number;
+  };
+  assert.equal(usageBody.total, 1);
+  const row = usageBody.requests[0]!;
+  assert.equal(row.physicalRequestId, callId);
+  assert.equal(row.accountEmail, "paying@example.com");
+  assert.ok(typeof row.latencyMs === "number" && row.latencyMs >= 0);
+  assert.ok(Math.abs((row.cacheHitRate ?? 0) - 0.6) < 1e-6);
+  assert.ok(row.pricingBreakdown?.lines.length);
+  assert.ok(typeof row.pricingBreakdown!.lines[0]!.unitPrice === "string");
+  assert.ok(typeof row.pricingBreakdown!.lines[0]!.subtotalCny === "string");
+
+  // Verify /v1/admin/metrics/cost endpoint + 403 non-admin guard + 400 validation.
+  assert.equal((await h.request("/v1/admin/metrics/cost?days=7", emailUser.cookie)).status, 403);
+  assert.equal((await h.request("/v1/admin/metrics/cost?days=14", admin.cookie)).status, 400);
+  const metricsRes = await h.request("/v1/admin/metrics/cost?days=7&source=platform", admin.cookie);
+  assert.equal(metricsRes.status, 200);
+  const metrics = await metricsRes.json() as {
+    summary: { requests: number; weightedCacheHitRate: number; totalSpendCny: number };
+    topAccounts: Array<{ userId: string; email: string | null }>;
+  };
+  assert.equal(metrics.summary.requests, 1);
+  assert.ok(Math.abs(metrics.summary.weightedCacheHitRate - 0.6) < 1e-6);
+  assert.equal(metrics.summary.totalSpendCny, 0.02);
+  assert.equal(metrics.topAccounts[0]!.email, "paying@example.com");
+});

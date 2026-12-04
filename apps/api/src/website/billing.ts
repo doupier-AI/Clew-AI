@@ -3,7 +3,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderHttpError, resolveModelBudgetLimits, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
 import { WebsiteAccounts, WebsiteError } from "./accounts.js";
 import { amountFromMicroCny, billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
-import { UsageAudit } from "./usage-audit.js";
+import {
+  UsageAudit,
+  buildUsageWhereClause,
+  computeCostMetricsFromTable,
+  extractIndexedUsageColumns,
+  type CostMetricsReport,
+  type UsageAuditFilters,
+} from "./usage-audit.js";
 export type { WebsitePrices } from "./pricing.js";
 
 export const MONEY_SCALE = 1_000_000;
@@ -81,6 +88,7 @@ export class WebsiteBilling {
       const record = JSON.parse(row.payload);
       if (record.status === "started") this.record({ ...record, status: "unknown", reasonCode: record.reasonCode ?? "process_restarted_mid_flight", completedAt: new Date().toISOString() });
     }
+    this.backfillPhysicalRequestColumns();
     this.flushAudit();
   }
   config(): WebsiteBillingConfig {
@@ -431,10 +439,83 @@ export class WebsiteBilling {
     const row = this.database.prepare("SELECT payload FROM website_physical_requests WHERE id=?").get(id) as { payload: string } | undefined;
     return row ? JSON.parse(row.payload) : undefined;
   }
+  private backfillPhysicalRequestColumns(): void {
+    const unindexed = this.database.prepare(
+      "SELECT id, payload FROM website_physical_requests WHERE created_at IS NULL AND status IS NULL",
+    ).all() as Array<{ id: string; payload: string }>;
+    if (unindexed.length === 0) return;
+    this.transaction(() => {
+      const update = this.database.prepare(`
+        UPDATE website_physical_requests SET
+          instance_id=?, user_id=?, task_id=?, model=?, test_run_id=?,
+          created_at=?, completed_at=?, first_byte_at=?, status=?, reason_code=?, purpose=?, funding_source=?, record_kind=?,
+          input_tokens=?, cache_hit_tokens=?, cache_write_tokens=?, output_tokens=?, supplier_micro_cny=?, user_charged_micro_cny=?
+        WHERE id=?
+      `);
+      for (const row of unindexed) {
+        const parsed = JSON.parse(row.payload) as Record<string, any>;
+        const idx = extractIndexedUsageColumns(parsed);
+        update.run(
+          typeof parsed.instanceId === "string" ? parsed.instanceId : null,
+          typeof parsed.userId === "string" ? parsed.userId : null,
+          typeof parsed.workflowRunId === "string" ? parsed.workflowRunId : null,
+          typeof parsed.requestedModel === "string" ? parsed.requestedModel : null,
+          typeof parsed.testRunId === "string" ? parsed.testRunId : null,
+          idx.createdAt, idx.completedAt, idx.firstByteAt, idx.status, idx.reasonCode, idx.purpose, idx.fundingSource, idx.recordKind,
+          idx.inputTokens, idx.cacheHitTokens, idx.cacheWriteTokens, idx.outputTokens, idx.supplierMicroCny, idx.userChargedMicroCny,
+          row.id,
+        );
+      }
+    });
+  }
   private record(record: any): void {
-    const payload = JSON.stringify({ instanceId: this.instanceId, environment: this.options.environment ?? process.env.NODE_ENV ?? "development", testRunId: this.options.testRunId, ...record,
-      revision: (this.metadata(record.physicalRequestId)?.revision ?? 0) + 1 });
-    this.database.prepare("INSERT INTO website_physical_requests VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload").run(record.physicalRequestId, payload);
+    const merged = {
+      instanceId: this.instanceId,
+      environment: this.options.environment ?? process.env.NODE_ENV ?? "development",
+      testRunId: this.options.testRunId,
+      ...record,
+      revision: (this.metadata(record.physicalRequestId)?.revision ?? 0) + 1,
+    };
+    const payload = JSON.stringify(merged);
+    const idx = extractIndexedUsageColumns(merged);
+    this.database.prepare(`
+      INSERT INTO website_physical_requests(
+        id, payload, instance_id, user_id, task_id, model, test_run_id,
+        created_at, completed_at, first_byte_at, status, reason_code, purpose, funding_source, record_kind,
+        input_tokens, cache_hit_tokens, cache_write_tokens, output_tokens, supplier_micro_cny, user_charged_micro_cny
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        payload=excluded.payload,
+        instance_id=excluded.instance_id,
+        user_id=excluded.user_id,
+        task_id=excluded.task_id,
+        model=excluded.model,
+        test_run_id=excluded.test_run_id,
+        created_at=excluded.created_at,
+        completed_at=excluded.completed_at,
+        first_byte_at=excluded.first_byte_at,
+        status=excluded.status,
+        reason_code=excluded.reason_code,
+        purpose=excluded.purpose,
+        funding_source=excluded.funding_source,
+        record_kind=excluded.record_kind,
+        input_tokens=excluded.input_tokens,
+        cache_hit_tokens=excluded.cache_hit_tokens,
+        cache_write_tokens=excluded.cache_write_tokens,
+        output_tokens=excluded.output_tokens,
+        supplier_micro_cny=excluded.supplier_micro_cny,
+        user_charged_micro_cny=excluded.user_charged_micro_cny
+    `).run(
+      record.physicalRequestId,
+      payload,
+      typeof merged.instanceId === "string" ? merged.instanceId : null,
+      typeof merged.userId === "string" ? merged.userId : null,
+      typeof merged.workflowRunId === "string" ? merged.workflowRunId : null,
+      typeof merged.requestedModel === "string" ? merged.requestedModel : null,
+      typeof merged.testRunId === "string" ? merged.testRunId : null,
+      idx.createdAt, idx.completedAt, idx.firstByteAt, idx.status, idx.reasonCode, idx.purpose, idx.fundingSource, idx.recordKind,
+      idx.inputTokens, idx.cacheHitTokens, idx.cacheWriteTokens, idx.outputTokens, idx.supplierMicroCny, idx.userChargedMicroCny,
+    );
     this.database.prepare("INSERT INTO website_usage_outbox(id,request_id,payload) VALUES (?,?,?)").run(randomUUID(), record.physicalRequestId, payload);
   }
   /** Parser/infrastructure records share the outbox but do not invent token-priced wallet charges. */
@@ -452,10 +533,11 @@ export class WebsiteBilling {
       return true;
     } catch { return false; } // The original event stays durable for the next attempt.
   }
-  requests(filters: Parameters<UsageAudit["list"]>[0] = {}): unknown[] {
+  requests(filters: UsageAuditFilters = {}): unknown[] {
     if (this.audit) { this.flushAudit(); return this.audit.list(filters); }
-    return (this.database.prepare("SELECT payload FROM website_physical_requests ORDER BY rowid DESC").all() as { payload: string }[]).map(row => JSON.parse(row.payload))
-      .filter(row => Object.entries(filters).every(([key, value]) => value === undefined || row[key === "taskId" ? "workflowRunId" : key] === value));
+    const { whereSql, params } = buildUsageWhereClause(filters);
+    return (this.database.prepare(`SELECT payload FROM website_physical_requests ${whereSql} ORDER BY rowid DESC`).all(...params) as { payload: string }[])
+      .map(row => JSON.parse(row.payload));
   }
   requestsByRefs(userId: string, refs: { workflowRunIds: readonly string[]; physicalRequestIds: readonly string[] }): unknown[] {
     if (this.audit) {
@@ -478,20 +560,20 @@ export class WebsiteBilling {
       const chunk = reqIds.slice(start, start + 500);
       const placeholders = chunk.map(() => "?").join(", ");
       collect(this.database.prepare(
-        `SELECT rowid AS row_id, id, payload FROM website_physical_requests WHERE id IN (${placeholders})`,
-      ).all(...chunk) as Array<{ row_id: number; id: string; payload: string }>);
+        `SELECT rowid AS row_id, id, payload FROM website_physical_requests WHERE user_id = ? AND id IN (${placeholders})`,
+      ).all(userId, ...chunk) as Array<{ row_id: number; id: string; payload: string }>);
     }
     for (let start = 0; start < runIds.length; start += 500) {
       const chunk = runIds.slice(start, start + 500);
       const placeholders = chunk.map(() => "?").join(", ");
       collect(this.database.prepare(
-        `SELECT rowid AS row_id, id, payload FROM website_physical_requests WHERE json_extract(payload, '$.userId') = ? AND json_extract(payload, '$.workflowRunId') IN (${placeholders})`,
+        `SELECT rowid AS row_id, id, payload FROM website_physical_requests WHERE user_id = ? AND task_id IN (${placeholders})`,
       ).all(userId, ...chunk) as Array<{ row_id: number; id: string; payload: string }>);
     }
     return [...byId.values()].sort((a, b) => b.rowId - a.rowId).map((entry) => entry.parsed);
   }
   requestsPage(
-    filters: Parameters<UsageAudit["list"]>[0] = {},
+    filters: UsageAuditFilters = {},
     options: { limit?: number; cursor?: string } = {},
   ): { requests: unknown[]; total: number; nextCursor: string | null; hasMore: boolean } {
     const limit = options.limit ?? 100;
@@ -524,20 +606,10 @@ export class WebsiteBilling {
       };
     }
 
-    const jsonFieldMap = {
-      instanceId: "$.instanceId",
-      userId: "$.userId",
-      taskId: "$.workflowRunId",
-      model: "$.requestedModel",
-      testRunId: "$.testRunId",
-    } as const;
-    const entries = Object.entries(filters).filter(([, value]) => value !== undefined) as Array<[keyof typeof jsonFieldMap, string]>;
-    const where = entries.map(([key]) => `json_extract(payload, '${jsonFieldMap[key]}') = ?`);
-    const params: Array<string | number> = entries.map(([, value]) => value);
-    const filterSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const total = (this.database.prepare(`SELECT COUNT(*) AS n FROM website_physical_requests ${filterSql}`).get(...params) as { n: number }).n;
+    const { whereSql, params, clauses } = buildUsageWhereClause(filters);
+    const total = (this.database.prepare(`SELECT COUNT(*) AS n FROM website_physical_requests ${whereSql}`).get(...params) as { n: number }).n;
 
-    const pageWhere = [...where];
+    const pageWhere = [...clauses];
     const pageParams = [...params];
     if (cursorRowId !== undefined) {
       pageWhere.push("rowid < ?");
@@ -555,6 +627,36 @@ export class WebsiteBilling {
       nextCursor: encodeUsageCursor(lastRowId),
       hasMore,
     };
+  }
+  costMetrics(options: { days?: number; source?: string; now?: Date } = {}): CostMetricsReport {
+    const rawDays = options.days ?? 7;
+    if (rawDays !== 1 && rawDays !== 7 && rawDays !== 30) {
+      throw new WebsiteError(400, "invalid_request", "days 仅支持 1、7 或 30。");
+    }
+    const rawSource = options.source ?? "platform";
+    if (rawSource !== "platform" && rawSource !== "personal" && rawSource !== "all") {
+      throw new WebsiteError(400, "invalid_request", "source 仅支持 platform、personal 或 all。");
+    }
+    const report = this.audit
+      ? (this.flushAudit(), this.audit.costMetrics({ days: rawDays, source: rawSource, now: options.now }))
+      : computeCostMetricsFromTable(this.database, "website_physical_requests", { days: rawDays, source: rawSource, now: options.now });
+    if (report.topAccounts.length > 0) {
+      const userCols = (this.database.prepare('PRAGMA table_info("user")').all() as { name: string }[]).map((c) => c.name);
+      if (userCols.includes("id") && userCols.includes("email")) {
+        const verifiedClause = userCols.includes("emailVerified") ? "emailVerified != 0 AND " : "";
+        const ids = report.topAccounts.map((item) => item.userId);
+        const placeholders = ids.map(() => "?").join(", ");
+        const rows = this.database.prepare(
+          `SELECT id, email FROM "user" WHERE ${verifiedClause}id IN (${placeholders})`,
+        ).all(...ids) as Array<{ id: string; email: string }>;
+        const emailById = new Map(rows.map((row) => [row.id, row.email]));
+        report.topAccounts = report.topAccounts.map((item) => ({
+          ...item,
+          email: emailById.get(item.userId) ?? null,
+        }));
+      }
+    }
+    return report;
   }
   close(): void { this.flushAudit(); this.audit?.close(); }
   reconcile(id: string, input: {

@@ -282,6 +282,9 @@ export class WebsiteRuntimes {
         listPhysicalRequestsByRefs: (refs) => this.billing.requestsByRefs(account.userId, refs) as import("../token-usage.js").WebsitePhysicalUsageRecord[],
         getQuota: () => this.billing.view(account.userId),
       });
+      service.setProviderProfilesChangedListener(() => {
+        this.syncHasPersonalProvider(account.userId, store);
+      });
       await this.syncConnections(runtime);
       if (!this.connections.get("website-platform")) {
         const profile = store.getProviderProfile("website-platform");
@@ -294,6 +297,7 @@ export class WebsiteRuntimes {
           configurationVersion: personal.configurationVersion + 1, updatedAt: new Date().toISOString() });
       }
       await service.restoreModelGateway();
+      this.syncHasPersonalProvider(account.userId, store);
       this.accounts.requireActive(account.userId);
       if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
       service.resumeBackgroundTasks();
@@ -356,7 +360,42 @@ export class WebsiteRuntimes {
     await runtime.store.saveSetting("ai_configured", "true");
     await runtime.store.saveSetting("ai_consent", "true");
     await runtime.service.restoreModelGateway();
+    this.syncHasPersonalProvider(userId, runtime.store);
     });
+  }
+  private syncHasPersonalProvider(userId: string, store: SqliteStore): void {
+    const hasPersonal = store.listProviderProfiles().some(
+      (profile) => profile.managedBy !== "platform" && !this.connections.get(profile.id) && profile.credentialConfigured === true,
+    );
+    this.accounts.setHasPersonalProvider(userId, hasPersonal);
+  }
+  async backfillHasPersonalProviderOnce(): Promise<void> {
+    const markerKey = "backfilled_has_personal_provider_v1";
+    const existing = this.accounts.database.prepare("SELECT value FROM website_settings WHERE key = ?").get(markerKey) as { value: string } | undefined;
+    if (existing) return;
+    for (const account of this.accounts.list()) {
+      const dbPath = defaultDataPaths(this.directory(account)).database;
+      if (!(await access(dbPath).then(() => true, () => false))) continue;
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_profiles'").get();
+        if (!table) continue;
+        const rows = db.prepare("SELECT record_json FROM provider_profiles").all() as Array<{ record_json: string }>;
+        const hasPersonal = rows.some((row) => {
+          try {
+            const parsed = JSON.parse(row.record_json) as { id?: unknown; managedBy?: unknown; credentialConfigured?: unknown };
+            const id = typeof parsed.id === "string" ? parsed.id : "";
+            return parsed.managedBy !== "platform" && !this.connections.get(id) && parsed.credentialConfigured === true;
+          } catch {
+            return false;
+          }
+        });
+        if (hasPersonal) this.accounts.setHasPersonalProvider(account.userId, true);
+      } finally {
+        db.close();
+      }
+    }
+    this.accounts.database.prepare("INSERT OR IGNORE INTO website_settings VALUES (?, '1')").run(markerKey);
   }
   async hasPendingRecoveryWork(account: WebsiteAccount): Promise<boolean> {
     const dbPath = defaultDataPaths(this.directory(account)).database;

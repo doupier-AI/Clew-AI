@@ -9,6 +9,29 @@ export class WebsiteError extends Error {
 
 export interface WebsiteAccountListItem extends WebsiteAccount {
   email: string | null;
+  createdAt: string;
+  lastActiveAt: string | null;
+  requestCount: number;
+  accountType: "guest" | "email";
+  hasPersonalProvider: boolean;
+  wallet?: {
+    grantedCny: number;
+    spentCny: number;
+    reservedCny: number;
+    availableCny: number;
+    reconciliationPending: boolean;
+    platformAvailable: boolean;
+  };
+}
+
+export interface WebsiteAccountListOptions {
+  limit?: number;
+  cursor?: string;
+  status?: "active" | "disabled";
+  query?: string;
+  activity?: "all" | "active_only" | "zero_only";
+  accountType?: "all" | "guest" | "email";
+  platformAvailable?: boolean;
 }
 
 export interface WebsiteAccountPage {
@@ -62,13 +85,22 @@ export class WebsiteAccounts {
   list(): Array<WebsiteAccount & { email: string | null }> {
     return this.database.prepare('SELECT a.user_id AS userId, a.data_key AS dataKey, a.role, a.status, CASE WHEN u.emailVerified THEN u.email ELSE NULL END AS email FROM website_accounts a JOIN "user" u ON u.id = a.user_id ORDER BY a.created_at DESC, a.user_id DESC').all() as unknown as Array<WebsiteAccount & { email: string | null }>;
   }
-  listPage(options: { limit?: number; cursor?: string; status?: "active" | "disabled"; query?: string } = {}): WebsiteAccountPage {
+  setHasPersonalProvider(userId: string, hasPersonal: boolean): void {
+    this.database.prepare("UPDATE website_accounts SET has_personal_provider = ? WHERE user_id = ?").run(hasPersonal ? 1 : 0, userId);
+  }
+  listPage(options: WebsiteAccountListOptions = {}): WebsiteAccountPage {
     const limit = options.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 200 之间。");
     }
     if (options.status !== undefined && options.status !== "active" && options.status !== "disabled") {
       throw new WebsiteError(400, "invalid_request", "status 参数无效。");
+    }
+    if (options.activity !== undefined && options.activity !== "all" && options.activity !== "active_only" && options.activity !== "zero_only") {
+      throw new WebsiteError(400, "invalid_request", "activity 参数无效。");
+    }
+    if (options.accountType !== undefined && options.accountType !== "all" && options.accountType !== "guest" && options.accountType !== "email") {
+      throw new WebsiteError(400, "invalid_request", "accountType 参数无效。");
     }
     const cursor = options.cursor ? decodeAccountCursor(options.cursor) : undefined;
     const where: string[] = [];
@@ -77,13 +109,37 @@ export class WebsiteAccounts {
       where.push("a.status = ?");
       params.push(options.status);
     }
+    if (options.activity === "active_only") {
+      where.push("COALESCE(c.request_count, 0) > 0");
+    } else if (options.activity === "zero_only") {
+      where.push("COALESCE(c.request_count, 0) = 0");
+    }
+    if (options.accountType === "email") {
+      where.push("u.emailVerified = 1");
+    } else if (options.accountType === "guest") {
+      where.push("COALESCE(u.emailVerified, 0) = 0");
+    }
     const q = options.query?.trim().toLowerCase();
     if (q) {
       where.push("(INSTR(LOWER(a.user_id), ?) > 0 OR (u.emailVerified = 1 AND INSTR(LOWER(u.email), ?) > 0))");
       params.push(q, q);
     }
+    const callsAggSubquery = `
+      LEFT JOIN (
+        SELECT
+          user_id,
+          COUNT(CASE WHEN is_test = 0 THEN 1 END) AS request_count,
+          MAX(CASE WHEN is_test = 0 THEN created_at END) AS last_active_at,
+          COALESCE(SUM(CASE WHEN source = 'platform' AND state != 'settled' THEN reserved ELSE 0 END), 0) AS hold_micro,
+          COALESCE(SUM(CASE WHEN source = 'platform' AND state = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_count
+        FROM website_calls
+        GROUP BY user_id
+      ) c ON c.user_id = a.user_id
+    `;
     const filterSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const total = (this.database.prepare(`SELECT COUNT(*) AS n FROM website_accounts a JOIN "user" u ON u.id = a.user_id ${filterSql}`).get(...params) as { n: number }).n;
+    const total = (this.database.prepare(
+      `SELECT COUNT(*) AS n FROM website_accounts a JOIN "user" u ON u.id = a.user_id ${callsAggSubquery} ${filterSql}`,
+    ).get(...params) as { n: number }).n;
 
     const pageWhere = [...where];
     const pageParams = [...params];
@@ -92,15 +148,71 @@ export class WebsiteAccounts {
       pageParams.push(cursor.createdAt, cursor.createdAt, cursor.userId);
     }
     const pageSql = pageWhere.length ? `WHERE ${pageWhere.join(" AND ")}` : "";
-    const rows = this.database.prepare(
-      `SELECT a.user_id AS userId, a.data_key AS dataKey, a.role, a.status, a.created_at AS createdAt, CASE WHEN u.emailVerified THEN u.email ELSE NULL END AS email FROM website_accounts a JOIN "user" u ON u.id = a.user_id ${pageSql} ORDER BY a.created_at DESC, a.user_id DESC LIMIT ?`,
-    ).all(...pageParams, limit + 1) as unknown as Array<WebsiteAccountListItem & { createdAt: string }>;
+    const rows = this.database.prepare(`
+      SELECT
+        a.user_id AS userId,
+        a.data_key AS dataKey,
+        a.role,
+        a.status,
+        a.created_at AS createdAt,
+        COALESCE(a.has_personal_provider, 0) AS hasPersonalProvider,
+        CASE WHEN u.emailVerified THEN u.email ELSE NULL END AS email,
+        CASE WHEN u.emailVerified THEN 'email' ELSE 'guest' END AS accountType,
+        COALESCE(c.request_count, 0) AS requestCount,
+        c.last_active_at AS lastActiveAt,
+        COALESCE(w.granted, 0) AS grantedMicro,
+        COALESCE(w.charged, 0) AS chargedMicro,
+        COALESCE(c.hold_micro, 0) AS holdMicro,
+        COALESCE(c.unknown_count, 0) AS unknownCount
+      FROM website_accounts a
+      JOIN "user" u ON u.id = a.user_id
+      LEFT JOIN website_wallets w ON w.user_id = a.user_id
+      ${callsAggSubquery}
+      ${pageSql}
+      ORDER BY a.created_at DESC, a.user_id DESC
+      LIMIT ?
+    `).all(...pageParams, limit + 1) as Array<{
+      userId: string;
+      dataKey: string;
+      role: "user" | "admin";
+      status: "active" | "disabled" | "deleting" | "deleted";
+      createdAt: string;
+      hasPersonalProvider: number;
+      email: string | null;
+      accountType: "guest" | "email";
+      requestCount: number;
+      lastActiveAt: string | null;
+      grantedMicro: number;
+      chargedMicro: number;
+      holdMicro: number;
+      unknownCount: number;
+    }>;
 
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const last = pageRows.at(-1);
     const nextCursor = hasMore && last ? encodeAccountCursor({ v: 1, createdAt: last.createdAt, userId: last.userId }) : null;
-    const accounts = pageRows.map(({ createdAt: _createdAt, ...item }) => item);
+    const platformAvailable = options.platformAvailable ?? false;
+    const accounts: WebsiteAccountListItem[] = pageRows.map((row) => ({
+      userId: row.userId,
+      dataKey: row.dataKey,
+      role: row.role,
+      status: row.status,
+      email: row.email,
+      createdAt: row.createdAt,
+      lastActiveAt: row.lastActiveAt,
+      requestCount: row.requestCount,
+      accountType: row.accountType,
+      hasPersonalProvider: row.hasPersonalProvider === 1,
+      wallet: {
+        grantedCny: row.grantedMicro / 1_000_000,
+        spentCny: row.chargedMicro / 1_000_000,
+        reservedCny: row.holdMicro / 1_000_000,
+        availableCny: Math.max(0, row.grantedMicro - row.chargedMicro - row.holdMicro) / 1_000_000,
+        reconciliationPending: row.unknownCount > 0,
+        platformAvailable,
+      },
+    }));
     return { accounts, total, nextCursor, hasMore };
   }
   disable(userId: string, disabled: boolean): void {

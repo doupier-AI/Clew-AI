@@ -16,9 +16,9 @@ interface PricingBreakdownLine {
   label: string;
   quantity: number;
   unitLabel: string;
-  unitPriceOriginal: string;
-  amountOriginal: string;
-  amountCny: string;
+  unitPrice: string;
+  currency: string;
+  subtotalCny: string;
 }
 
 interface PricingBreakdown {
@@ -26,20 +26,29 @@ interface PricingBreakdown {
   cnyPerUnit: string;
   tierAboveInputTokens?: number;
   lines: PricingBreakdownLine[];
-  totalOriginal: string;
   totalCny: string;
+  microCny?: number;
 }
 
 interface UsageRow {
   physicalRequestId: string;
   instanceId: string;
   userId: string;
+  accountEmail?: string | null;
   workflowRunId?: string;
   workflowStepId?: string;
   requestedModel: string;
   returnedModel?: string;
   testRunId?: string;
+  purpose?: string;
+  recordKind?: string;
   status: string;
+  reasonCode?: string;
+  reasonDetail?: string;
+  createdAt?: string;
+  completedAt?: string;
+  latencyMs?: number | null;
+  cacheHitRate?: number | null;
   quotaCategory?: string;
   budgetClampedMaxTokens?: number;
   budgetStopped?: boolean;
@@ -47,6 +56,7 @@ interface UsageRow {
   fundingSource?: string;
   reservedCny?: number;
   userChargedCny?: number;
+  userSettlementAmount?: { cny: string; estimated?: boolean };
   supplierUsageAmount?: { cny: string };
   supplierBilledAmount?: { cny: string };
   platformDifferenceCny?: number;
@@ -66,6 +76,106 @@ const FILTER_FIELDS = {
   taskId: "任务 ID",
   testRunId: "测试批次",
 } as const;
+
+const STATUS_FILTER_OPTIONS = [
+  { value: "", label: "全部状态" },
+  { value: "completed", label: "已完成" },
+  { value: "aborted_estimated", label: "已取消（按估结算）" },
+  { value: "budget_stopped", label: "额度封顶停止" },
+  { value: "local_rejected", label: "本地拦截" },
+  { value: "rejected", label: "上游拒收" },
+  { value: "unknown", label: "待核对" },
+  { value: "started", label: "进行中" },
+] as const;
+
+const FUNDING_FILTER_OPTIONS = [
+  { value: "", label: "全部渠道" },
+  { value: "platform", label: "平台免费额度" },
+  { value: "personal", label: "个人 API Key" },
+  { value: "subscription", label: "订阅通道" },
+  { value: "infrastructure", label: "基础设施 / 解析" },
+] as const;
+
+const PURPOSE_LABELS: Record<string, string> = {
+  direct_chat: "直接对话",
+  research_chat: "研究问答",
+  term_preview: "划词解释",
+  document_explanation: "文档解释",
+  document_translation: "文档翻译",
+  node_naming: "节点命名",
+  session_title: "标题生成",
+  term_marker: "术语提取",
+  knowledge_cloud: "知识云图",
+  memory_summary: "记忆提炼",
+  external_search: "外部检索",
+  connection_test: "连通测试",
+};
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 19);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function formatLatency(ms?: number | null): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function describeTerminalStatus(row: UsageRow): { title: string; detail: string } {
+  switch (row.status) {
+    case "completed":
+      return {
+        title: "正常完成并按实耗结算",
+        detail: row.usage
+          ? "上游已返回完整 usage 并完成冻结单价结算。"
+          : row.fundingSource === "subscription"
+            ? "订阅通道完成本次调用，不按 token 扣费。"
+            : "调用已完成，请结合通道确认是否无 token 用量返回值。",
+      };
+    case "aborted_estimated":
+      return {
+        title: "用户停止或空闲超时 · 已按保守估算封顶扣减个人额度",
+        detail: `原因码：${row.reasonCode ?? "user_cancel"}。为避免长 prompt 预填充阶段取消造成的白嫖风险，已按保守估算释放剩余预留；全站预算仅在核对实单后计入供应商实耗。`,
+      };
+    case "budget_stopped":
+      return {
+        title: "流式实时预算触顶截断",
+        detail: row.userSettlementAmount?.estimated
+          ? "生成过程中触发剩余可用额度止损线并主动中断，未取得上游精确 usage 时已按保守估算封顶扣减用户余额，避免继续挂账。"
+          : "生成过程中触发剩余可用额度止损线并主动中断，已按上游最后回报 usage 完成精确结算。",
+      };
+    case "local_rejected":
+      return {
+        title: "请求未发出 · 本地校验或预算准入拦截",
+        detail: `未产生上游费用（¥0）。拦截码：${row.reasonCode ?? "local_rejected"}${row.reasonDetail ? `（${row.reasonDetail}）` : ""}。`,
+      };
+    case "rejected":
+      return {
+        title: "请求在首字节/正文发送前被中止或上游拒收",
+        detail: `已全额释放预留（¥0）。原因码：${row.reasonCode ?? "rejected"}${row.reasonDetail ? `（${row.reasonDetail}）` : ""}。`,
+      };
+    case "unknown":
+      return {
+        title: "异常终态 · 预留冻结待人工核对",
+        detail: `未能确定上游真实扣费状态（原因码：${row.reasonCode ?? "unknown"}${row.reasonDetail ? `，${row.reasonDetail}` : ""}）。请在「待核对异常」视图中按账单估算结清或归零释放。`,
+      };
+    default:
+      return {
+        title: `当前状态：${STATUS_LABELS[row.status]?.label ?? row.status}`,
+        detail: row.reasonCode ? `附加原因码：${row.reasonCode}` : "正在执行或等待终态回报。",
+      };
+  }
+}
 
 const STATUS_LABELS: Record<string, { label: string; tone: "success" | "danger" | "accent" | "neutral" }> = {
   completed: { label: "已完成", tone: "success" },
@@ -115,10 +225,11 @@ export function WebsiteUsageAdmin({
     setViewMode(initialViewMode);
   }, [initialViewMode]);
 
-  async function refresh(options: { append?: boolean; cursor?: string | null } = {}) {
+  async function refresh(options: { append?: boolean; cursor?: string | null; filtersOverride?: Record<string, string> } = {}) {
     if (options.append) setLoadingMore(true);
     try {
-      const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+      const activeFilters = options.filtersOverride ?? filters;
+      const query = new URLSearchParams(Object.entries(activeFilters).filter(([, value]) => value));
       query.set("limit", "100");
       if (options.cursor) query.set("cursor", options.cursor);
       const page = await websiteApi<{
@@ -141,6 +252,57 @@ export function WebsiteUsageAdmin({
     } finally {
       if (options.append) setLoadingMore(false);
     }
+  }
+
+  async function runQuickReconcile(callId: string, resolution: "settle_estimated" | "release_zero") {
+    const evidenceText = billEvidence[callId]?.trim();
+    if (!evidenceText) {
+      setError("请先填写该笔请求的核对依据，再执行快捷结清或归零释放。");
+      return;
+    }
+    const eventId = eventIds[callId] ?? crypto.randomUUID();
+    setEventIds((curr) => ({ ...curr, [callId]: eventId }));
+    setSaving(true);
+    setError("");
+    setMessage("");
+    try {
+      const selectedCurrency = currencies[callId] ?? unknownCalls.find((c) => c.id === callId)?.currency ?? "CNY";
+      const selectedRate = exchangeRates[callId] ?? "";
+      const hasAmount = Boolean(actual[callId]?.trim());
+      await websiteApi("/v1/admin/billing/reconcile", "POST", {
+        callId,
+        eventId,
+        resolution,
+        evidence: evidenceText,
+        ...(hasAmount ? {
+          original: actual[callId],
+          currency: selectedCurrency,
+          ...(selectedCurrency !== "CNY" && selectedRate ? { cnyPerUnit: selectedRate } : {}),
+        } : {}),
+      });
+      setEventIds((curr) => {
+        const next = { ...curr };
+        delete next[callId];
+        return next;
+      });
+      await refresh();
+      await onReconciled?.();
+      setMessage(
+        resolution === "release_zero"
+          ? `已将请求 ${callId} 归零释放预留。`
+          : `已按保守估算结清请求 ${callId}。`,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "快捷核对失败。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function filterByAccount(userId: string) {
+    const next = { ...filters, userId };
+    setFilters(next);
+    void refresh({ filtersOverride: next });
   }
 
   useEffect(() => {
@@ -296,9 +458,25 @@ export function WebsiteUsageAdmin({
                       onChange={(event) => setUsageEvidence({ ...usageEvidence, [call.id]: event.target.value })}
                     />
                   </label>
-                  <div className="settings-row__inline">
+                  <div className="settings-row__inline" style={{ flexWrap: "wrap", gap: "8px" }}>
                     <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={saving}>
-                      记录核对结果
+                      记录精确账单核对
+                    </button>
+                    <button
+                      type="button"
+                      className="clew-ui-btn clew-ui-btn--secondary"
+                      disabled={saving}
+                      onClick={() => void runQuickReconcile(call.id, "settle_estimated")}
+                    >
+                      按估算结清
+                    </button>
+                    <button
+                      type="button"
+                      className="clew-ui-btn clew-ui-btn--ghost"
+                      disabled={saving}
+                      onClick={() => void runQuickReconcile(call.id, "release_zero")}
+                    >
+                      归零释放预留
                     </button>
                   </div>
                 </form>
@@ -326,8 +504,63 @@ export function WebsiteUsageAdmin({
               />
             </label>
           ))}
-          <div>
+          <label className="admin-field">
+            <span className="admin-field__label">起始日期</span>
+            <input
+              type="date"
+              className="settings-input"
+              value={filters.from ?? ""}
+              onChange={(event) => setFilters({ ...filters, from: event.target.value })}
+            />
+          </label>
+          <label className="admin-field">
+            <span className="admin-field__label">结束日期</span>
+            <input
+              type="date"
+              className="settings-input"
+              value={filters.to ?? ""}
+              onChange={(event) => setFilters({ ...filters, to: event.target.value })}
+            />
+          </label>
+          <div className="admin-field">
+            <span className="admin-field__label">终态筛选</span>
+            <Select
+              ariaLabel="终态筛选"
+              value={filters.status ?? ""}
+              options={STATUS_FILTER_OPTIONS}
+              onChange={(next) => setFilters({ ...filters, status: next })}
+            />
+          </div>
+          <label className="admin-field">
+            <span className="admin-field__label">调用用途 (purpose)</span>
+            <input
+              className="settings-input settings-input--mono"
+              placeholder="如 research_chat"
+              value={filters.purpose ?? ""}
+              onChange={(event) => setFilters({ ...filters, purpose: event.target.value })}
+            />
+          </label>
+          <div className="admin-field">
+            <span className="admin-field__label">资金来源</span>
+            <Select
+              ariaLabel="资金来源"
+              value={filters.fundingSource ?? ""}
+              options={FUNDING_FILTER_OPTIONS}
+              onChange={(next) => setFilters({ ...filters, fundingSource: next })}
+            />
+          </div>
+          <div className="settings-row__inline" style={{ alignItems: "end" }}>
             <button type="submit" className="clew-ui-btn clew-ui-btn--secondary">筛选调用</button>
+            <button
+              type="button"
+              className="clew-ui-btn clew-ui-btn--ghost"
+              onClick={() => {
+                setFilters({});
+                void refresh({ filtersOverride: {} });
+              }}
+            >
+              重置
+            </button>
           </div>
         </form>
 
@@ -336,10 +569,11 @@ export function WebsiteUsageAdmin({
           <table className="admin-table">
             <thead>
               <tr>
-                <th>请求 / 归属</th>
-                <th>模型 / 渠道</th>
-                <th>状态</th>
-                <th>Token（入 / 缓存读 / 出）</th>
+                <th>时间 / 耗时</th>
+                <th>请求 / 账号</th>
+                <th>模型 / 用途 / 渠道</th>
+                <th>状态 / 原因</th>
+                <th>Token / 缓存命中</th>
                 <th>供应商估算</th>
                 <th>用户扣减</th>
                 <th>平台差额</th>
@@ -348,12 +582,13 @@ export function WebsiteUsageAdmin({
             <tbody>
               {displayedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={7}>暂无符合条件的调用费用记录。</td>
+                  <td colSpan={8}>暂无符合条件的调用费用记录。</td>
                 </tr>
               ) : (
                 displayedRows.map((row) => {
                   const statusMeta = STATUS_LABELS[row.status] ?? { label: row.status, tone: "neutral" as const };
                   const isSelected = selected?.physicalRequestId === row.physicalRequestId;
+                  const purposeLabel = row.purpose ? (PURPOSE_LABELS[row.purpose] ?? row.purpose) : (row.recordKind ?? "—");
                   return (
                     <tr
                       key={row.physicalRequestId}
@@ -367,23 +602,50 @@ export function WebsiteUsageAdmin({
                       }}
                     >
                       <td>
+                        <div>{formatShortTime(row.createdAt)}</div>
+                        <div className="settings-note">耗时 {formatLatency(row.latencyMs)}</div>
+                      </td>
+                      <td>
                         <div style={{ fontFamily: "var(--font-mono)", fontWeight: 500 }}>
                           {row.physicalRequestId.slice(0, 12)}
                         </div>
+                        <button
+                          type="button"
+                          className="admin-inline-link"
+                          title={`按账号 ${row.userId} 筛选`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            filterByAccount(row.userId);
+                          }}
+                        >
+                          {row.accountEmail ?? `${row.userId.slice(0, 12)}…`}
+                        </button>
                         <div className="settings-note">
                           {row.testRunId ? `测试：${row.testRunId}` : row.workflowRunId ? `任务 ${row.workflowRunId.slice(0, 8)}` : "正式调用"}
                         </div>
                       </td>
                       <td>
                         <div>{row.returnedModel ?? row.requestedModel}</div>
-                        <div className="settings-note">{row.fundingSource === "platform" ? "平台免费额度" : row.fundingSource ?? "—"}</div>
+                        <div className="settings-note">
+                          {purposeLabel} · {row.fundingSource === "platform" ? "平台免费额度" : row.fundingSource ?? "—"}
+                        </div>
                       </td>
                       <td>
                         <StatusBadge tone={statusMeta.tone}>{statusMeta.label}</StatusBadge>
+                        {row.reasonCode ? (
+                          <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>
+                            {row.reasonCode}
+                          </div>
+                        ) : null}
                       </td>
                       <td>
                         {row.usage ? (
-                          `${row.usage.inputTokens ?? 0} / ${row.usage.inputCacheHitTokens ?? 0} / ${row.usage.outputTokens ?? 0}`
+                          <>
+                            <div>{`${row.usage.inputTokens ?? 0} / ${row.usage.inputCacheHitTokens ?? 0} / ${row.usage.outputTokens ?? 0}`}</div>
+                            <div className="settings-note">
+                              命中率 {row.cacheHitRate != null ? `${(row.cacheHitRate * 100).toFixed(1)}%` : "—"}
+                            </div>
+                          </>
                         ) : (
                           "无用量"
                         )}
@@ -397,6 +659,7 @@ export function WebsiteUsageAdmin({
                       </td>
                       <td>
                         <strong>¥{row.userChargedCny ?? 0}</strong>
+                        {row.userSettlementAmount?.estimated ? <div className="settings-note">估算封顶</div> : null}
                         {row.reservedCny ? <div className="settings-note">预留 ¥{row.reservedCny}</div> : null}
                       </td>
                       <td>
@@ -434,7 +697,10 @@ export function WebsiteUsageAdmin({
               <div>
                 <h3 className="settings-card__title">请求计费详情 · {selected.physicalRequestId}</h3>
                 <p className="settings-card__desc">
-                  模型 {selected.returnedModel ?? selected.requestedModel} · 账号 {selected.userId}
+                  模型 {selected.returnedModel ?? selected.requestedModel}
+                  {" · "}账号 {selected.accountEmail ?? selected.userId}
+                  {selected.purpose ? ` · 用途 ${PURPOSE_LABELS[selected.purpose] ?? selected.purpose}` : ""}
+                  {selected.latencyMs != null ? ` · 耗时 ${formatLatency(selected.latencyMs)}` : ""}
                   {selected.budgetClampedMaxTokens ? ` · 物理封顶 max_tokens=${selected.budgetClampedMaxTokens}` : ""}
                   {selected.budgetStopped ? " · 触发额度止损截断" : ""}
                 </p>
@@ -443,6 +709,16 @@ export function WebsiteUsageAdmin({
                 收起
               </button>
             </div>
+
+            {(() => {
+              const explain = describeTerminalStatus(selected);
+              return (
+                <div className="admin-status-explain">
+                  <strong>{explain.title}</strong>
+                  <p className="settings-note">{explain.detail}</p>
+                </div>
+              );
+            })()}
 
             {selected.pricingBreakdown ? (
               <div className="admin-formula-card">
@@ -467,9 +743,9 @@ export function WebsiteUsageAdmin({
                     <div key={i} className="admin-formula-line">
                       <span className="admin-formula-line__label">{line.label}</span>
                       <span className="admin-formula-line__expr">
-                        {line.quantity.toLocaleString()} {line.unitLabel} × {line.unitPriceOriginal} {selected.pricingBreakdown!.currency}
+                        {line.quantity.toLocaleString()} {line.unitLabel} × {line.unitPrice} {line.currency || selected.pricingBreakdown!.currency}
                       </span>
-                      <span className="admin-formula-line__cny">¥{line.amountCny}</span>
+                      <span className="admin-formula-line__cny">¥{line.subtotalCny}</span>
                     </div>
                   ))}
                 </div>
@@ -480,7 +756,11 @@ export function WebsiteUsageAdmin({
                 </div>
               </div>
             ) : (
-              <p className="settings-note">该请求无可用 token 计费公式明细（可能为本地拦截、订阅渠道或无用量回报）。</p>
+              <p className="settings-note">
+                {selected.userSettlementAmount?.estimated
+                  ? `该请求未取得上游精确 usage，已按保守估算封顶扣减 ¥${selected.userSettlementAmount.cny}（标为估算结算）。`
+                  : describeTerminalStatus(selected).detail}
+              </p>
             )}
 
             <form
