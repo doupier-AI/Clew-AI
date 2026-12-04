@@ -363,7 +363,9 @@ test("ordinary chat renders scoped anchors and supported Mermaid diagrams in bot
   ].join("\n\n");
 
   await page.route("**/v1/research-nodes/*", async (route) => {
-    const response = await route.fetch();
+    const headers = { ...route.request().headers() };
+    delete headers["if-none-match"];
+    const response = await route.fetch({ headers });
     const view = await response.json();
     const assistant = [...view.messages].reverse().find((message: { role: string }) => message.role === "assistant");
     if (assistant) assistant.content = fixture;

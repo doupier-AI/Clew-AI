@@ -1,6 +1,7 @@
 import { createReadStream, type Stats } from "node:fs";
 import { cp, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
@@ -269,6 +270,9 @@ export default defineConfig({
     // jsdom-shims 必须排在首位：先于 react-dom 首次求值补齐事件构造器
     setupFiles: ["src/test/jsdom-shims.ts", "src/test/setup.ts"],
     css: false,
+    // 46+ 份 jsdom 单测高并发下，限制 Worker 上限并放宽单测超时，避免冷加载 lazy chunk / mermaid 饿死 1s findBy 或 5s 默认阈值
+    maxWorkers: Math.min(6, availableParallelism()),
+    testTimeout: 15_000,
     // e2e/ 为 Playwright 用例，由 npm run test:e2e 执行，单测跳过
     exclude: ["e2e/**", "**/node_modules/**", "dist/**"],
   },

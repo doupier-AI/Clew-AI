@@ -345,7 +345,7 @@ export function useResearchNode(nodeId: string, options?: { initialTurn?: Pendin
           if (isStale()) return;
         }
         const view = reloadNonce > 0
-          ? await fetchNodeViewFresh(api, nodeId)
+          ? await fetchNodeViewFresh(api, nodeId, { sendIfNoneMatch: false })
           : await fetchNodeViewDeduplicated(api, nodeId);
         networkResolved = true;
         if (isStale()) return;
@@ -645,7 +645,7 @@ export function useResearchNode(nodeId: string, options?: { initialTurn?: Pendin
       });
       streamsRef.current.set(task.id, stream);
     }
-  }, [view, api, connectTaskEvents, closeAllStreams, retireTaskStream, batcherFor, nodeId, updateNodeState]);
+  }, [view, reloadNonce, api, connectTaskEvents, closeAllStreams, retireTaskStream, batcherFor, nodeId, updateNodeState]);
 
   // 页面恢复可见或网络恢复时立即同步一次
   useEffect(() => {

@@ -222,7 +222,7 @@ test("R1 离线、联网失败与重试记录可查看并严格脱敏导出", as
 test("R1 四条正式路由在宽窄屏可用，管理菜单支持键盘焦点归还", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await pairAndOpen(page, "/archive");
-  await expect(page.getByRole("heading", { name: "已归档" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "已归档", exact: true })).toBeVisible();
   await page.goto("/trash");
   await expect(page.getByRole("heading", { name: "回收站", exact: true })).toBeVisible();
   await page.goto("/run-records");
