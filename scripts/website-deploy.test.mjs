@@ -110,6 +110,7 @@ test("diagnose.sh is strictly read-only, summarizes system & backup state, and r
 
   const bin = join(root, "bin");
   await mkdir(bin);
+  const fakeSk = "sk-" + "1234567890abcdef12345678";
   await writeFile(join(bin, "docker"), `#!/usr/bin/env bash
 if [[ "$*" == *" ps "* ]]; then
   if [[ "$*" == *"-q app"* ]]; then echo cid-app;
@@ -121,7 +122,7 @@ elif [[ "$*" == *" logs "* ]]; then
   echo "Authorization: Bearer my-secret-jwt-token"
   echo "Failed upstream header Bearer another-secret-bearer"
   echo "Cookie: clew.session_token=secret-cookie-value"
-  echo "Upstream key error sk-1234567890abcdef12345678"
+  echo "Upstream key error ${fakeSk}"
 fi
 `, { mode: 0o700 });
   await writeFile(join(bin, "free"), '#!/usr/bin/env bash\necho "Mem: 1950 900 400"\n', { mode: 0o700 });
@@ -146,5 +147,5 @@ fi
   assert.equal(result.stdout.includes("my-secret-jwt-token"), false);
   assert.equal(result.stdout.includes("another-secret-bearer"), false);
   assert.equal(result.stdout.includes("secret-cookie-value"), false);
-  assert.equal(result.stdout.includes("sk-1234567890abcdef12345678"), false);
+  assert.equal(result.stdout.includes(fakeSk), false);
 });
