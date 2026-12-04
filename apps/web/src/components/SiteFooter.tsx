@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { PrivacyNoticeModal } from "./PrivacyNoticeModal";
+
 export const CLEW_GITHUB_URL = "https://github.com/doupier-AI/Clew-AI";
 export const MIIT_BEIAN_URL = "https://beian.miit.gov.cn/";
 export const MPS_BEIAN_BASE_URL = "https://beian.mps.gov.cn/";
@@ -56,56 +59,70 @@ export interface SiteFooterProps {
 
 /**
  * 极淡底部居中页脚：仅在首页（StartPage）与关闭访客登录门页渲染。
- * - GitHub 入口常驻；
+ * - GitHub 入口与《使用说明与隐私提示》常驻（零外链弹窗）；
  * - ICP 备案号与公安联网备案号仅在服务端环境变量配置时下发渲染（纯内联 SVG，零外链图片，满足严格 CSP）。
  */
 export function SiteFooter({ icpNumber, psbRecord, className }: SiteFooterProps) {
+  const [privacyOpen, setPrivacyOpen] = useState(false);
   const resolvedIcp = icpNumber?.trim() || undefined;
   const resolvedPsb = psbRecord?.trim() || undefined;
 
   return (
-    <footer
-      className={className ? `site-footer ${className}` : "site-footer"}
-      aria-label="站点信息"
-    >
-      <a
-        className="site-footer__link"
-        href={CLEW_GITHUB_URL}
-        target="_blank"
-        rel="noopener noreferrer"
+    <>
+      <footer
+        className={className ? `site-footer ${className}` : "site-footer"}
+        aria-label="站点信息"
       >
-        <GitHubMarkIcon size={13} />
-        <span>GitHub</span>
-      </a>
+        <a
+          className="site-footer__link"
+          href={CLEW_GITHUB_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <GitHubMarkIcon size={13} />
+          <span>GitHub</span>
+        </a>
 
-      {resolvedIcp ? (
-        <>
-          <span className="site-footer__sep" aria-hidden="true">·</span>
-          <a
-            className="site-footer__link"
-            href={MIIT_BEIAN_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {resolvedIcp}
-          </a>
-        </>
-      ) : null}
+        <span className="site-footer__sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          className="site-footer__link site-footer__btn"
+          onClick={() => setPrivacyOpen(true)}
+        >
+          使用说明与隐私提示
+        </button>
 
-      {resolvedPsb ? (
-        <>
-          <span className="site-footer__sep" aria-hidden="true">·</span>
-          <a
-            className="site-footer__link"
-            href={buildPsbHref(resolvedPsb)}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <PsbShieldIcon />
-            <span>{resolvedPsb}</span>
-          </a>
-        </>
-      ) : null}
-    </footer>
+        {resolvedIcp ? (
+          <>
+            <span className="site-footer__sep" aria-hidden="true">·</span>
+            <a
+              className="site-footer__link"
+              href={MIIT_BEIAN_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {resolvedIcp}
+            </a>
+          </>
+        ) : null}
+
+        {resolvedPsb ? (
+          <>
+            <span className="site-footer__sep" aria-hidden="true">·</span>
+            <a
+              className="site-footer__link"
+              href={buildPsbHref(resolvedPsb)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <PsbShieldIcon />
+              <span>{resolvedPsb}</span>
+            </a>
+          </>
+        ) : null}
+      </footer>
+
+      <PrivacyNoticeModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
+    </>
   );
 }

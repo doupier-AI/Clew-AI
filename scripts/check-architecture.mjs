@@ -353,7 +353,7 @@ export function runArchitectureChecks(root = defaultRoot) {
     });
   }
 
-  // L3-b: 禁止管理/账单查询对 usage_requests / website_physical_requests / telemetry_turns 新增 WHERE json_extract(...)
+  // L3-b: 禁止管理/账单查询对 usage_requests / website_physical_requests / telemetry_turns / telemetry_events 新增 WHERE json_extract(...)
   for (const file of websiteFiles) {
     const text = readFileSync(file, "utf8");
     const sf = parseSource(file, text);
@@ -362,7 +362,7 @@ export function runArchitectureChecks(root = defaultRoot) {
       if (!isStringLikeNode(node)) return;
       const str = getStringLiteralText(node);
       if (!str || !/json_extract\s*\(/i.test(str)) return;
-      const targetsCentralTable = /\b(?:usage_requests|website_physical_requests|telemetry_turns)\b/i.test(str)
+      const targetsCentralTable = /\b(?:usage_requests|website_physical_requests|telemetry_turns|telemetry_events)\b/i.test(str)
         || (rel.endsWith("usage-audit.ts") && /\bFROM\s+\$\{\.\.\.\}/i.test(str));
       if (!targetsCentralTable) return;
       // 排除 ON CONFLICT ... DO UPDATE ... WHERE 中的主键冲突 revision 比较
@@ -373,7 +373,30 @@ export function runArchitectureChecks(root = defaultRoot) {
           "L3-unindexed-json-extract",
           rel,
           lineOf(sf, node),
-          "Do not filter usage_requests / website_physical_requests / telemetry_turns with WHERE json_extract(...); use indexed columns.",
+          "Do not filter usage_requests / website_physical_requests / telemetry_turns / telemetry_events with WHERE json_extract(...); use indexed columns.",
+        );
+      }
+    });
+  }
+
+  // L3-d: 诊断导出必须完全绕开 WebsiteRuntimes LRU 池（禁止在 diagnostics.ts 调用 runtimes.get()）
+  const diagnosticsFile = join(websiteSrcRoot, "diagnostics.ts");
+  if (existsSync(diagnosticsFile)) {
+    const text = readFileSync(diagnosticsFile, "utf8");
+    const sf = parseSource(diagnosticsFile, text);
+    const rel = relPath(root, diagnosticsFile);
+    visit(sf, (node) => {
+      if (
+        ts.isCallExpression(node)
+        && ts.isPropertyAccessExpression(node.expression)
+        && node.expression.name.text === "get"
+        && /(?:^|\.)runtimes$/.test(node.expression.expression.getText(sf))
+      ) {
+        addIssue(
+          "L3-diagnostics-lru-bypass",
+          rel,
+          lineOf(sf, node),
+          "diagnostics.ts must open a short-lived read-only SQLite connection directly and never call runtimes.get() (must bypass 8-slot LRU pool).",
         );
       }
     });

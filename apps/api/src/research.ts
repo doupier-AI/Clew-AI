@@ -155,6 +155,8 @@ export interface ResearchServiceOptions {
   beforeTaskCompleted?: (task: ResearchTaskRecord) => void | Promise<void>;
   /** 生成成功后的非阻塞附加动作。 */
   onTaskCompleted?: (task: ResearchTaskRecord) => void | Promise<void>;
+  /** 任务进入终态（completed / failed / stopped）后的只读观测回调（失败不得影响主流程）。 */
+  onTaskTerminal?: (task: ResearchTaskRecord) => void | Promise<void>;
   /** 用户明确恢复活跃后，仅接续此会话的既有弱标记任务，不等待抽取。 */
   onSessionActivated?: (sessionId: string) => void;
   /** Atomically coordinates attachment objects with permanent session row deletion. */
@@ -897,6 +899,7 @@ export class ResearchSessionService {
     const currentView = this.withExecutionEvents(current);
     if (current.status !== "streaming" && current.status !== "running") {
       await this.store.stopResearchTask(id, attempt);
+      await this.notifyTaskTerminal(id);
       return this.getTask(id);
     }
     assertGenerationAttempt(this.requireStoredTask(id), attempt);
@@ -1022,6 +1025,7 @@ export class ResearchSessionService {
         : undefined;
       await new DirectChatRunner(this.store, directProvider, this.options.beforeTaskCompleted, this.options.memory, this.options.nodeContext).run(id, directAbortController.signal);
       await this.notifyTaskCompleted(id);
+      await this.notifyTaskTerminal(id);
     } finally {
       this.abortControllers.delete(id);
       this.running.delete(id);
@@ -1036,6 +1040,16 @@ export class ResearchSessionService {
       await this.options.onTaskCompleted?.(task);
     } catch {
       // Sidecar failure cannot change the answer terminal state.
+    }
+  }
+
+  private async notifyTaskTerminal(id: string): Promise<void> {
+    const task = this.store.getResearchTask(id);
+    if (!task || (task.status !== "completed" && task.status !== "failed" && task.status !== "stopped")) return;
+    try {
+      await this.options.onTaskTerminal?.(task);
+    } catch {
+      // Telemetry/audit observer failure must never affect task state.
     }
   }
 

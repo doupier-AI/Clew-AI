@@ -1481,6 +1481,242 @@ export const LOCAL_POLICY_ERROR_CODES = [
 
 export type LocalPolicyErrorCode = (typeof LOCAL_POLICY_ERROR_CODES)[number];
 
+export const TELEMETRY_EVENT_TYPES = [
+  "direct_chat",
+  "document_import",
+  "document_translation",
+  "term_preview",
+  "node_focus",
+  "node_fork",
+  "node_divergent",
+  "web_search",
+  "visualization",
+  "knowledge_cloud",
+  "research_map",
+  "daily_active",
+] as const;
+
+export type TelemetryEventType = (typeof TELEMETRY_EVENT_TYPES)[number];
+
+export const TELEMETRY_FEATURE_EVENT_TYPES = [
+  "direct_chat",
+  "document_import",
+  "document_translation",
+  "term_preview",
+  "node_focus",
+  "node_fork",
+  "node_divergent",
+  "web_search",
+  "visualization",
+  "knowledge_cloud",
+  "research_map",
+] as const satisfies readonly TelemetryEventType[];
+
+export type TelemetryFeatureEventType = (typeof TELEMETRY_FEATURE_EVENT_TYPES)[number];
+
+export const TELEMETRY_ANOMALY_FLAGS = [
+  "stopped",
+  "regenerated",
+  "quota_stopped",
+  "failed",
+  "tools_degraded",
+  "slow",
+] as const;
+
+export type TelemetryAnomalyFlag = (typeof TELEMETRY_ANOMALY_FLAGS)[number];
+
+export const TELEMETRY_FUNDING_SOURCES = [
+  "platform",
+  "personal",
+  "subscription",
+  "unknown",
+] as const;
+
+export type TelemetryFundingSource = (typeof TELEMETRY_FUNDING_SOURCES)[number];
+
+export const TELEMETRY_TURN_STATUSES = [
+  "completed",
+  "stopped",
+  "failed",
+  "quota_stopped",
+] as const;
+
+export type TelemetryTurnStatus = (typeof TELEMETRY_TURN_STATUSES)[number];
+
+export interface AdminRetentionMetric {
+  cohortUsers: number;
+  retainedUsers: number;
+  rate: number | null;
+}
+
+export interface AdminAnalyticsReport {
+  days: 7 | 30;
+  from: string;
+  to: string;
+  funnel: {
+    totalAccounts: number;
+    estimatedUniqueDevices: number;
+    activeQuestionUsers: number;
+    multiTurnUsers: number;
+    emailOrPersonalKeyUsers: number;
+    emailUsers: number;
+    personalKeyUsers: number;
+  };
+  engagement: {
+    dau: number;
+    wau: number;
+    windowActiveUsers: number;
+    singleTurnUsers: number;
+    totalQuestionUsersInWindow: number;
+    singleTurnBounceRate: number | null;
+    nextDayRetention: AdminRetentionMetric;
+    day7Retention: AdminRetentionMetric;
+    exhaustedToPersonalKey: {
+      exhaustedUsers: number;
+      convertedUsers: number;
+      rate: number | null;
+    };
+  };
+  dailySeries: Array<{
+    date: string;
+    dau: number;
+    newAccounts: number;
+    turns: number;
+  }>;
+  featureAdoption: Array<{
+    eventType: TelemetryFeatureEventType;
+    users: number;
+    events: number;
+    adoptionRate: number;
+  }>;
+}
+
+export interface AdminConversationItem {
+  id: string;
+  userId: string;
+  accountLabel: string;
+  accountType: "email" | "guest" | "deleted";
+  sessionId: string;
+  nodeId: string;
+  taskId: string;
+  generationAttempt: number;
+  purpose: string;
+  fundingSource: TelemetryFundingSource;
+  model: string;
+  submittedAt: string;
+  firstByteAt: string | null;
+  completedAt: string | null;
+  latencyMs: number | null;
+  ttftMs: number | null;
+  status: TelemetryTurnStatus;
+  promptText: string;
+  promptTruncated: boolean;
+  responseText: string;
+  responseTruncated: boolean;
+  anomalies: TelemetryAnomalyFlag[];
+}
+
+export interface AdminConversationsPage {
+  items: AdminConversationItem[];
+  total: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface AdminDiagnosticBundle {
+  schemaVersion: 1;
+  generatedAt: string;
+  lookup: {
+    userId: string;
+    taskId: string | null;
+    physicalRequestId: string | null;
+  };
+  account: {
+    userId: string;
+    accountLabel: string;
+    accountType: "email" | "guest" | "deleted";
+    status: string;
+    hasPersonalProvider: boolean;
+  };
+  telemetryTurn: Omit<AdminConversationItem, "accountLabel" | "accountType"> | null;
+  timeline: {
+    submittedAt: string | null;
+    startedAt: string | null;
+    firstByteAt: string | null;
+    firstContentAt: string | null;
+    completedAt: string | null;
+    ttftMs: number | null;
+    totalLatencyMs: number | null;
+  };
+  userDatabaseAvailable: boolean;
+  executionSnapshot: {
+    source: "research_task" | "term_preview" | "document_explanation";
+    sessionId: string | null;
+    nodeId: string | null;
+    nodeKind: string | null;
+    taskId: string;
+    status: string;
+    generationAttempt: number;
+    provider: string | null;
+    model: string | null;
+    thinking: string | null;
+    webSearchMode: string | null;
+    webSearchRoute: string | null;
+    quotaStopped: boolean;
+    toolsDegradedNotice: string | null;
+    error: { code: string; message: string } | null;
+    promptPreview: string | null;
+    promptTruncated: boolean;
+    responsePreview: string | null;
+    responseTruncated: boolean;
+    processSteps: Array<{
+      seq: number;
+      kind: string;
+      status: string;
+      toolName?: string;
+      label?: string;
+      summary?: string;
+      startedAt?: string;
+      completedAt?: string;
+    }>;
+    lifecycleEvents: Array<{
+      sequence: number;
+      eventType: string;
+      createdAt: string;
+      summary?: string;
+    }>;
+  } | null;
+  physicalRequests: Array<{
+    physicalRequestId: string;
+    workflowRunId: string | null;
+    workflowStepId: string | null;
+    purpose: string | null;
+    fundingSource: string | null;
+    authorizationChannel: string | null;
+    providerId: string | null;
+    requestedModel: string | null;
+    resolvedModel: string | null;
+    status: string | null;
+    reasonCode: string | null;
+    reasonDetail: string | null;
+    createdAt: string | null;
+    firstByteAt: string | null;
+    firstContentAt: string | null;
+    completedAt: string | null;
+    latencyMs: number | null;
+    ttftMs: number | null;
+    inputTokens: number | null;
+    cacheHitTokens: number | null;
+    cacheWriteTokens: number | null;
+    outputTokens: number | null;
+    cacheHitRate: number | null;
+    userChargedCny: number | null;
+    reservedCny: number | null;
+    budgetClampedMaxTokens: number | null;
+    amountBasis: string | null;
+  }>;
+}
+
 export interface TokenUsageNodeRef {
   nodeId: string;
   sessionId: string;

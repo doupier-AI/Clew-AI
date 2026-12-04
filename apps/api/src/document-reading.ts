@@ -81,6 +81,8 @@ export interface DocumentReadingServiceOptions {
   personalization?: () => PersonalizationPreferences;
   translationRoute?: () => Promise<{ model: DocumentTranslationModel; thinking?: ThinkingExecution }>;
   onExplanationGrown?: (task: ResearchTaskRecord) => Promise<void>;
+  /** 文档划词解释进入终态（completed / failed / stopped）后的只读观测回调。 */
+  onExplanationTerminal?: (explanation: ResearchDocumentExplanationRecord) => void | Promise<void>;
   explanationEventsTtlMs?: number;
 }
 
@@ -1255,6 +1257,7 @@ export class DocumentReadingService {
             const savePromise = this.store.saveResearchDocumentExplanation(next);
             this.pushExplanationEvent(id, { type: "completed", explanation: next, createdAt: now });
             await savePromise;
+            await Promise.resolve(this.options.onExplanationTerminal?.(next)).catch(() => undefined);
           },
         },
         controller.signal,
@@ -1292,6 +1295,9 @@ export class DocumentReadingService {
       const savePromise = this.store.saveResearchDocumentExplanation(settled);
       this.pushExplanationEvent(id, { type: "failed", explanation: settled, createdAt: now });
       await savePromise;
+      if (settled.status === "failed") {
+        await Promise.resolve(this.options.onExplanationTerminal?.(settled)).catch(() => undefined);
+      }
     } finally {
       this.controllers.delete(id);
     }

@@ -37,6 +37,21 @@ test("restore preserves guest access, revokes bound sessions and applies post-ba
   assert.equal(imageSnapshot.resources.length, 1);
   app.billing.configure({ enabled: true, trialCny: 1, totalBudgetCny: 10 }); app.billing.ensureWallet(account.userId);
   await app.runtimes.setPersonalKey(account.userId, "synthetic-key");
+  // Record a telemetry turn for the soon-to-be-deleted account before taking the backup snapshot.
+  app.telemetry.recordTurn({
+    userId: account.userId,
+    sessionId: "s-del",
+    nodeId: "n-del",
+    taskId: "t-del-before-backup",
+    purpose: "direct_chat",
+    fundingSource: "personal",
+    model: "deepseek-chat",
+    submittedAt: new Date().toISOString(),
+    status: "completed",
+    promptText: "sensitive prompt before deletion",
+    responseText: "sensitive answer before deletion",
+  });
+  app.telemetry.flush();
   const dataPath = (await app.runtimes.get(account.userId)).root;
   const lock = await acquireServiceLock(source, { instanceId: "test", pid: process.pid, runtimeVersion: "test" });
   await assert.rejects(backupWebsite(source, join(root, "backups")), /already in use/);
@@ -47,13 +62,15 @@ test("restore preserves guest access, revokes bound sessions and applies post-ba
   assert.equal(statusFile.ok, true);
   assert.equal(statusFile.release, "test-release");
   app = await createWebsiteServer(config, { autoRunTasks: false }); open = true;
-  const deletions = new WebsiteDeletions(join(source, "privacy"), app.accounts, app.runtimes);
+  const deletions = new WebsiteDeletions(join(source, "privacy"), app.accounts, app.runtimes, app.telemetry);
   await deletions.remove(account);
+  assert.equal(app.telemetry.getTurnByTask(account.userId, "t-del-before-backup"), null);
   await app.close(); open = false;
   const restored = await restoreWebsite(snapshot.directory, join(root, "restored"), join(source, "privacy"));
   assert.equal(restored.release, "test-release");
   app = await createWebsiteServer({ ...config, dataRoot: restored.directory }, { autoRunTasks: false }); open = true;
   assert.equal(app.accounts.get(account.userId)?.status, "deleted");
+  assert.equal(app.telemetry.getTurnByTask(account.userId, "t-del-before-backup"), null, "restored backup must replay deletion and purge telemetry_turns");
   assert.equal(app.database.prepare('SELECT COUNT(*) AS n FROM "user" WHERE id=?').get(account.userId).n, 0);
   assert.equal(await app.auth.api.getSession({ headers }), null);
   assert.equal((await app.auth.api.getSession({ headers: guestHeaders })).user.id, guestAccount.userId);
@@ -107,7 +124,7 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
   await guestRuntime.service.researchImports.processTask(reading.document.importTaskId);
   const imageSnapshot = guestRuntime.store.getResearchContentSnapshot(guestRuntime.store.getResearchAttachment(reading.document.attachmentId).contentSnapshotId);
 
-  // Record a synthetic physical usage row into usage-audit.sqlite and keep active WAL writes open.
+  // Record a synthetic physical usage row into usage-audit.sqlite and a telemetry turn into admin-telemetry.sqlite while WAL is active.
   app.billing.recordServiceOperation({
     physicalRequestId: "online-audit-row-1",
     userId: guestAccount.userId,
@@ -118,6 +135,20 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
     fundingSource: "infrastructure",
     recordKind: "parser_operation",
   });
+  app.telemetry.recordTurn({
+    userId: guestAccount.userId,
+    sessionId: "s-online",
+    nodeId: "n-online",
+    taskId: "t-online-hot-1",
+    purpose: "direct_chat",
+    fundingSource: "platform",
+    model: "deepseek-chat",
+    submittedAt: new Date().toISOString(),
+    status: "completed",
+    promptText: "online hot backup question",
+    responseText: "online hot backup answer",
+  });
+  app.telemetry.flush();
 
   // Simulate an empty user directory (just created or concurrently removed) and pre-existing backup-status.json.
   await mkdir(join(source, "users", "00000000-0000-0000-0000-000000000000"), { recursive: true });
@@ -127,7 +158,7 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
   await guestRuntime.store.saveSetting("wal-dirty-before-backup", "yes");
   const snapshot = await onlineBackupWebsite(source, backupsDir, "online-release-v1");
   assert.equal(snapshot.mode, "online");
-  assert.ok(snapshot.databaseCount >= 3, "must back up accounts.sqlite, usage-audit.sqlite, and user DB");
+  assert.ok(snapshot.databaseCount >= 4, "must back up accounts.sqlite, usage-audit.sqlite, admin-telemetry.sqlite, and user DB");
 
   // Status written to /data/backup-status.json and backups/last-success.json, never copied inside snapshot.
   const dataStatus = JSON.parse(await readFile(join(source, "backup-status.json"), "utf8"));
@@ -140,7 +171,7 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
   assert.equal(lastSuccess.name, dataStatus.name);
   await assert.rejects(readFile(join(snapshot.directory, "backup-status.json")), { code: "ENOENT" });
 
-  // Verify usage-audit.sqlite in backup contains the live WAL row and passes quick_check.
+  // Verify usage-audit.sqlite and admin-telemetry.sqlite in backup contain live WAL rows and pass quick_check.
   const auditCopy = new DatabaseSync(join(snapshot.directory, "usage-audit.sqlite"), { readOnly: true });
   try {
     assert.equal(auditCopy.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
@@ -148,6 +179,14 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
     assert.equal(row?.request_id, "online-audit-row-1");
   } finally {
     auditCopy.close();
+  }
+  const telemetryCopy = new DatabaseSync(join(snapshot.directory, "admin-telemetry.sqlite"), { readOnly: true });
+  try {
+    assert.equal(telemetryCopy.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
+    const row = telemetryCopy.prepare("SELECT task_id FROM telemetry_turns WHERE task_id = ?").get("t-online-hot-1");
+    assert.equal(row?.task_id, "t-online-hot-1");
+  } finally {
+    telemetryCopy.close();
   }
 
   // Verify full restore from the online backup snapshot.

@@ -39,6 +39,9 @@ import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { listOfficialPriceCatalog } from "./price-catalog.js";
 import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
 import { WebsiteHealthMonitor } from "./system-health.js";
+import { WebsiteTelemetry, type WebsiteTelemetryOptions } from "./telemetry.js";
+import { exportAdminDiagnostics } from "./diagnostics.js";
+import type { TelemetryAnomalyFlag, TelemetryFundingSource } from "@clew/capture-contracts";
 
 export interface PublicRoutePolicy {
   readonly method: "GET" | "POST";
@@ -93,6 +96,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   challengeVerifier?: AntiAbuseChallengeVerifier;
   antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
   challengeRateLimit?: ChallengeRateLimitOptions;
+  telemetryOptions?: WebsiteTelemetryOptions;
 } = {}) {
   for (const entry of config.trustedProxies ?? []) {
     if (!isValidTrustedProxyEntry(entry)) throw new Error(`Invalid trustedProxies entry: ${entry}`);
@@ -108,6 +112,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   await mkdir(config.dataRoot, { recursive: true, mode: 0o700 });
   const database = new DatabaseSync(join(config.dataRoot, "accounts.sqlite"));
   let startupRuntimes: WebsiteRuntimes | undefined;
+  let startupTelemetry: WebsiteTelemetry | undefined;
+  let startupBilling: WebsiteBilling | undefined;
   try {
     database.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
     const secrets = new WebsiteSecrets(config.secret);
@@ -122,15 +128,28 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     });
     const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
       environment: config.production ? "production" : "development", testRunId: options.testRunId, antiAbuseDefaults: options.antiAbuseDefaults });
+    startupBilling = billing;
     const validate = (request: IncomingMessage) => validateWebsiteRequest(request, config.origin);
     const connections = new WebsiteConnections(database, secrets, config.platform);
     const healthMonitor = new WebsiteHealthMonitor(config.dataRoot);
+    const telemetry = new WebsiteTelemetry(join(config.dataRoot, "admin-telemetry.sqlite"), {
+      ...options.telemetryOptions,
+      onError: (err) => {
+        options.telemetryOptions?.onError?.(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SQLITE_BUSY|database is locked/i.test(msg)) {
+          healthMonitor.recordEvent({ category: "sqlite_busy", code: "telemetry_sqlite_busy", message: "Telemetry SQLite busy" });
+        }
+      },
+    });
+    startupTelemetry = telemetry;
     const runtimes = new WebsiteRuntimes(config.dataRoot, accounts, secrets, validate, billing, connections, {
       ...options,
       onHealthEvent: (event) => healthMonitor.recordEvent(event),
+      telemetry,
     });
     startupRuntimes = runtimes;
-    const deletions = new WebsiteDeletions(join(config.dataRoot, "privacy"), accounts, runtimes);
+    const deletions = new WebsiteDeletions(join(config.dataRoot, "privacy"), accounts, runtimes, telemetry);
     await deletions.recover();
     await runtimes.backfillHasPersonalProviderOnce();
     if (options.autoRunTasks !== false) await runtimes.recoverPendingAccounts({ concurrency: options.recoveryConcurrency });
@@ -336,6 +355,9 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         const account = accounts.ensure(session.user);
         if (request.headers["x-clew-user"] && request.headers["x-clew-user"] !== account.userId) throw new WebsiteError(401, "account_changed", "账号已切换，请重新打开页面。");
         billing.ensureWallet(account.userId);
+        if (!url.pathname.startsWith("/v1/admin/")) {
+          telemetry.recordDailyActive(account.userId);
+        }
         const connected = sessionResponses.get(session.session.id) ?? new Set<ServerResponse>();
         sessionResponses.set(session.session.id, connected); connected.add(response);
         let expiration: ReturnType<typeof setTimeout>;
@@ -611,6 +633,67 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             },
           }));
         }
+        if (url.pathname === "/v1/admin/analytics" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let days: 7 | 30 = 7;
+          if (url.searchParams.has("days")) {
+            const rawDays = url.searchParams.get("days")!;
+            if (rawDays !== "7" && rawDays !== "30") {
+              throw new WebsiteError(400, "invalid_request", "days 仅支持 7 或 30。");
+            }
+            days = Number(rawDays) as 7 | 30;
+          }
+          return json(response, 200, telemetry.analytics(database, { days }));
+        }
+        if (url.pathname === "/v1/admin/conversations" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let limit = 30;
+          if (url.searchParams.has("limit")) {
+            const rawLimit = url.searchParams.get("limit")!;
+            if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+            limit = Number(rawLimit);
+          }
+          const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+          const from = url.searchParams.get("from")?.trim() || undefined;
+          const to = url.searchParams.get("to")?.trim() || undefined;
+          const userId = url.searchParams.get("userId")?.trim() || undefined;
+          const query = url.searchParams.get("query")?.trim() || undefined;
+          const fundingSource = (url.searchParams.get("fundingSource")?.trim() || undefined) as TelemetryFundingSource | undefined;
+          const anomaly = (url.searchParams.get("anomaly")?.trim() || undefined) as ("any" | TelemetryAnomalyFlag) | undefined;
+          return json(response, 200, telemetry.listConversations(database, {
+            limit,
+            cursor,
+            from,
+            to,
+            userId,
+            query,
+            fundingSource,
+            anomaly,
+          }));
+        }
+        if (url.pathname === "/v1/admin/diagnostics/export" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const userId = url.searchParams.get("userId") ?? undefined;
+          const taskId = url.searchParams.get("taskId") ?? undefined;
+          const physicalRequestId = url.searchParams.get("physicalRequestId") ?? undefined;
+          let generationAttempt: number | undefined;
+          if (url.searchParams.has("generationAttempt")) {
+            const rawAttempt = url.searchParams.get("generationAttempt")!;
+            if (!/^\d+$/.test(rawAttempt)) throw new WebsiteError(400, "invalid_request", "generationAttempt 参数无效。");
+            generationAttempt = Number(rawAttempt);
+          }
+          const bundle = await exportAdminDiagnostics({
+            accounts,
+            billing,
+            telemetry,
+            runtimes,
+            userId,
+            taskId,
+            physicalRequestId,
+            generationAttempt,
+          });
+          return json(response, 200, bundle);
+        }
         if (url.pathname === "/v1/account/provider") {
           const runtime = await runtimes.get(account.userId);
           if (request.method === "GET") {
@@ -719,7 +802,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     }, trashCleanupIntervalMs);
     trashCleanupTimer.unref?.();
 
-    return { server, auth, accounts, runtimes, database, billing, antiAbuse, healthMonitor, close() {
+    return { server, auth, accounts, runtimes, database, billing, antiAbuse, healthMonitor, telemetry, close() {
       return closingPromise ??= (async () => {
       closing = true;
       healthMonitor.recordEvent({ category: "lifecycle", code: "server_closing", message: "Website server shutting down" });
@@ -730,12 +813,15 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await waitForIdle(() => requests > 0);
+      telemetry.close();
       billing.close();
       database.close();
       })();
     } };
   } catch (error) {
     await startupRuntimes?.close();
+    startupTelemetry?.close();
+    startupBilling?.close();
     database.close();
     throw error;
   }

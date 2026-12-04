@@ -206,6 +206,11 @@ test("L1-L6 architecture lint passes on live repository and catches synthetic vi
       }
       export const badSql = "VACUUM;";
     `);
+    await writeFile(join(fakeRoot, "apps/api/src/website/diagnostics.ts"), `
+      export async function badExport(deps: { runtimes: { get: (id: string) => Promise<unknown> } }) {
+        return deps.runtimes.get("user-1");
+      }
+    `);
     await writeFile(join(fakeRoot, "apps/api/src/website/bad-policy.ts"), `
       export function fail() {
         throw new ModelProviderHttpError("local limit", 429, "local_rate");
@@ -262,6 +267,7 @@ test("L1-L6 architecture lint passes on live repository and catches synthetic vi
       "L3-online-vacuum",
       "L3-unindexed-json-extract",
       "L3-plaintext-pii-column",
+      "L3-diagnostics-lru-bypass",
       "L4-wallet-unauthorized-writer",
       "L4-deletions-journal-single-writer",
       "L4-get-route-wallet-grant",

@@ -5,6 +5,8 @@ import { websiteApi } from "../auth/website-session";
 import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
 import { WebsiteModelAdmin } from "./WebsiteModelAdmin";
 import { WebsiteUsageAdmin, type UnknownBillingCall } from "./WebsiteUsageAdmin";
+import { WebsiteAnalyticsAdmin } from "./WebsiteAnalyticsAdmin";
+import { WebsiteConversationsAdmin } from "./WebsiteConversationsAdmin";
 import { formatCallPurpose, getTrialGrantDecisionMeta } from "./usage-labels";
 
 interface DailyTrendPoint {
@@ -258,10 +260,12 @@ interface AdminUserRow {
   };
 }
 
-type AdminTabId = "overview" | "models" | "usage" | "accounts";
+type AdminTabId = "overview" | "analytics" | "conversations" | "models" | "usage" | "accounts";
 
-const ADMIN_TABS: Array<{ id: AdminTabId; label: string; icon: "bar-chart" | "server" | "receipt" | "users" }> = [
+const ADMIN_TABS: Array<{ id: AdminTabId; label: string; icon: "bar-chart" | "layers" | "file-text" | "server" | "receipt" | "users" }> = [
   { id: "overview", label: "概览与预算", icon: "bar-chart" },
+  { id: "analytics", label: "运营分析", icon: "layers" },
+  { id: "conversations", label: "问答审计", icon: "file-text" },
   { id: "models", label: "平台模型与定价", icon: "server" },
   { id: "usage", label: "费用与对账", icon: "receipt" },
   { id: "accounts", label: "账号管理", icon: "users" },
@@ -318,7 +322,12 @@ const formatDateShort = (iso?: string | null) => {
 const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
 
 function isAdminTab(value: string | null): value is AdminTabId {
-  return value === "overview" || value === "models" || value === "usage" || value === "accounts";
+  return value === "overview"
+    || value === "analytics"
+    || value === "conversations"
+    || value === "models"
+    || value === "usage"
+    || value === "accounts";
 }
 
 /**
@@ -1055,7 +1064,7 @@ export function WebsiteAdminPage() {
                   <div>
                     <h2 className="settings-card__title">额度、防超额与访问策略</h2>
                     <p className="settings-card__desc">
-                      管理访客赠送额度、全站免费总预算上限、超额截断策略与匿名访客入口。不提供其他用户的聊天或材料正文。
+                      管理访客赠送额度、全站免费总预算上限、超额截断策略与匿名访客入口；问答质量抽检与脱敏诊断请前往「问答审计」标签页。
                     </p>
                   </div>
                 </div>
@@ -1357,6 +1366,14 @@ export function WebsiteAdminPage() {
               <p className="settings-note">正在读取网站管理数据…</p>
             </div>
           )
+        ) : null}
+
+        {activeTab === "analytics" ? (
+          <WebsiteAnalyticsAdmin />
+        ) : null}
+
+        {activeTab === "conversations" ? (
+          <WebsiteConversationsAdmin />
         ) : null}
 
         {activeTab === "models" ? (

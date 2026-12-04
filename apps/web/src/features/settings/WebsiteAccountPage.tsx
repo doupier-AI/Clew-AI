@@ -3,6 +3,7 @@ import { Link, useLocation } from "react-router-dom";
 import { useSiteRuntime, useWebsiteAccount } from "../auth/WebsiteSession";
 import { websiteApi, WEBSITE_USAGE_EVENT } from "../auth/website-session";
 import { IconButton, PageHeader, SegmentedControl, StatusBadge } from "../../components/ui";
+import { PrivacyNoticeModal } from "../../components/PrivacyNoticeModal";
 import { AiModelSettingsPage } from "./AiModelSettingsPage";
 
 interface Usage {
@@ -236,6 +237,7 @@ export function WebsiteAccountPanel() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(() => (account ? consumeEmailBindBonusNotice(account.user.id) : ""));
   const [error, setError] = useState("");
+  const [privacyOpen, setPrivacyOpen] = useState(false);
 
   if (!account) return null;
 
@@ -292,6 +294,24 @@ export function WebsiteAccountPanel() {
 
       {account.user.guest ? <WebsiteEmailAccess /> : null}
 
+      <section className="settings-card" aria-label="使用说明与隐私提示">
+        <div className="settings-card__head">
+          <div>
+            <h3 className="settings-card__title">使用说明与隐私提示</h3>
+            <p className="settings-card__desc">
+              了解服务端对话留存、排障脱敏口径、删除与整号注销清除规则及敏感信息提示。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="clew-ui-btn clew-ui-btn--secondary"
+            onClick={() => setPrivacyOpen(true)}
+          >
+            查看详情
+          </button>
+        </div>
+      </section>
+
       <section className="settings-card settings-card--danger" aria-label={account.user.guest ? "删除访客数据" : "注销账号"}>
         <div className="settings-card__head">
           <div>
@@ -343,6 +363,8 @@ export function WebsiteAccountPanel() {
         </form>
         {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
       </section>
+
+      <PrivacyNoticeModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
     </div>
   );
 }

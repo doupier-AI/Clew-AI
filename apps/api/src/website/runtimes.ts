@@ -4,7 +4,15 @@ import { join, resolve, relative, isAbsolute } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAbortReason, DEFAULT_PROVIDER_REGISTRY, ModelProviderHttpError, ModelProviderTimeoutError, type ModelProvider, type ModelProviderRequest, type PhysicalAbortReasonCode } from "@clew/model-gateway";
-import type { ProviderProfile } from "@clew/capture-contracts";
+import type {
+  ProviderProfile,
+  ResearchDocumentExplanationRecord,
+  ResearchTaskRecord,
+  ResearchTermPreviewRecord,
+  TelemetryEventType,
+  TelemetryFundingSource,
+  TelemetryTurnStatus,
+} from "@clew/capture-contracts";
 import { SqliteStore, defaultDataPaths } from "../store.js";
 import { CaptureService } from "../service.js";
 import { LocalAuth } from "../auth.js";
@@ -22,6 +30,52 @@ import { WebsiteConnections } from "./connections.js";
 import { websiteModelNetwork } from "./network.js";
 import { createDocumentParserFromEnvironment } from "../document-parser.js";
 import { meterDocumentParser } from "./parser-meter.js";
+import type { WebsiteTelemetry } from "./telemetry.js";
+
+function detectFeatureEventsFromHttpRequest(request: IncomingMessage): TelemetryEventType[] {
+  const method = request.method ?? "GET";
+  let pathname = "/";
+  try {
+    pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+  } catch {
+    return [];
+  }
+  const events: TelemetryEventType[] = [];
+  if (method === "POST" && pathname === "/v1/document-sessions") {
+    events.push("document_import");
+    const mode = String(request.headers["x-translation-mode"] ?? "none").trim().toLowerCase();
+    if (mode && mode !== "none") events.push("document_translation");
+  } else if (method === "POST" && /^\/v1\/research-sessions\/[^/]+\/imports$/.test(pathname)) {
+    events.push("document_import");
+  } else if (method === "POST" && /^\/v1\/document-sessions\/[^/]+\/translation$/.test(pathname)) {
+    events.push("document_translation");
+  } else if (
+    method === "POST"
+    && (
+      /^\/v1\/research-nodes\/[^/]+\/(?:term-previews|selection-explanations)$/.test(pathname)
+      || /^\/v1\/document-sessions\/[^/]+\/explanations$/.test(pathname)
+    )
+  ) {
+    events.push("term_preview");
+  } else if (
+    method === "POST"
+    && (
+      /^\/v1\/research-term-previews\/[^/]+\/grow$/.test(pathname)
+      || /^\/v1\/document-explanations\/[^/]+\/grow$/.test(pathname)
+    )
+  ) {
+    events.push("node_focus");
+  } else if (method === "POST" && /^\/v1\/research-nodes\/[^/]+\/fork$/.test(pathname)) {
+    events.push("node_fork");
+  } else if (method === "POST" && /^\/v1\/research-nodes\/[^/]+\/children$/.test(pathname)) {
+    events.push("node_divergent");
+  } else if ((method === "GET" || method === "POST") && pathname === "/v1/memory/cloud") {
+    events.push("knowledge_cloud");
+  } else if (method === "GET" && pathname === "/v1/research-map") {
+    events.push("research_map");
+  }
+  return events;
+}
 
 /** One owner-bound service graph, including every background worker, cache and index. */
 export class WebsiteUserRuntime {
@@ -38,7 +92,8 @@ export class WebsiteUserRuntime {
   constructor(readonly account: WebsiteAccount, readonly root: string, readonly store: SqliteStore,
     readonly service: CaptureService, readonly searchDatabase: DatabaseSync,
     readonly handle: ReturnType<typeof createApiHandler>, private readonly accounts: WebsiteAccounts, private readonly connections: WebsiteConnections,
-    private readonly onHealthEvent?: (event: { category: "upstream_error" | "sqlite_busy"; code: string; message: string; statusCode?: number }) => void) {}
+    private readonly onHealthEvent?: (event: { category: "upstream_error" | "sqlite_busy"; code: string; message: string; statusCode?: number }) => void,
+    private readonly telemetry?: WebsiteTelemetry) {}
 
   touch(): void {
     this.lastAccessedAt = Date.now();
@@ -118,7 +173,15 @@ export class WebsiteUserRuntime {
     this.requests.add(request); this.responses.add(response);
     this.handlers += 1;
     response.once("close", () => this.responses.delete(response));
-    try { await this.handle(request, response); } finally { this.requests.delete(request); this.handlers -= 1; this.touch(); }
+    try {
+      await this.handle(request, response);
+      if (this.telemetry && response.statusCode >= 200 && response.statusCode < 400) {
+        const events = detectFeatureEventsFromHttpRequest(request);
+        for (const eventType of events) {
+          this.telemetry.recordEvent({ userId: this.account.userId, eventType });
+        }
+      }
+    } finally { this.requests.delete(request); this.handlers -= 1; this.touch(); }
   }
   async manage<T>(run: () => Promise<T>): Promise<T> {
     this.accounts.requireActive(this.account.userId);
@@ -182,6 +245,7 @@ export class WebsiteRuntimes {
       idleTtlMs?: number;
       evictionIntervalMs?: number;
       onHealthEvent?: (event: { category: "upstream_error" | "sqlite_busy"; code: string; message: string; statusCode?: number }) => void;
+      telemetry?: WebsiteTelemetry;
     } = {}) {
     this.maxActiveRuntimes = Math.max(
       1,
@@ -276,7 +340,7 @@ export class WebsiteRuntimes {
       const semanticSearch = createKeywordSearchModule({ reader: store, searchStore: new SemanticSearchSqliteStore(searchDatabase) });
       const handle = createApiHandler(service, new LocalAuth(store), { semanticSearch,
         websiteAccess: { validate: this.validate, authorized: request => runtime!.requests.has(request) } });
-      runtime = new WebsiteUserRuntime(account, root, store, service, searchDatabase, handle, this.accounts, this.connections, this.options.onHealthEvent);
+      runtime = new WebsiteUserRuntime(account, root, store, service, searchDatabase, handle, this.accounts, this.connections, this.options.onHealthEvent, this.options.telemetry);
       const meter = new WebsiteMeter(this.billing, account.userId, profile => runtime!.validateProfile(profile), undefined, (profile, model) => ({
         source: this.connections.get(profile.id) ? "platform" : "personal", prices: this.connections.prices(profile.id, model),
         authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
@@ -300,6 +364,17 @@ export class WebsiteRuntimes {
       service.setProviderProfilesChangedListener(() => {
         this.syncHasPersonalProvider(account.userId, store);
       });
+      if (this.options.telemetry) {
+        service.setResearchTaskTerminalListener((task) => {
+          this.recordTaskTurnTelemetry(account.userId, store, task);
+        });
+        service.setTermPreviewTerminalListener((preview) => {
+          this.recordTermPreviewTelemetry(account.userId, store, preview);
+        });
+        service.setDocumentExplanationTerminalListener((explanation) => {
+          this.recordDocumentExplanationTelemetry(account.userId, store, explanation);
+        });
+      }
       await this.syncConnections(runtime);
       if (!this.connections.get("website-platform")) {
         const profile = store.getProviderProfile("website-platform");
@@ -383,6 +458,236 @@ export class WebsiteRuntimes {
       (profile) => profile.managedBy !== "platform" && !this.connections.get(profile.id) && profile.credentialConfigured === true,
     );
     this.accounts.setHasPersonalProvider(userId, hasPersonal);
+  }
+  private resolveTelemetryFundingSource(
+    store: SqliteStore,
+    physicalRows: Array<Record<string, any>>,
+    profileId: string | undefined,
+  ): TelemetryFundingSource {
+    const physicalFunding = physicalRows.find((row) => typeof row.fundingSource === "string")?.fundingSource;
+    if (physicalFunding === "platform" || physicalFunding === "personal" || physicalFunding === "subscription") {
+      return physicalFunding;
+    }
+    if (profileId) {
+      if (this.connections.get(profileId)) return "platform";
+      const profile = store.getProviderProfile(profileId);
+      if (profile?.providerId === "openai-codex-subscription" || profile?.providerId === "openai-chatgpt-plan") {
+        return "subscription";
+      }
+      return "personal";
+    }
+    return "unknown";
+  }
+  private recordTaskTurnTelemetry(userId: string, store: SqliteStore, task: ResearchTaskRecord): void {
+    const telemetry = this.options.telemetry;
+    if (!telemetry) return;
+    const inputMessage = store.getResearchMessage(task.inputMessageId);
+    const outputMessage = store.getResearchMessage(task.outputMessageId);
+    if (!inputMessage || inputMessage.isInheritedPrefix) return;
+
+    const attempt = task.generationAttempt ?? 1;
+    const physicalRows = this.billing.requestsByRefs(userId, {
+      workflowRunIds: [task.id],
+      physicalRequestIds: [],
+    }) as Array<Record<string, any>>;
+
+    // 重新生成（attempt > 1）时，inputMessage.submittedAt 与 task.createdAt 保留首轮时间，必须改用本轮 startedAt 避免延迟失真误标 slow。
+    const attemptStartIso = attempt > 1
+      ? (task.startedAt ?? task.updatedAt ?? task.createdAt)
+      : (inputMessage.submittedAt ?? task.createdAt);
+    const attemptStartMs = Date.parse(attemptStartIso);
+    const attemptPhysicalRows = attempt > 1 && Number.isFinite(attemptStartMs)
+      ? physicalRows.filter((row) => typeof row.createdAt === "string" && Date.parse(row.createdAt) >= attemptStartMs - 1_000)
+      : physicalRows;
+    const scopedPhysicalRows = attemptPhysicalRows.length > 0 ? attemptPhysicalRows : physicalRows;
+
+    const firstByteAt = scopedPhysicalRows
+      .map((row) => (typeof row.firstByteAt === "string" ? row.firstByteAt : null))
+      .filter((v): v is string => Boolean(v))
+      .sort()[0] ?? null;
+
+    const profileId = task.executionIntent?.model.connectionId ?? task.executionIntent?.model.providerProfileId;
+    const fundingSource = this.resolveTelemetryFundingSource(store, scopedPhysicalRows, profileId);
+
+    const quotaStopped = task.completionMetadata?.quotaStopped === true;
+    const status: TelemetryTurnStatus = quotaStopped
+      ? "quota_stopped"
+      : task.status === "failed"
+        ? "failed"
+        : task.status === "stopped"
+          ? "stopped"
+          : "completed";
+    const purpose = outputMessage?.termPreviewId ? "term_preview" : "direct_chat";
+    const model = task.executionIntent?.model.model ?? task.model ?? "unknown";
+    const submittedAt = attemptStartIso;
+    const completedAt = task.completedAt ?? task.updatedAt;
+    const responseText = outputMessage?.content ?? "";
+    const toolsDegraded = Boolean(outputMessage?.toolsDegradedNotice);
+
+    telemetry.recordTurn({
+      id: `${task.id}:${attempt}`,
+      userId,
+      sessionId: task.sessionId,
+      nodeId: task.nodeId ?? task.sessionId,
+      taskId: task.id,
+      generationAttempt: attempt,
+      purpose,
+      fundingSource,
+      model,
+      submittedAt,
+      firstByteAt,
+      completedAt,
+      status,
+      promptText: inputMessage.content ?? "",
+      responseText,
+      isStopped: task.status === "stopped",
+      isRegenerated: attempt > 1,
+      isQuotaStopped: quotaStopped,
+      isFailed: task.status === "failed",
+      isToolsDegraded: toolsDegraded,
+    });
+
+    telemetry.recordDailyActive(userId, submittedAt);
+    telemetry.recordEvent({
+      id: `ev:${purpose}:${task.id}:${attempt}`,
+      userId,
+      eventType: purpose === "term_preview" ? "term_preview" : "direct_chat",
+      occurredAt: submittedAt,
+    });
+
+    const usedWebSearch = Boolean(
+      outputMessage?.webSearch?.calls?.length
+      || outputMessage?.nativeWebSearch?.calls?.length
+      || store.listMessageProcessSteps(task.outputMessageId, attempt).some((step) => step.kind === "tool_call" && step.toolName === "web_search"),
+    );
+    if (usedWebSearch) {
+      telemetry.recordEvent({
+        id: `ev:web_search:${task.id}:${attempt}`,
+        userId,
+        eventType: "web_search",
+        occurredAt: completedAt,
+      });
+    }
+
+    if (/(?:^|\n)```(?:viz|mermaid)\b/i.test(responseText)) {
+      telemetry.recordEvent({
+        id: `ev:visualization:${task.id}:${attempt}`,
+        userId,
+        eventType: "visualization",
+        occurredAt: completedAt,
+      });
+    }
+  }
+  private recordTermPreviewTelemetry(userId: string, store: SqliteStore, preview: ResearchTermPreviewRecord): void {
+    const telemetry = this.options.telemetry;
+    if (!telemetry) return;
+    const attempt = preview.generationAttempt ?? 1;
+    const physicalRows = this.billing.requestsByRefs(userId, {
+      workflowRunIds: [preview.id],
+      physicalRequestIds: [],
+    }) as Array<Record<string, any>>;
+    const submittedAt = attempt > 1 ? (preview.startedAt ?? preview.updatedAt) : (preview.startedAt ?? preview.createdAt);
+    const completedAt = preview.completedAt ?? preview.updatedAt;
+    const firstByteAt = physicalRows
+      .map((row) => (typeof row.firstByteAt === "string" ? row.firstByteAt : null))
+      .filter((v): v is string => Boolean(v))
+      .sort()[0] ?? null;
+    const profileId = preview.executionIntent?.model.connectionId ?? preview.executionIntent?.model.providerProfileId;
+    const fundingSource = this.resolveTelemetryFundingSource(store, physicalRows, profileId);
+    const quotaStopped = preview.completionMetadata?.quotaStopped === true;
+    const status: TelemetryTurnStatus = quotaStopped
+      ? "quota_stopped"
+      : preview.status === "failed"
+        ? "failed"
+        : "completed";
+    const promptText = preview.answerInput?.question?.trim() || preview.marker?.text || "";
+    const responseText = preview.content ?? "";
+    const model = preview.executionIntent?.model.model ?? preview.model ?? "unknown";
+
+    telemetry.recordTurn({
+      id: `${preview.id}:${attempt}`,
+      userId,
+      sessionId: preview.sessionId,
+      nodeId: preview.nodeId,
+      taskId: preview.id,
+      generationAttempt: attempt,
+      purpose: "term_preview",
+      fundingSource,
+      model,
+      submittedAt,
+      firstByteAt,
+      completedAt,
+      status,
+      promptText,
+      responseText,
+      isStopped: false,
+      isRegenerated: attempt > 1,
+      isQuotaStopped: quotaStopped,
+      isFailed: preview.status === "failed",
+    });
+    telemetry.recordDailyActive(userId, submittedAt);
+    telemetry.recordEvent({
+      id: `ev:term_preview:${preview.id}:${attempt}`,
+      userId,
+      eventType: "term_preview",
+      occurredAt: submittedAt,
+    });
+  }
+  private recordDocumentExplanationTelemetry(userId: string, store: SqliteStore, explanation: ResearchDocumentExplanationRecord): void {
+    const telemetry = this.options.telemetry;
+    if (!telemetry) return;
+    const physicalRows = this.billing.requestsByRefs(userId, {
+      workflowRunIds: [explanation.id],
+      physicalRequestIds: [],
+    }) as Array<Record<string, any>>;
+    const submittedAt = explanation.startedAt ?? explanation.createdAt;
+    const completedAt = explanation.completedAt ?? explanation.updatedAt;
+    const firstByteAt = physicalRows
+      .map((row) => (typeof row.firstByteAt === "string" ? row.firstByteAt : null))
+      .filter((v): v is string => Boolean(v))
+      .sort()[0] ?? null;
+    const profileId = explanation.executionIntent?.model.connectionId
+      ?? explanation.executionIntent?.model.providerProfileId
+      ?? explanation.model?.connectionId
+      ?? explanation.model?.providerProfileId;
+    const fundingSource = this.resolveTelemetryFundingSource(store, physicalRows, profileId);
+    const quotaStopped = explanation.completionMetadata?.quotaStopped === true;
+    const status: TelemetryTurnStatus = quotaStopped
+      ? "quota_stopped"
+      : explanation.status === "failed"
+        ? "failed"
+        : "completed";
+    const promptText = explanation.marker?.text ?? "";
+    const responseText = explanation.content ?? "";
+    const model = explanation.executionIntent?.model.model ?? explanation.model?.model ?? "unknown";
+
+    telemetry.recordTurn({
+      id: `${explanation.id}:1`,
+      userId,
+      sessionId: explanation.sessionId,
+      nodeId: explanation.nodeId,
+      taskId: explanation.id,
+      generationAttempt: 1,
+      purpose: "document_explanation",
+      fundingSource,
+      model,
+      submittedAt,
+      firstByteAt,
+      completedAt,
+      status,
+      promptText,
+      responseText,
+      isStopped: false,
+      isQuotaStopped: quotaStopped,
+      isFailed: explanation.status === "failed",
+    });
+    telemetry.recordDailyActive(userId, submittedAt);
+    telemetry.recordEvent({
+      id: `ev:document_explanation:${explanation.id}`,
+      userId,
+      eventType: "term_preview",
+      occurredAt: submittedAt,
+    });
   }
   async backfillHasPersonalProviderOnce(): Promise<void> {
     const markerKey = "backfilled_has_personal_provider_v1";

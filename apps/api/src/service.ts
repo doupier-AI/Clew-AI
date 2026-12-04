@@ -224,12 +224,28 @@ export class CaptureService {
 
   private tokenUsageExternalSource?: TokenUsageExternalSource;
   private onProviderProfilesChanged?: () => void;
+  private onResearchTaskTerminal?: (task: ResearchTaskRecord) => void | Promise<void>;
+  private onTermPreviewTerminal?: (preview: import("@clew/capture-contracts").ResearchTermPreviewRecord) => void | Promise<void>;
+  private onDocumentExplanationTerminal?: (explanation: import("@clew/capture-contracts").ResearchDocumentExplanationRecord) => void | Promise<void>;
   setTokenUsageExternalSource(source: TokenUsageExternalSource | undefined): void {
     this.tokenUsageExternalSource = source;
     this.tokenUsage.setExternalSource(source);
   }
   setProviderProfilesChangedListener(listener: (() => void) | undefined): void {
     this.onProviderProfilesChanged = listener;
+  }
+  setResearchTaskTerminalListener(listener: ((task: ResearchTaskRecord) => void | Promise<void>) | undefined): void {
+    this.onResearchTaskTerminal = listener;
+  }
+  setTermPreviewTerminalListener(
+    listener: ((preview: import("@clew/capture-contracts").ResearchTermPreviewRecord) => void | Promise<void>) | undefined,
+  ): void {
+    this.onTermPreviewTerminal = listener;
+  }
+  setDocumentExplanationTerminalListener(
+    listener: ((explanation: import("@clew/capture-contracts").ResearchDocumentExplanationRecord) => void | Promise<void>) | undefined,
+  ): void {
+    this.onDocumentExplanationTerminal = listener;
   }
 
   constructor(
@@ -331,6 +347,7 @@ export class CaptureService {
           }
         }
       },
+      onTaskTerminal: (task) => this.onResearchTaskTerminal?.(task),
     });
     this.researchImports = new ResearchImportService(this.store, join(this.artifactRoot, "research-imports"), {
       documentParser: this.options.documentParser,
@@ -348,6 +365,7 @@ export class CaptureService {
       personalization: () => this.getPersonalizationSettings().preferences,
       translationRoute: () => this.resolveTranslationRoute(),
       onExplanationGrown: (task) => this.prepareCompletedAnswerTermMarkers(task),
+      onExplanationTerminal: (explanation) => this.onDocumentExplanationTerminal?.(explanation),
       provider: {
         translateBatch: async input => {
           const gateway = await this.gatewayForExecutionIntent(input.model, "translation");
@@ -404,6 +422,7 @@ export class CaptureService {
     this.termDetection = new TermDetectionService();
     this.termPreviews = new ResearchTermPreviewService(this.store, {
       onAnswerCompleted: task => this.prepareCompletedAnswerTermMarkers(task),
+      onPreviewTerminal: (preview) => this.onTermPreviewTerminal?.(preview),
       research: this.research,
       parentChainContext: this.parentChainContext,
       weakMarkerPreferences: () => this.getWeakMarkerSettings(),

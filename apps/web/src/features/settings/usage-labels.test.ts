@@ -1,11 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { KNOWN_CALL_PURPOSES, TRIAL_GRANT_DECISIONS, type TokenUsageCallStatus } from "@clew/capture-contracts";
+import {
+  KNOWN_CALL_PURPOSES,
+  TELEMETRY_ANOMALY_FLAGS,
+  TELEMETRY_EVENT_TYPES,
+  TELEMETRY_FUNDING_SOURCES,
+  TELEMETRY_TURN_STATUSES,
+  TRIAL_GRANT_DECISIONS,
+  type TokenUsageCallStatus,
+} from "@clew/capture-contracts";
 import {
   CALL_PURPOSE_LABELS,
   CALL_STATUS_META,
+  TELEMETRY_ANOMALY_META,
+  TELEMETRY_EVENT_LABELS,
+  TELEMETRY_FUNDING_META,
+  TELEMETRY_TURN_STATUS_META,
   TRIAL_GRANT_DECISION_META,
   formatCallPurpose,
+  formatTelemetryEvent,
   getCallStatusMeta,
+  getTelemetryAnomalyMeta,
+  getTelemetryFundingMeta,
+  getTelemetryTurnStatusMeta,
   getTrialGrantDecisionMeta,
 } from "./usage-labels";
 
@@ -51,5 +67,24 @@ describe("管理台用途与状态字典与共享契约对齐", () => {
       expect(getTrialGrantDecisionMeta(decision)).toEqual(TRIAL_GRANT_DECISION_META[decision]);
     }
     expect(getTrialGrantDecisionMeta(null)).toBeNull();
+  });
+
+  it("所有批次 3 遥测与问答审计枚举与共享契约强类型对齐", () => {
+    for (const ev of TELEMETRY_EVENT_TYPES) {
+      expect(TELEMETRY_EVENT_LABELS[ev]).toBeTruthy();
+      expect(formatTelemetryEvent(ev)).toBe(TELEMETRY_EVENT_LABELS[ev]);
+    }
+    for (const flag of TELEMETRY_ANOMALY_FLAGS) {
+      expect(TELEMETRY_ANOMALY_META[flag].label).toBeTruthy();
+      expect(getTelemetryAnomalyMeta(flag)).toEqual(TELEMETRY_ANOMALY_META[flag]);
+    }
+    for (const src of TELEMETRY_FUNDING_SOURCES) {
+      expect(TELEMETRY_FUNDING_META[src].label).toBeTruthy();
+      expect(getTelemetryFundingMeta(src)).toEqual(TELEMETRY_FUNDING_META[src]);
+    }
+    for (const st of TELEMETRY_TURN_STATUSES) {
+      expect(TELEMETRY_TURN_STATUS_META[st].label).toBeTruthy();
+      expect(getTelemetryTurnStatusMeta(st)).toEqual(TELEMETRY_TURN_STATUS_META[st]);
+    }
   });
 });

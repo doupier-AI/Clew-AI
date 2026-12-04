@@ -2,13 +2,19 @@ import { open, readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { WebsiteAccounts, WebsiteAccount } from "./accounts.js";
 import type { WebsiteRuntimes } from "./runtimes.js";
+import type { WebsiteTelemetry } from "./telemetry.js";
 
 interface Deletion { userId: string; dataKey: string; createdAt: string }
 /** Keep this append-only file when restoring an older backup. It contains no email or body. */
 export class WebsiteDeletions {
   private readonly file: string;
   private queue: Promise<void> = Promise.resolve();
-  constructor(private readonly root: string, private readonly accounts: WebsiteAccounts, private readonly runtimes: WebsiteRuntimes) {
+  constructor(
+    private readonly root: string,
+    private readonly accounts: WebsiteAccounts,
+    private readonly runtimes: WebsiteRuntimes,
+    private readonly telemetry?: Pick<WebsiteTelemetry, "deleteUserTurns">,
+  ) {
     this.file = join(root, "deletions.jsonl");
   }
   async remove(account: WebsiteAccount): Promise<void> {
@@ -35,12 +41,19 @@ export class WebsiteDeletions {
   }
   private async apply(record: Deletion): Promise<void> {
     this.accounts.database.prepare("INSERT OR IGNORE INTO website_claims VALUES (?,?)").run(record.userId, record.createdAt);
+    // 无论账号行是否已不存在或已是 deleted，均幂等清理中央审计库中的问答正文，防止恢复旧备份后正文复活。
+    this.telemetry?.deleteUserTurns(record.userId);
     const account = this.accounts.get(record.userId);
     if (!account) return;
     if (account.dataKey !== record.dataKey) throw new Error("Deletion journal owner mismatch");
     this.accounts.beginDeletion(account.userId);
-    await this.runtimes.removeUser(account);
-    this.accounts.finishDeletion(account.userId);
+    try {
+      await this.runtimes.removeUser(account);
+      this.accounts.finishDeletion(account.userId);
+    } finally {
+      // 二次幂等清理：覆盖 removeUser 中止并排空在途生成任务时可能刚落入队列的终态记录，即便中途失败也不残留。
+      this.telemetry?.deleteUserTurns(record.userId);
+    }
   }
   async close(): Promise<void> { await this.queue; }
 }

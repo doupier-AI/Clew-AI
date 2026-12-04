@@ -238,7 +238,7 @@ export function SettingsModal() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (pendingAction) return;
-      const openSubDialog = document.querySelector(".clew-dialog-backdrop, .model-picker-menu");
+      const openSubDialog = document.querySelector(".clew-dialog-backdrop, .model-picker-menu, .privacy-notice-scrim");
       if (openSubDialog) return;
       event.preventDefault();
       guarded(performClose);

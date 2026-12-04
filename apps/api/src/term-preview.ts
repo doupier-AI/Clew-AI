@@ -62,6 +62,8 @@ export class ResearchTermPreviewConflictError extends Error {
 
 export interface ResearchTermPreviewServiceOptions {
   onAnswerCompleted?: (task: import("@clew/capture-contracts").ResearchTaskRecord) => Promise<void>;
+  /** 划词/弱标记解释进入终态（completed / failed / stopped）后的只读观测回调。 */
+  onPreviewTerminal?: (preview: ResearchTermPreviewRecord) => void | Promise<void>;
   research: ResearchSessionService;
   parentChainContext: ParentChainContextService;
   weakMarkerPreferences?: () => WeakMarkerPreferences;
@@ -499,6 +501,10 @@ export class ResearchTermPreviewService {
       if (runExecutionId) this.store.releaseResearchTermPreviewExecution(runExecutionId);
       if (controller && this.controllers.get(id) === controller) this.controllers.delete(id);
       this.active -= 1;
+      const terminal = this.store.getResearchTermPreview(id);
+      if (terminal && (terminal.status === "completed" || terminal.status === "failed")) {
+        await Promise.resolve(this.options.onPreviewTerminal?.(terminal)).catch(() => undefined);
+      }
     }
   }
 
