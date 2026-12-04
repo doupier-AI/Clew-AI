@@ -3,7 +3,7 @@ import { access, mkdir, rm, lstat } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { createAbortReason, DEFAULT_PROVIDER_REGISTRY, type ModelProvider, type ModelProviderRequest, type PhysicalAbortReasonCode } from "@clew/model-gateway";
+import { createAbortReason, DEFAULT_PROVIDER_REGISTRY, ModelProviderHttpError, ModelProviderTimeoutError, type ModelProvider, type ModelProviderRequest, type PhysicalAbortReasonCode } from "@clew/model-gateway";
 import type { ProviderProfile } from "@clew/capture-contracts";
 import { SqliteStore, defaultDataPaths } from "../store.js";
 import { CaptureService } from "../service.js";
@@ -37,7 +37,8 @@ export class WebsiteUserRuntime {
   private static nextAccessSeq = 0;
   constructor(readonly account: WebsiteAccount, readonly root: string, readonly store: SqliteStore,
     readonly service: CaptureService, readonly searchDatabase: DatabaseSync,
-    readonly handle: ReturnType<typeof createApiHandler>, private readonly accounts: WebsiteAccounts, private readonly connections: WebsiteConnections) {}
+    readonly handle: ReturnType<typeof createApiHandler>, private readonly accounts: WebsiteAccounts, private readonly connections: WebsiteConnections,
+    private readonly onHealthEvent?: (event: { category: "upstream_error" | "sqlite_busy"; code: string; message: string; statusCode?: number }) => void) {}
 
   touch(): void {
     this.lastAccessedAt = Date.now();
@@ -79,6 +80,16 @@ export class WebsiteUserRuntime {
       owner.calls += 1;
       return { ...request, signal: request.signal ? AbortSignal.any([request.signal, owner.lifetime.signal]) : owner.lifetime.signal };
     };
+    const reportError = (error: unknown) => {
+      if (!owner.onHealthEvent) return;
+      if (error instanceof ModelProviderTimeoutError) {
+        owner.onHealthEvent({ category: "upstream_error", code: "upstream_timeout", message: error.message });
+      } else if (error instanceof ModelProviderHttpError && (error.status === 429 || error.status >= 500)) {
+        owner.onHealthEvent({ category: "upstream_error", code: error.code ?? `upstream_${error.status}`, message: error.message, statusCode: error.status });
+      } else if ((error as { code?: unknown })?.code === "SQLITE_BUSY" || (error instanceof Error && /SQLITE_BUSY|database is locked/i.test(error.message))) {
+        owner.onHealthEvent({ category: "sqlite_busy", code: "sqlite_busy", message: error instanceof Error ? error.message : String(error) });
+      }
+    };
     return new Proxy(provider, { get(target, property) {
       if (["generateGroundedResearch", "agentChat"].includes(String(property)) && typeof Reflect.get(target, property) === "function") return async (...args: any[]) => {
         const request: ModelProviderRequest = property === "agentChat" ? args[2]?.request ?? { prompt: "", model: args[2]?.model ?? profile.model } : args[0];
@@ -86,15 +97,15 @@ export class WebsiteUserRuntime {
         try {
           return property === "agentChat" ? await Reflect.get(target, property).call(target, args[0], args[1], { ...args[2], request: input, signal: input.signal })
             : await Reflect.get(target, property).call(target, { ...args[0], ...input });
-        } finally { owner.calls -= 1; }
+        } catch (error) { reportError(error); throw error; } finally { owner.calls -= 1; }
       };
       if (property === "complete") return async (request: ModelProviderRequest) => {
         const input = begin(request);
-        try { return await target.complete(input); } finally { owner.calls -= 1; }
+        try { return await target.complete(input); } catch (error) { reportError(error); throw error; } finally { owner.calls -= 1; }
       };
       if (property === "completeStream" && target.completeStream) return async function* (request: ModelProviderRequest) {
         const input = begin(request);
-        try { yield* target.completeStream!(input); } finally { owner.calls -= 1; }
+        try { yield* target.completeStream!(input); } catch (error) { reportError(error); throw error; } finally { owner.calls -= 1; }
       };
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -170,6 +181,7 @@ export class WebsiteRuntimes {
       maxActiveRuntimes?: number;
       idleTtlMs?: number;
       evictionIntervalMs?: number;
+      onHealthEvent?: (event: { category: "upstream_error" | "sqlite_busy"; code: string; message: string; statusCode?: number }) => void;
     } = {}) {
     this.maxActiveRuntimes = Math.max(
       1,
@@ -191,6 +203,9 @@ export class WebsiteRuntimes {
   }
   activeRuntimeCount(): number {
     return this.loaded.size;
+  }
+  maxRuntimeLimit(): number {
+    return this.maxActiveRuntimes;
   }
   directory(account: WebsiteAccount): string {
     if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(account.dataKey)) throw new Error("Invalid account data key");
@@ -261,7 +276,7 @@ export class WebsiteRuntimes {
       const semanticSearch = createKeywordSearchModule({ reader: store, searchStore: new SemanticSearchSqliteStore(searchDatabase) });
       const handle = createApiHandler(service, new LocalAuth(store), { semanticSearch,
         websiteAccess: { validate: this.validate, authorized: request => runtime!.requests.has(request) } });
-      runtime = new WebsiteUserRuntime(account, root, store, service, searchDatabase, handle, this.accounts, this.connections);
+      runtime = new WebsiteUserRuntime(account, root, store, service, searchDatabase, handle, this.accounts, this.connections, this.options.onHealthEvent);
       const meter = new WebsiteMeter(this.billing, account.userId, profile => runtime!.validateProfile(profile), undefined, (profile, model) => ({
         source: this.connections.get(profile.id) ? "platform" : "personal", prices: this.connections.prices(profile.id, model),
         authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",

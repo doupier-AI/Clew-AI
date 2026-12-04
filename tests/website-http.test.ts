@@ -1816,3 +1816,70 @@ test("admin /v1/admin/accounts exposes single-JOIN metadata & filters, /v1/admin
   assert.equal(metrics.summary.totalSpendCny, 0.02);
   assert.equal(metrics.topAccounts[0]!.email, "paying@example.com");
 });
+
+test("GET /v1/admin/system/health enforces admin guard, reads backup-status.json read-only, bounds buffer at 500, and redacts secrets", async (t) => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+
+  const admin = await h.login("admin@example.com");
+  const regular = await h.login("member@example.com");
+
+  // Non-admin receives 403.
+  assert.equal((await h.request("/v1/admin/system/health", regular.cookie)).status, 403);
+
+  // Stage /data/backup-status.json written by online-backup (outside /backups).
+  const createdAt = new Date(Date.now() - 30 * 60_000).toISOString();
+  await writeFile(join(h.root, "backup-status.json"), JSON.stringify({
+    version: 1,
+    mode: "online",
+    name: "2026-12-04T08-00-00-000Z-abc",
+    createdAt,
+    durationMs: 142,
+    ok: true,
+    release: "sha-s4-test",
+    databaseCount: 3,
+  }));
+
+  // Emit > 500 events with secret/Bearer/cookie patterns to verify ring buffer cap & whitelist redaction.
+  for (let i = 0; i < 515; i += 1) {
+    h.healthMonitor.recordEvent({
+      category: "upstream_error",
+      code: "upstream_502",
+      message: `err #${i} Authorization: Bearer secret-jwt-${i} sk-liveSecretKey999 cookie=session_abc_${i}`,
+      route: `/v1/research/chat?token=leak_${i}`,
+      statusCode: 502,
+    });
+  }
+
+  const res = await h.request("/v1/admin/system/health", admin.cookie);
+  assert.equal(res.status, 200);
+  const snap = await res.json() as {
+    process: { nodeVersion: string; uptimeSec: number; releaseSha: string };
+    memory: { rssMb: number; heapUsedMb: number };
+    runtimes: { active: number; max: number };
+    disk: { totalBytes: number; availableBytes: number } | null;
+    backup: { mode: string; durationMs: number; ok: boolean; databaseCount: number } | null;
+    eventStats: { totalEvents: number; bufferSize: number; maxBufferSize: number; byCategory: Record<string, number> };
+    recentEvents: Array<{ message: string; route?: string }>;
+    checkupBundle: { schemaVersion: number; recentEvents: Array<{ message: string; route?: string }> };
+  };
+
+  assert.equal(snap.process.nodeVersion, process.version);
+  assert.ok(snap.memory.rssMb > 0);
+  assert.ok(snap.runtimes.max >= 1);
+  assert.equal(snap.backup?.mode, "online");
+  assert.equal(snap.backup?.durationMs, 142);
+  assert.equal(snap.backup?.databaseCount, 3);
+  assert.equal(snap.eventStats.maxBufferSize, 500);
+  assert.equal(snap.eventStats.bufferSize, 500);
+  assert.ok(snap.eventStats.totalEvents >= 515);
+  assert.equal(snap.checkupBundle.schemaVersion, 1);
+
+  const rawBundle = JSON.stringify(snap.checkupBundle);
+  assert.equal(rawBundle.includes("secret-jwt"), false);
+  assert.equal(rawBundle.includes("sk-liveSecretKey999"), false);
+  assert.equal(rawBundle.includes("session_abc"), false);
+  assert.equal(rawBundle.includes("leak_"), false);
+  assert.ok(snap.recentEvents[0]!.message.includes("[REDACTED"));
+  assert.equal(snap.recentEvents[0]!.route, "/v1/research/chat");
+});

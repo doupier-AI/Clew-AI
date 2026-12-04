@@ -74,6 +74,67 @@ interface CostMetricsReport {
   }>;
 }
 
+interface SystemHealthSnapshot {
+  generatedAt: string;
+  process: {
+    uptimeSec: number;
+    nodeVersion: string;
+    pid: number;
+    releaseSha: string;
+  };
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    externalMb: number;
+  };
+  runtimes: {
+    active: number;
+    max: number;
+  };
+  disk: {
+    totalBytes: number;
+    availableBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  } | null;
+  backup: {
+    version: number;
+    mode: string;
+    name: string;
+    createdAt: string;
+    durationMs: number;
+    ok: boolean;
+    release: string;
+    databaseCount: number;
+    ageHours: number;
+  } | null;
+  billing: {
+    enabled: boolean;
+    configured: boolean;
+    globalAvailableCny: number;
+    spentCny: number;
+    estimatedSettledCny: number;
+    unknownCount: number;
+  };
+  eventStats: {
+    totalEvents: number;
+    bufferSize: number;
+    maxBufferSize: number;
+    byCategory: Record<string, number>;
+  };
+  recentEvents: Array<{
+    id: number;
+    at: string;
+    category: string;
+    code: string;
+    message: string;
+    route?: string;
+    statusCode?: number;
+  }>;
+  checkupBundle: Record<string, unknown>;
+}
+
 interface AdminData {
   configured: boolean;
   model?: string;
@@ -205,11 +266,12 @@ export function WebsiteAdminPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // Tab 1: 趋势天数切换 & 成本/缓存看板
+  // Tab 1: 趋势天数切换 & 成本/缓存看板 & 系统健康
   const [trendRange, setTrendRange] = useState<"7" | "30">("7");
   const [costDays, setCostDays] = useState<"1" | "7" | "30">("7");
   const [costSource, setCostSource] = useState<"platform" | "personal" | "all">("platform");
   const [costMetrics, setCostMetrics] = useState<CostMetricsReport>();
+  const [systemHealth, setSystemHealth] = useState<SystemHealthSnapshot>();
   // Tab 3: 从概览 KPI 快捷跳转至「待核对」筛选
   const [usageInitialMode, setUsageInitialMode] = useState<"all" | "pending">("all");
   // Tab 4: 账号搜索与筛选 + 游标分页
@@ -295,11 +357,21 @@ export function WebsiteAdminPage() {
     }
   }, [isAdmin, costDays, costSource]);
 
+  const refreshSystemHealth = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const health = await websiteApi<SystemHealthSnapshot>("/v1/admin/system/health");
+      setSystemHealth(health);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取系统健康指标失败。");
+    }
+  }, [isAdmin]);
+
   const refresh = useCallback(async () => {
     if (!isAdmin) return;
     setError("");
-    await Promise.all([refreshBilling(), refreshCostMetrics(), loadAccounts({ append: false })]);
-  }, [isAdmin, refreshBilling, refreshCostMetrics, loadAccounts]);
+    await Promise.all([refreshBilling(), refreshCostMetrics(), refreshSystemHealth(), loadAccounts({ append: false })]);
+  }, [isAdmin, refreshBilling, refreshCostMetrics, refreshSystemHealth, loadAccounts]);
 
   useEffect(() => {
     if (isAdmin) void refreshBilling();
@@ -308,6 +380,10 @@ export function WebsiteAdminPage() {
   useEffect(() => {
     if (isAdmin) void refreshCostMetrics();
   }, [isAdmin, refreshCostMetrics]);
+
+  useEffect(() => {
+    if (isAdmin) void refreshSystemHealth();
+  }, [isAdmin, refreshSystemHealth]);
 
   useEffect(() => {
     if (isAdmin) void loadAccounts({ append: false });
@@ -744,6 +820,103 @@ export function WebsiteAdminPage() {
                   </>
                 ) : (
                   <p className="settings-note">暂无趋势数据。</p>
+                )}
+              </section>
+
+              {/* 系统健康与线上体检 */}
+              <section className="settings-card" aria-label="系统健康与线上体检">
+                <div className="settings-card__head">
+                  <div>
+                    <h2 className="settings-card__title">系统健康与线上体检</h2>
+                    <p className="settings-card__desc">
+                      实时汇总容器内存、活跃 Runtime、数据盘剩余空间、最近在线热备与脱敏异常事件（不含密钥与用户正文）。
+                    </p>
+                  </div>
+                  <div className="settings-row__inline">
+                    <button
+                      type="button"
+                      className="clew-ui-btn clew-ui-btn--secondary"
+                      disabled={!systemHealth}
+                      onClick={() => {
+                        if (!systemHealth) return;
+                        void (async () => {
+                          try {
+                            await navigator.clipboard.writeText(JSON.stringify(systemHealth.checkupBundle, null, 2));
+                            setMessage("已复制脱敏 AI 线上体检包（JSON）到剪贴板。");
+                            setError("");
+                          } catch {
+                            setError("浏览器剪贴板权限受限，请展开下方预览手动复制。");
+                          }
+                        })();
+                      }}
+                    >
+                      一键复制 AI 线上体检包（JSON）
+                    </button>
+                  </div>
+                </div>
+
+                {systemHealth ? (
+                  <>
+                    <div className="admin-kpi-grid">
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">进程与内存（RSS）</span>
+                        <span className="admin-kpi-card__value">{systemHealth.memory.rssMb} MB</span>
+                        <span className="admin-kpi-card__sub">
+                          堆已用 {systemHealth.memory.heapUsedMb} / {systemHealth.memory.heapTotalMb} MB · 运行 {Math.floor(systemHealth.process.uptimeSec / 60)} 分钟
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">活跃用户 Runtime</span>
+                        <span className="admin-kpi-card__value">
+                          {systemHealth.runtimes.active} / {systemHealth.runtimes.max}
+                        </span>
+                        <span className="admin-kpi-card__sub">
+                          版本 {systemHealth.process.releaseSha.slice(0, 12)} · {systemHealth.process.nodeVersion}
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">数据盘空间</span>
+                        <span className="admin-kpi-card__value">
+                          {systemHealth.disk
+                            ? `${(systemHealth.disk.availableBytes / (1024 ** 3)).toFixed(2)} GB 可用`
+                            : "无法读取"}
+                        </span>
+                        <span className="admin-kpi-card__sub">
+                          {systemHealth.disk
+                            ? `总 ${(systemHealth.disk.totalBytes / (1024 ** 3)).toFixed(2)} GB · 已用 ${systemHealth.disk.usedPercent}%`
+                            : "statfs 未返回磁盘指标"}
+                        </span>
+                      </div>
+                      <div className="admin-kpi-card">
+                        <span className="admin-kpi-card__label">最近在线热备</span>
+                        <span className="admin-kpi-card__value">
+                          {systemHealth.backup
+                            ? (systemHealth.backup.ok ? `${systemHealth.backup.ageHours} 小时前` : "失败")
+                            : "尚无记录"}
+                        </span>
+                        <span className="admin-kpi-card__sub">
+                          {systemHealth.backup
+                            ? `${systemHealth.backup.mode} · ${systemHealth.backup.databaseCount} 库 · ${systemHealth.backup.durationMs}ms`
+                            : "等待宿主机首次写入 backup-status.json"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="admin-trend-summary">
+                      <span>HTTP 5xx：<strong>{systemHealth.eventStats.byCategory.http_5xx ?? 0}</strong></span>
+                      <span>上游异常：<strong>{systemHealth.eventStats.byCategory.upstream_error ?? 0}</strong></span>
+                      <span>SQLITE_BUSY：<strong>{systemHealth.eventStats.byCategory.sqlite_busy ?? 0}</strong></span>
+                      <span>未捕获异常：<strong>{systemHealth.eventStats.byCategory.uncaught_error ?? 0}</strong></span>
+                      <span>环形缓冲：{systemHealth.eventStats.bufferSize} / {systemHealth.eventStats.maxBufferSize}</span>
+                    </div>
+
+                    <details className="admin-advanced-details">
+                      <summary>查看最近脱敏事件与体检包 JSON（共 {systemHealth.recentEvents.length} 条）</summary>
+                      <pre className="admin-code-block">{JSON.stringify(systemHealth.checkupBundle, null, 2)}</pre>
+                    </details>
+                  </>
+                ) : (
+                  <p className="settings-note">正在采集系统运行状态与热备摘要…</p>
                 )}
               </section>
 

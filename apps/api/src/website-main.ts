@@ -9,6 +9,20 @@ const config = await websiteConfig();
 config.webRoot ??= resolve(dirname(fileURLToPath(import.meta.url)), "../../web/dist");
 const lock = await acquireServiceLock(config.dataRoot, { instanceId: randomUUID(), pid: process.pid, runtimeVersion: process.env.CLEW_RELEASE_SHA ?? "development" });
 const app = await createWebsiteServer(config).catch(async error => { await lock.release(); throw error; });
+process.on("uncaughtExceptionMonitor", (error) => {
+  app.healthMonitor.recordEvent({
+    category: "uncaught_error",
+    code: "uncaught_exception",
+    message: error instanceof Error ? error.message : String(error),
+  });
+});
+process.on("unhandledRejection", (reason) => {
+  app.healthMonitor.recordEvent({
+    category: "uncaught_error",
+    code: "unhandled_rejection",
+    message: reason instanceof Error ? reason.message : String(reason),
+  });
+});
 await new Promise<void>((resolveListen, reject) => {
   app.server.once("error", reject);
   app.server.listen(config.port, config.host, resolveListen);

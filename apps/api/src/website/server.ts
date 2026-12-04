@@ -29,6 +29,7 @@ import { ChatGptPlanConnectionError } from "../chatgpt-plan-connection.js";
 import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { listOfficialPriceCatalog } from "./price-catalog.js";
 import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
+import { WebsiteHealthMonitor } from "./system-health.js";
 
 export function validateWebsiteRequest(request: IncomingMessage, origin: string): void {
   const expected = new URL(origin);
@@ -79,12 +80,17 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
       environment: config.production ? "production" : "development", testRunId: options.testRunId });
     const validate = (request: IncomingMessage) => validateWebsiteRequest(request, config.origin);
     const connections = new WebsiteConnections(database, secrets, config.platform);
-    const runtimes = new WebsiteRuntimes(config.dataRoot, accounts, secrets, validate, billing, connections, options);
+    const healthMonitor = new WebsiteHealthMonitor(config.dataRoot);
+    const runtimes = new WebsiteRuntimes(config.dataRoot, accounts, secrets, validate, billing, connections, {
+      ...options,
+      onHealthEvent: (event) => healthMonitor.recordEvent(event),
+    });
     startupRuntimes = runtimes;
     const deletions = new WebsiteDeletions(join(config.dataRoot, "privacy"), accounts, runtimes);
     await deletions.recover();
     await runtimes.backfillHasPersonalProviderOnce();
     if (options.autoRunTasks !== false) await runtimes.recoverPendingAccounts({ concurrency: options.recoveryConcurrency });
+    healthMonitor.recordEvent({ category: "lifecycle", code: "server_started", message: "Website server initialized" });
     const staticWeb = config.webRoot
       ? createStaticWebHandler(config.webRoot, onboardingMediaOrigin ? { onboardingMediaOrigin } : undefined)
       : undefined;
@@ -101,6 +107,18 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     let requests = 0;
     const server = createServer(async (request, response) => {
       requests += 1;
+      let recordedHealthError = false;
+      response.once("finish", () => {
+        if (!recordedHealthError && response.statusCode >= 500) {
+          healthMonitor.recordEvent({
+            category: "http_5xx",
+            code: `http_${response.statusCode}`,
+            message: `HTTP ${response.statusCode} ${request.method ?? ""}`.trim(),
+            route: request.url,
+            statusCode: response.statusCode,
+          });
+        }
+      });
       response.setHeader("Cache-Control", "private, no-store");
       response.setHeader("X-Content-Type-Options", "nosniff");
       response.setHeader("Referrer-Policy", "same-origin");
@@ -404,6 +422,22 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const source = url.searchParams.get("source")?.trim() || "platform";
           return json(response, 200, billing.costMetrics({ days, source }));
         }
+        if (url.pathname === "/v1/admin/system/health" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const overview = billing.overview();
+          return json(response, 200, await healthMonitor.snapshot({
+            activeRuntimes: runtimes.activeRuntimeCount(),
+            maxRuntimes: runtimes.maxRuntimeLimit(),
+            billing: {
+              enabled: overview.config.enabled,
+              configured: connections.list().some((item) => item.enabled),
+              globalAvailableCny: overview.availableCny,
+              spentCny: overview.spentCny,
+              estimatedSettledCny: overview.estimatedSettledCny,
+              unknownCount: overview.unknown.length,
+            },
+          }));
+        }
         if (url.pathname === "/v1/account/provider") {
           const runtime = await runtimes.get(account.userId);
           if (request.method === "GET") {
@@ -432,10 +466,30 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         await (await runtimes.get(account.userId)).request(request, response);
       } catch (error) {
         if (response.headersSent) { response.end(); return; }
-        if (error instanceof CodexProtocolError) json(response, error.status && error.status >= 500 ? 502 : 400, { error: { code: "codex_authorization_error", message: error.message } });
+        const errorCode = (error as { code?: unknown })?.code;
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        if (errorCode === "SQLITE_BUSY" || /SQLITE_BUSY|database is locked/i.test(errorMsg)) {
+          recordedHealthError = true;
+          healthMonitor.recordEvent({ category: "sqlite_busy", code: "sqlite_busy", message: errorMsg, route: request.url, statusCode: 500 });
+        }
+        if (error instanceof CodexProtocolError) {
+          const status = error.status && error.status >= 500 ? 502 : 400;
+          if (status >= 500) {
+            recordedHealthError = true;
+            healthMonitor.recordEvent({ category: "upstream_error", code: "codex_authorization_error", message: error.message, route: request.url, statusCode: status });
+          }
+          json(response, status, { error: { code: "codex_authorization_error", message: error.message } });
+        }
         else if (error instanceof ChatGptPlanConnectionError) json(response, 400, { error: { code: "chatgpt_authorization_error", message: error.message } });
         else if (error instanceof WebsiteError) json(response, error.status, { error: { code: error.code, message: error.message } });
-        else { console.error("Clew website request failed", { code: "internal_error", method: request.method }); json(response, 500, { error: { code: "internal_error", message: "请求暂时失败，请稍后重试。" } }); }
+        else {
+          if (!recordedHealthError) {
+            recordedHealthError = true;
+            healthMonitor.recordEvent({ category: "http_5xx", code: "internal_error", message: errorMsg, route: request.url, statusCode: 500 });
+          }
+          console.error("Clew website request failed", { code: "internal_error", method: request.method });
+          json(response, 500, { error: { code: "internal_error", message: "请求暂时失败，请稍后重试。" } });
+        }
       } finally { requests -= 1; }
     });
     const envTrashInterval = process.env.CLEW_TRASH_CLEANUP_INTERVAL_MS?.trim();
@@ -491,9 +545,10 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     }, trashCleanupIntervalMs);
     trashCleanupTimer.unref?.();
 
-    return { server, auth, accounts, runtimes, database, billing, close() {
+    return { server, auth, accounts, runtimes, database, billing, healthMonitor, close() {
       return closingPromise ??= (async () => {
       closing = true;
+      healthMonitor.recordEvent({ category: "lifecycle", code: "server_closing", message: "Website server shutting down" });
       clearInterval(trashCleanupTimer);
       await activeTrashSweep;
       await deletions.close();
