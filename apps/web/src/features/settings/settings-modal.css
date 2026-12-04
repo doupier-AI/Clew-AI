@@ -1560,6 +1560,20 @@
 
 /* ── Visualization Settings Inline Feature Guide ───────────────────── */
 
+.admin-quota-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .viz-settings-guide {
   width: 100%;
   max-width: 552px;

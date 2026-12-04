@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 9);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 10);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -369,7 +369,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
       `);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
       const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(accountCols.includes("has_personal_provider"));
       const replayedBilling = new WebsiteBilling(db, accounts);
@@ -393,10 +393,23 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 9);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
       const v9Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v9Tables.has("website_trial_grants"));
       assert.ok(v9Tables.has("website_trial_challenges"));
+
+      // Verify v9 -> v10 migration replay creates wallet adjustment & email-bonus tables.
+      db.exec(`
+        DROP TABLE IF EXISTS website_wallet_adjustments;
+        DROP TABLE IF EXISTS website_email_bonus_claims;
+        DELETE FROM website_migrations WHERE version >= 10;
+      `);
+      migrateWebsite(db);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 10);
+      const v10Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
+      assert.ok(v10Tables.has("website_wallet_adjustments"));
+      assert.ok(v10Tables.has("website_email_bonus_claims"));
 
       db.prepare('INSERT INTO "user" VALUES (?,?)').run("lazy-check", "lazy@example.com");
       accounts.ensure({ id: "lazy-check", email: "lazy@example.com", emailVerified: true });
@@ -409,5 +422,148 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("per-user concurrency and hourly platform spend rate guards silently skip background_auxiliary and never block personal keys", () => {
+  const { db, billing } = fixture();
+  try {
+    billing.configure({
+      enabled: true,
+      trialCny: 5,
+      totalBudgetCny: 20,
+      maxConcurrentCallsPerUser: 2,
+      maxHourlySpendCnyPerUser: 0.5,
+    });
+    // Top up alice to 5 CNY so balance is not the limiting factor.
+    billing.adjustWalletQuota({
+      userId: "alice",
+      adminUserId: "admin",
+      deltaCny: 4,
+      reason: "rate-guard-test",
+      eventId: "rate-guard-topup-1",
+    });
+
+    // 1) Concurrency guard: 2 concurrent platform calls succeed; 3rd foreground throws 429, background_auxiliary throws background_quota_skipped, personal succeeds!
+    const p1 = billing.planAdmission({
+      userId: "alice",
+      source: "platform",
+      model: "deepseek-flash",
+      category: "foreground_stream",
+      inputCost: money(0.05),
+      estimatedInputTokens: 10,
+      estimatedOutputCost: money(0.05),
+      price: platform.prices,
+    });
+    const p2 = billing.planAdmission({
+      userId: "alice",
+      source: "platform",
+      model: "deepseek-flash",
+      category: "foreground_stream",
+      inputCost: money(0.05),
+      estimatedInputTokens: 10,
+      estimatedOutputCost: money(0.05),
+      price: platform.prices,
+    });
+
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "alice",
+        source: "platform",
+        model: "deepseek-flash",
+        category: "foreground_stream",
+        inputCost: money(0.05),
+        estimatedInputTokens: 10,
+        estimatedOutputCost: money(0.05),
+        price: platform.prices,
+      }),
+      (err: unknown) => err instanceof ModelProviderHttpError && err.status === 429 && err.code === "concurrent_limit_exceeded",
+    );
+
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "alice",
+        source: "platform",
+        model: "deepseek-flash",
+        category: "background_auxiliary",
+        inputCost: money(0.01),
+        estimatedInputTokens: 10,
+        estimatedOutputCost: money(0.01),
+        price: platform.prices,
+      }),
+      (err: unknown) => err instanceof ModelProviderHttpError && err.code === "background_quota_skipped",
+      "background_auxiliary must silently skip on concurrency guard",
+    );
+
+    const personalWhileBusy = billing.planAdmission({
+      userId: "alice",
+      source: "personal",
+      model: "deepseek-flash",
+      category: "foreground_stream",
+      inputCost: 0,
+      estimatedInputTokens: 10,
+      estimatedOutputCost: 0,
+    });
+    billing.settle(personalWhileBusy.id, 0);
+
+    // 2) Settle p1 + p2 with 0.50 CNY total to hit the 0.50 CNY hourly spend guard.
+    billing.settle(p1.id, money(0.25));
+    billing.settle(p2.id, money(0.25));
+
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "alice",
+        source: "platform",
+        model: "deepseek-flash",
+        category: "foreground_stream",
+        inputCost: money(0.01),
+        estimatedInputTokens: 10,
+        estimatedOutputCost: money(0.01),
+        price: platform.prices,
+      }),
+      (err: unknown) => err instanceof ModelProviderHttpError && err.status === 429 && err.code === "hourly_spend_limit_exceeded",
+    );
+
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "alice",
+        source: "platform",
+        model: "deepseek-flash",
+        category: "background_auxiliary",
+        inputCost: money(0.01),
+        estimatedInputTokens: 10,
+        estimatedOutputCost: money(0.01),
+        price: platform.prices,
+      }),
+      (err: unknown) => err instanceof ModelProviderHttpError && err.code === "background_quota_skipped",
+      "background_auxiliary must silently skip on hourly spend guard",
+    );
+
+    // Personal key is never blocked by platform hourly spend limit!
+    const personalAfterHourly = billing.planAdmission({
+      userId: "alice",
+      source: "personal",
+      model: "deepseek-flash",
+      category: "foreground_stream",
+      inputCost: 0,
+      estimatedInputTokens: 10,
+      estimatedOutputCost: 0,
+    });
+    billing.settle(personalAfterHourly.id, 0);
+
+    // Another user (bob) has an independent hourly bucket and still succeeds.
+    const bobCall = billing.planAdmission({
+      userId: "bob",
+      source: "platform",
+      model: "deepseek-flash",
+      category: "foreground_stream",
+      inputCost: money(0.01),
+      estimatedInputTokens: 10,
+      estimatedOutputCost: money(0.01),
+      price: platform.prices,
+    });
+    billing.settle(bobCall.id, money(0.01));
+  } finally {
+    db.close();
   }
 });

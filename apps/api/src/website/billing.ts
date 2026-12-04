@@ -39,7 +39,28 @@ export interface WebsiteBillingConfig {
   guestAccessEnabled: boolean;
   /** 大陆零外网四层防白嫖策略配置（向后兼容旧配置缺省值）。 */
   antiAbuse: WebsiteAntiAbuseConfig;
+  /** 可选首次绑定邮箱奖励额度（元，默认 0，按 email_hmac 终身去重）。 */
+  emailBindBonusCny: number;
+  /** 单账号同时在途的平台模型调用上限（默认 3；0 表示不限制；个人 Key 不受此限制）。 */
+  maxConcurrentCallsPerUser: number;
+  /** 单账号近 1 小时平台免费额度消耗上限（元，默认 5；0 表示不限制；个人 Key 不受此限制）。 */
+  maxHourlySpendCnyPerUser: number;
 }
+
+export interface WalletAdjustmentRecord {
+  id: string;
+  userId: string;
+  adminUserId: string;
+  deltaCny: number;
+  beforeGrantedCny: number;
+  afterGrantedCny: number;
+  reason: string;
+  createdAt: string;
+}
+
+export const DEFAULT_EMAIL_BIND_BONUS_CNY = 0;
+export const DEFAULT_MAX_CONCURRENT_CALLS_PER_USER = 3;
+export const DEFAULT_MAX_HOURLY_SPEND_CNY_PER_USER = 5;
 
 export interface GuestProvisionResult {
   account: WebsiteAccount;
@@ -130,6 +151,20 @@ export class WebsiteBilling {
       allowOverrunLastTask: raw?.allowOverrunLastTask === true,
       guestAccessEnabled: raw?.guestAccessEnabled !== false,
       antiAbuse: normalizeAntiAbuseConfig(raw?.antiAbuse, this.antiAbuseFallback),
+      emailBindBonusCny: typeof raw?.emailBindBonusCny === "number" && Number.isFinite(raw.emailBindBonusCny) && raw.emailBindBonusCny >= 0
+        ? raw.emailBindBonusCny
+        : DEFAULT_EMAIL_BIND_BONUS_CNY,
+      maxConcurrentCallsPerUser: typeof raw?.maxConcurrentCallsPerUser === "number"
+        && Number.isInteger(raw.maxConcurrentCallsPerUser)
+        && raw.maxConcurrentCallsPerUser >= 0
+        && raw.maxConcurrentCallsPerUser <= 50
+        ? raw.maxConcurrentCallsPerUser
+        : DEFAULT_MAX_CONCURRENT_CALLS_PER_USER,
+      maxHourlySpendCnyPerUser: typeof raw?.maxHourlySpendCnyPerUser === "number"
+        && Number.isFinite(raw.maxHourlySpendCnyPerUser)
+        && raw.maxHourlySpendCnyPerUser >= 0
+        ? raw.maxHourlySpendCnyPerUser
+        : DEFAULT_MAX_HOURLY_SPEND_CNY_PER_USER,
     };
   }
   configure(input: Partial<Omit<WebsiteBillingConfig, "antiAbuse">> & Pick<WebsiteBillingConfig, "trialCny" | "totalBudgetCny" | "enabled"> & { antiAbuse?: Partial<WebsiteAntiAbuseConfig> }): void {
@@ -141,12 +176,20 @@ export class WebsiteBilling {
       }
       validateAntiAbuseConfigInput(input.antiAbuse);
     }
+    if (input.emailBindBonusCny !== undefined) money(input.emailBindBonusCny);
+    if (input.maxConcurrentCallsPerUser !== undefined && (!Number.isInteger(input.maxConcurrentCallsPerUser) || input.maxConcurrentCallsPerUser < 0 || input.maxConcurrentCallsPerUser > 50)) {
+      throw new WebsiteError(400, "invalid_request", "单账号最大并发调用数必须为 0 到 50 的整数。");
+    }
+    if (input.maxHourlySpendCnyPerUser !== undefined) money(input.maxHourlySpendCnyPerUser);
     const current = this.config();
     const allowOverrunLastTask = input.allowOverrunLastTask !== undefined ? Boolean(input.allowOverrunLastTask) : current.allowOverrunLastTask;
     const guestAccessEnabled = input.guestAccessEnabled !== undefined ? Boolean(input.guestAccessEnabled) : current.guestAccessEnabled;
     const antiAbuse = input.antiAbuse !== undefined
       ? normalizeAntiAbuseConfig({ ...current.antiAbuse, ...input.antiAbuse }, this.antiAbuseFallback)
       : current.antiAbuse;
+    const emailBindBonusCny = input.emailBindBonusCny !== undefined ? input.emailBindBonusCny : current.emailBindBonusCny;
+    const maxConcurrentCallsPerUser = input.maxConcurrentCallsPerUser !== undefined ? input.maxConcurrentCallsPerUser : current.maxConcurrentCallsPerUser;
+    const maxHourlySpendCnyPerUser = input.maxHourlySpendCnyPerUser !== undefined ? input.maxHourlySpendCnyPerUser : current.maxHourlySpendCnyPerUser;
     if (antiAbuse.powMaxDifficulty < antiAbuse.powBaseDifficulty) {
       throw new WebsiteError(400, "invalid_request", "最高 PoW 难度不能低于基础难度。");
     }
@@ -157,6 +200,9 @@ export class WebsiteBilling {
       allowOverrunLastTask,
       guestAccessEnabled,
       antiAbuse,
+      emailBindBonusCny,
+      maxConcurrentCallsPerUser,
+      maxHourlySpendCnyPerUser,
     }));
   }
   /** 仅幂等确保钱包行存在（0, 0），严禁在 /v1/me 等读路径绕过防白嫖逻辑懒发 trialCny。 */
@@ -249,6 +295,228 @@ export class WebsiteBilling {
       };
     });
   }
+  /**
+   * 管理员单账号手动调额（带幂等 eventId、越界保护与完整审计记录）：
+   * 支持正数增额与负数减额；扣减后 granted 不得低于 0。
+   */
+  adjustWalletQuota(input: {
+    userId: string;
+    adminUserId: string;
+    deltaCny: number;
+    reason: string;
+    eventId: string;
+  }): { adjustment: WalletAdjustmentRecord; wallet: ReturnType<WebsiteBilling["view"]> } {
+    const userId = input.userId?.trim();
+    const adminUserId = input.adminUserId?.trim();
+    const eventId = input.eventId?.trim();
+    const reason = input.reason?.trim();
+    if (!userId || !adminUserId) throw new WebsiteError(400, "invalid_request", "缺少目标账号或操作管理员标识。");
+    if (!eventId || eventId.length > 128) throw new WebsiteError(400, "invalid_request", "请提供有效的调额幂等标识。");
+    if (!reason || reason.length > 200) throw new WebsiteError(400, "invalid_request", "请填写 1 到 200 字的调额原因。");
+    if (typeof input.deltaCny !== "number" || !Number.isFinite(input.deltaCny)) {
+      throw new WebsiteError(400, "invalid_amount", "调额金额必须是有效数字。");
+    }
+    const deltaMicro = Math.round(input.deltaCny * MONEY_SCALE);
+    if (!Number.isSafeInteger(deltaMicro) || deltaMicro === 0) {
+      throw new WebsiteError(400, "invalid_amount", "调额金额不能为 0。");
+    }
+
+    return this.transaction(() => {
+      const existing = this.database.prepare(
+        "SELECT id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at FROM website_wallet_adjustments WHERE id = ?",
+      ).get(eventId) as {
+        id: string;
+        user_id: string;
+        admin_user_id: string;
+        delta_micro_cny: number;
+        before_granted: number;
+        after_granted: number;
+        reason: string;
+        created_at: string;
+      } | undefined;
+      if (existing) {
+        if (existing.user_id !== userId || existing.delta_micro_cny !== deltaMicro || existing.reason !== reason) {
+          throw new WebsiteError(409, "idempotency_conflict", "调额幂等标识已用于另一笔记录。");
+        }
+        return {
+          adjustment: {
+            id: existing.id,
+            userId: existing.user_id,
+            adminUserId: existing.admin_user_id,
+            deltaCny: existing.delta_micro_cny / MONEY_SCALE,
+            beforeGrantedCny: existing.before_granted / MONEY_SCALE,
+            afterGrantedCny: existing.after_granted / MONEY_SCALE,
+            reason: existing.reason,
+            createdAt: existing.created_at,
+          },
+          wallet: this.view(userId),
+        };
+      }
+
+      const target = this.accounts.get(userId);
+      if (!target) throw new WebsiteError(404, "not_found", "目标账号不存在。");
+      this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(userId);
+      const walletRow = this.database.prepare("SELECT granted FROM website_wallets WHERE user_id = ?").get(userId) as { granted: number };
+      const beforeGranted = walletRow.granted;
+      const afterGranted = beforeGranted + deltaMicro;
+      if (afterGranted < 0) {
+        throw new WebsiteError(400, "invalid_amount", "扣减后赠送总额不能低于 ¥0。");
+      }
+      const createdAt = new Date().toISOString();
+      this.database.prepare("UPDATE website_wallets SET granted = ? WHERE user_id = ?").run(afterGranted, userId);
+      this.database.prepare(`
+        INSERT INTO website_wallet_adjustments(
+          id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
+        ) VALUES (?,?,?,?,?,?,?,?)
+      `).run(eventId, userId, adminUserId, deltaMicro, beforeGranted, afterGranted, reason, createdAt);
+
+      return {
+        adjustment: {
+          id: eventId,
+          userId,
+          adminUserId,
+          deltaCny: deltaMicro / MONEY_SCALE,
+          beforeGrantedCny: beforeGranted / MONEY_SCALE,
+          afterGrantedCny: afterGranted / MONEY_SCALE,
+          reason,
+          createdAt,
+        },
+        wallet: this.view(userId),
+      };
+    });
+  }
+
+  listWalletAdjustments(options: { userId?: string; limit?: number } = {}): WalletAdjustmentRecord[] {
+    const limit = options.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 200 之间。");
+    }
+    const rows = options.userId
+      ? this.database.prepare(`
+          SELECT id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
+          FROM website_wallet_adjustments
+          WHERE user_id = ?
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?
+        `).all(options.userId, limit)
+      : this.database.prepare(`
+          SELECT id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
+          FROM website_wallet_adjustments
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?
+        `).all(limit);
+    return (rows as Array<{
+      id: string;
+      user_id: string;
+      admin_user_id: string;
+      delta_micro_cny: number;
+      before_granted: number;
+      after_granted: number;
+      reason: string;
+      created_at: string;
+    }>).map((row) => ({
+      id: row.id,
+      userId: row.user_id,
+      adminUserId: row.admin_user_id,
+      deltaCny: row.delta_micro_cny / MONEY_SCALE,
+      beforeGrantedCny: row.before_granted / MONEY_SCALE,
+      afterGrantedCny: row.after_granted / MONEY_SCALE,
+      reason: row.reason,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * 邮箱绑定成功后的原子处理：在单一 BEGIN IMMEDIATE 事务内标记非匿名，
+   * 并按 email_hmac 终身去重发放可选绑定奖励（默认 0 元；改绑/注销重绑绝不重发）。
+   */
+  grantEmailBindBonus(input: {
+    userId: string;
+    emailHmac: string;
+    markNonAnonymous?: boolean;
+  }): { grantedCny: number; alreadyClaimed: boolean } {
+    return this.transaction(() => {
+      if (input.markNonAnonymous) {
+        this.database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(input.userId);
+      }
+      const cfg = this.config();
+      const bonusMicro = cfg.emailBindBonusCny > 0 ? money(cfg.emailBindBonusCny) : 0;
+      if (bonusMicro <= 0) {
+        return { grantedCny: 0, alreadyClaimed: false };
+      }
+      const nowIso = new Date().toISOString();
+      const inserted = this.database.prepare(
+        "INSERT OR IGNORE INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at) VALUES (?,?,?,?)",
+      ).run(input.emailHmac, input.userId, bonusMicro, nowIso);
+      if (inserted.changes !== 1) {
+        return { grantedCny: 0, alreadyClaimed: true };
+      }
+      this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(input.userId);
+      const walletRow = this.database.prepare("SELECT granted FROM website_wallets WHERE user_id = ?").get(input.userId) as { granted: number };
+      const beforeGranted = walletRow.granted;
+      const afterGranted = beforeGranted + bonusMicro;
+      this.database.prepare("UPDATE website_wallets SET granted = ? WHERE user_id = ?").run(afterGranted, input.userId);
+      this.database.prepare(`
+        INSERT OR IGNORE INTO website_wallet_adjustments(
+          id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
+        ) VALUES (?,?,?,?,?,?,?,?)
+      `).run(
+        `email-bind:${input.emailHmac}`,
+        input.userId,
+        "system:email_bind_bonus",
+        bonusMicro,
+        beforeGranted,
+        afterGranted,
+        "首次绑定邮箱奖励",
+        nowIso,
+      );
+      return { grantedCny: bonusMicro / MONEY_SCALE, alreadyClaimed: false };
+    });
+  }
+
+  /**
+   * 在准入事务内执行单账号并发上限与近 1 小时平台消耗速率护栏（仅作用于平台免费额度；个人 Key 不受限制）。
+   * background_auxiliary 触发时必须抛出 background_quota_skipped 静默跳过，绝不打断主对话。
+   */
+  private checkUserRateGuardsInTransaction(userId: string, category: QuotaCallCategory, cfg: WebsiteBillingConfig): void {
+    if (cfg.maxConcurrentCallsPerUser > 0) {
+      const activeCalls = this.sum(
+        "SELECT COUNT(*) AS total FROM website_calls WHERE user_id=? AND source='platform' AND state='started' AND is_test=0",
+        userId,
+      );
+      if (activeCalls >= cfg.maxConcurrentCallsPerUser) {
+        if (category === "background_auxiliary") {
+          throw new ModelProviderHttpError("当前并发调用较多，已跳过后台辅助任务。", 402, "background_quota_skipped");
+        }
+        throw new ModelProviderHttpError(
+          "当前同时进行的平台模型请求已达上限，请等待上一条完成或稍后重试，也可配置个人 API Key。",
+          429,
+          "concurrent_limit_exceeded",
+        );
+      }
+    }
+    if (cfg.maxHourlySpendCnyPerUser > 0) {
+      const cutoffIso = new Date(Date.now() - 3_600_000).toISOString();
+      const hourlyMicro = this.sum(
+        `SELECT COALESCE(SUM(CASE WHEN state='settled' THEN charged ELSE reserved END), 0) AS total
+         FROM website_calls
+         WHERE user_id=? AND source='platform' AND is_test=0 AND created_at>=?`,
+        userId,
+        cutoffIso,
+      );
+      if (hourlyMicro >= money(cfg.maxHourlySpendCnyPerUser)) {
+        if (category === "background_auxiliary") {
+          throw new ModelProviderHttpError("近 1 小时平台免费额度消耗已达速率上限，已跳过后台辅助任务。", 402, "background_quota_skipped");
+        }
+        throw new ModelProviderHttpError(
+          "当前账号近 1 小时平台免费额度消耗已达速率上限，请稍后再试，或配置个人 API Key 继续使用。",
+          429,
+          "hourly_spend_limit_exceeded",
+        );
+      }
+    }
+  }
+
   view(userId: string) {
     const row = this.database.prepare("SELECT granted, charged FROM website_wallets WHERE user_id=?").get(userId) as { granted: number; charged: number } | undefined;
     const hold = this.sum("SELECT COALESCE(SUM(reserved),0) AS total FROM website_calls WHERE user_id=? AND source='platform' AND state!='settled'", userId);
@@ -314,6 +582,7 @@ export class WebsiteBilling {
 
       if (isBillablePlatform) {
         const cfg = this.config();
+        this.checkUserRateGuardsInTransaction(input.userId, input.category, cfg);
         const globalAvail = this.globalAvailable();
         if (!cfg.enabled || globalAvail <= 0) {
           throw new ModelProviderHttpError("平台免费预算暂时不可用。已保存内容仍可阅读，可以配置个人 API Key 继续使用。", 402, "quota_exhausted");
@@ -395,7 +664,10 @@ export class WebsiteBilling {
   admit(userId: string, source: Funding, model: string, estimated: number, id: string = randomUUID(), requestRecord?: Record<string, unknown>): string {
     return this.transaction(() => {
       this.accounts.requireActive(userId);
-      if (source === "platform" && !this.options.testRunId) this.check(userId, estimated);
+      if (source === "platform" && !this.options.testRunId) {
+        this.checkUserRateGuardsInTransaction(userId, "foreground_stream", this.config());
+        this.check(userId, estimated);
+      }
       this.database.prepare("INSERT INTO website_calls(id,user_id,source,model,state,reserved,created_at,is_test) VALUES (?,?,?,?,'started',?,?,?)")
         .run(id, userId, source, model, source === "platform" && !this.options.testRunId ? estimated : 0, new Date().toISOString(), this.options.testRunId ? 1 : 0);
       if (requestRecord) this.record({ ...requestRecord, reservedCny: source === "platform" && !this.options.testRunId ? estimated / MONEY_SCALE : 0 });

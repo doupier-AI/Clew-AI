@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 9;
+export const WEBSITE_SCHEMA_VERSION = 10;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -132,6 +132,28 @@ export function migrateWebsite(database: DatabaseSync): void {
         );
         CREATE INDEX IF NOT EXISTS website_trial_challenges_expires_idx ON website_trial_challenges(expires_at);
         INSERT INTO website_migrations VALUES (9,datetime('now'));
+      `);
+    }
+    if (version < 10) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS website_wallet_adjustments (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES website_accounts(user_id),
+          admin_user_id TEXT NOT NULL,
+          delta_micro_cny INTEGER NOT NULL,
+          before_granted INTEGER NOT NULL,
+          after_granted INTEGER NOT NULL,
+          reason TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS website_wallet_adjustments_user_idx ON website_wallet_adjustments(user_id, created_at);
+        CREATE TABLE IF NOT EXISTS website_email_bonus_claims (
+          email_hmac TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          granted_micro_cny INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO website_migrations VALUES (10,datetime('now'));
       `);
     }
     database.exec("COMMIT");

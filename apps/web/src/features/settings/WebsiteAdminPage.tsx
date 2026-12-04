@@ -171,6 +171,9 @@ interface AdminData {
     allowOverrunLastTask?: boolean;
     guestAccessEnabled?: boolean;
     antiAbuse?: AntiAbuseConfig;
+    emailBindBonusCny?: number;
+    maxConcurrentCallsPerUser?: number;
+    maxHourlySpendCnyPerUser?: number;
   };
   availableCny: number;
   spentCny?: number;
@@ -178,6 +181,17 @@ interface AdminData {
   dailyTrend?: DailyTrendPoint[];
   accountSummary?: { total: number; active: number; disabled: number };
   unknown: UnknownBillingCall[];
+}
+
+interface WalletAdjustmentRow {
+  id: string;
+  userId: string;
+  adminUserId: string;
+  deltaCny: number;
+  beforeGrantedCny: number;
+  afterGrantedCny: number;
+  reason: string;
+  createdAt: string;
 }
 
 interface AdminUserRow {
@@ -298,6 +312,14 @@ export function WebsiteAdminPage() {
   const [accountsLoadingMore, setAccountsLoadingMore] = useState(false);
   const accountsSeqRef = useRef(0);
   const [toggleUserTarget, setToggleUserTarget] = useState<AdminUserRow | null>(null);
+  // Tab 4: 单账号手动调额弹窗与审计流水
+  const [quotaTarget, setQuotaTarget] = useState<AdminUserRow | null>(null);
+  const [quotaDelta, setQuotaDelta] = useState("");
+  const [quotaReason, setQuotaReason] = useState("");
+  const [quotaEventId, setQuotaEventId] = useState("");
+  const [quotaHistory, setQuotaHistory] = useState<WalletAdjustmentRow[]>([]);
+  const [quotaLoadingHistory, setQuotaLoadingHistory] = useState(false);
+  const [quotaError, setQuotaError] = useState("");
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -400,6 +422,39 @@ export function WebsiteAdminPage() {
   useEffect(() => {
     if (isAdmin) void loadAccounts({ append: false });
   }, [isAdmin, loadAccounts]);
+
+  const loadQuotaHistory = useCallback(async (userId: string) => {
+    setQuotaLoadingHistory(true);
+    try {
+      const res = await websiteApi<{ adjustments: WalletAdjustmentRow[] }>(
+        `/v1/admin/accounts/quota?userId=${encodeURIComponent(userId)}&limit=20`,
+      );
+      setQuotaHistory(res.adjustments);
+    } catch (cause) {
+      setQuotaError(cause instanceof Error ? cause.message : "读取调额记录失败。");
+    } finally {
+      setQuotaLoadingHistory(false);
+    }
+  }, []);
+
+  const openQuotaModal = (target: AdminUserRow) => {
+    setQuotaTarget(target);
+    setQuotaDelta("");
+    setQuotaReason("");
+    setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
+    setQuotaError("");
+    setQuotaHistory([]);
+    void loadQuotaHistory(target.userId);
+  };
+
+  useEffect(() => {
+    if (!quotaTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) setQuotaTarget(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [quotaTarget, busy]);
 
   const trendPoints = useMemo(() => {
     const all = data?.dailyTrend ?? [];
@@ -980,6 +1035,46 @@ export function WebsiteAdminPage() {
                         }
                       />
                     </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">首次绑定邮箱奖励（元，默认 0）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={data.config.emailBindBonusCny ?? 0}
+                        onChange={(event) =>
+                          setData({ ...data, config: { ...data.config, emailBindBonusCny: Number(event.target.value) } })
+                        }
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">单账号最大平台并发调用（0 不限）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0"
+                        max="50"
+                        step="1"
+                        value={data.config.maxConcurrentCallsPerUser ?? 3}
+                        onChange={(event) =>
+                          setData({ ...data, config: { ...data.config, maxConcurrentCallsPerUser: Number(event.target.value) } })
+                        }
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">单账号每小时平台消耗上限（元，0 不限）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={data.config.maxHourlySpendCnyPerUser ?? 5}
+                        onChange={(event) =>
+                          setData({ ...data, config: { ...data.config, maxHourlySpendCnyPerUser: Number(event.target.value) } })
+                        }
+                      />
+                    </label>
                   </div>
 
                   <div className="settings-rows">
@@ -1324,14 +1419,24 @@ export function WebsiteAdminPage() {
                           )}
                         </td>
                         <td>
-                          <button
-                            type="button"
-                            className={`clew-ui-btn ${user.status === "active" ? "clew-ui-btn--danger-outline" : "clew-ui-btn--secondary"}`}
-                            disabled={busy || user.userId === account.user.id}
-                            onClick={() => setToggleUserTarget(user)}
-                          >
-                            {user.status === "active" ? "停用" : "恢复"}
-                          </button>
+                          <div className="settings-row__inline">
+                            <button
+                              type="button"
+                              className="clew-ui-btn clew-ui-btn--secondary"
+                              disabled={busy}
+                              onClick={() => openQuotaModal(user)}
+                            >
+                              调额
+                            </button>
+                            <button
+                              type="button"
+                              className={`clew-ui-btn ${user.status === "active" ? "clew-ui-btn--danger-outline" : "clew-ui-btn--secondary"}`}
+                              disabled={busy || user.userId === account.user.id}
+                              onClick={() => setToggleUserTarget(user)}
+                            >
+                              {user.status === "active" ? "停用" : "恢复"}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -1387,6 +1492,154 @@ export function WebsiteAdminPage() {
           );
         }}
       />
+
+      {quotaTarget ? (
+        <div
+          className="settings-modal-scrim"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !busy) setQuotaTarget(null);
+          }}
+        >
+          <div
+            className="admin-quota-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-quota-dialog-title"
+          >
+            <div className="settings-card__head">
+              <div>
+                <h2 id="admin-quota-dialog-title" className="settings-card__title">单账号手动调额</h2>
+                <p className="settings-card__desc">
+                  目标账号：{quotaTarget.email ?? `访客 ${quotaTarget.userId}`}
+                  {quotaTarget.wallet
+                    ? ` · 当前赠送 ¥${amount(quotaTarget.wallet.grantedCny)} / 已用 ¥${amount(quotaTarget.wallet.spentCny)} / 剩余 ¥${amount(quotaTarget.wallet.availableCny)}`
+                    : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="clew-ui-btn clew-ui-btn--ghost"
+                disabled={busy}
+                onClick={() => setQuotaTarget(null)}
+              >
+                关闭
+              </button>
+            </div>
+
+            <form
+              className="settings-stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const parsedDelta = Number(quotaDelta);
+                if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
+                  setQuotaError("请填写非零调额金额（正数增额，负数减额）。");
+                  return;
+                }
+                if (!quotaReason.trim()) {
+                  setQuotaError("请填写本次调额原因。");
+                  return;
+                }
+                setQuotaError("");
+                void (async () => {
+                  setBusy(true);
+                  try {
+                    const res = await websiteApi<{
+                      adjustment: WalletAdjustmentRow;
+                      wallet: AdminUserRow["wallet"];
+                    }>("/v1/admin/accounts/quota", "POST", {
+                      userId: quotaTarget.userId,
+                      deltaCny: parsedDelta,
+                      reason: quotaReason.trim(),
+                      eventId: quotaEventId,
+                    });
+                    setQuotaTarget((prev) => (prev ? { ...prev, wallet: res.wallet } : null));
+                    setQuotaDelta("");
+                    setQuotaReason("");
+                    setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
+                    await Promise.all([refresh(), loadQuotaHistory(quotaTarget.userId)]);
+                    setMessage("账号额度已调整并记入审计流水。");
+                  } catch (cause) {
+                    setQuotaError(cause instanceof Error ? cause.message : "调额失败。");
+                  } finally {
+                    setBusy(false);
+                  }
+                })();
+              }}
+            >
+              <div className="admin-form-grid">
+                <label className="admin-field">
+                  <span className="admin-field__label">调额增量（元，正数增额 / 负数减额）</span>
+                  <input
+                    className="settings-input"
+                    type="number"
+                    step="any"
+                    required
+                    placeholder="例如：2 或 -0.5"
+                    value={quotaDelta}
+                    onChange={(event) => setQuotaDelta(event.target.value)}
+                  />
+                </label>
+                <label className="admin-field">
+                  <span className="admin-field__label">调额原因（必填，记入审计）</span>
+                  <input
+                    className="settings-input"
+                    type="text"
+                    required
+                    maxLength={200}
+                    placeholder="例如：内测补偿 / 异常回扣"
+                    value={quotaReason}
+                    onChange={(event) => setQuotaReason(event.target.value)}
+                  />
+                </label>
+              </div>
+              {quotaError ? <p className="settings-banner settings-banner--error" role="alert">{quotaError}</p> : null}
+              <div className="settings-foot">
+                <span className="settings-note">扣减后赠送总额不可低于 ¥0；提交自动携带幂等操作 ID。</span>
+                <div className="settings-foot__actions">
+                  <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={busy}>
+                    确认调额
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div>
+              <h3 className="admin-model-fieldset__title">近期调额审计流水</h3>
+              {quotaLoadingHistory ? (
+                <p className="settings-note">正在加载调额流水…</p>
+              ) : (
+                <div className="admin-table-wrap">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>时间</th>
+                        <th>变动</th>
+                        <th>调整前 → 调整后</th>
+                        <th>原因</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {quotaHistory.length === 0 ? (
+                        <tr><td colSpan={4}>暂无手动调额或奖励记录。</td></tr>
+                      ) : (
+                        quotaHistory.map((item) => (
+                          <tr key={item.id}>
+                            <td>{formatDateShort(item.createdAt)}</td>
+                            <td>{item.deltaCny > 0 ? `+¥${amount(item.deltaCny)}` : `-¥${amount(Math.abs(item.deltaCny))}`}</td>
+                            <td>¥{amount(item.beforeGrantedCny)} → ¥{amount(item.afterGrantedCny)}</td>
+                            <td>{item.reason}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

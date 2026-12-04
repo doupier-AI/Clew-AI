@@ -18,6 +18,7 @@ import {
   type WebsiteConfig,
 } from "./config.js";
 import {
+  hmacEmail,
   parseAnonymousAntiAbuseInput,
   WebsiteAntiAbuse,
   type AntiAbuseChallengeVerifier,
@@ -262,14 +263,31 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
               }
             }
           }
-          if (url.pathname.endsWith("/change-email") && current) database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(current.user.id);
+          let emailBindBonusGrantedCny = 0;
+          if (url.pathname.endsWith("/change-email") && current) {
+            const boundEmail = typeof input.newEmail === "string" ? input.newEmail.trim().toLowerCase() : "";
+            if (boundEmail) {
+              const bonus = billing.grantEmailBindBonus({
+                userId: current.user.id,
+                emailHmac: hmacEmail(secrets, boundEmail),
+                markNonAnonymous: true,
+              });
+              emailBindBonusGrantedCny = bonus.grantedCny;
+            } else {
+              database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(current.user.id);
+            }
+          }
           if (current && (url.pathname.endsWith("/sign-out") || url.pathname.endsWith("/sign-in/email-otp"))) {
             database.prepare('DELETE FROM "session" WHERE id=?').run(current.session.id);
             await (await runtimes.get(current.user.id)).service.codexSubscription.invalidateSession(current.session.id);
             await (await runtimes.get(current.user.id)).service.chatGptPlan.invalidateSession(current.session.id);
             for (const pending of sessionResponses.get(current.session.id) ?? []) pending.destroy();
           }
-          return json(response, 200, { success: true, ...(trialGrantResponse ? { trialGrant: trialGrantResponse } : {}) });
+          return json(response, 200, {
+            success: true,
+            ...(trialGrantResponse ? { trialGrant: trialGrantResponse } : {}),
+            ...(emailBindBonusGrantedCny > 0 ? { emailBindBonusCny: emailBindBonusGrantedCny } : {}),
+          });
         }
         const session = await getSession(request, response);
         if (!session) throw new WebsiteError(401, "unauthorized", "请重新连接 Clew。");
@@ -352,6 +370,38 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             accounts.disable(body.userId, body.disabled);
             if (body.disabled) await runtimes.closeUser(body.userId, "account_disabled");
             return json(response, 200, { updated: true });
+          }
+        }
+        if (url.pathname === "/v1/admin/accounts/quota") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          if (request.method === "GET") {
+            const userId = url.searchParams.get("userId")?.trim() || undefined;
+            let limit = 50;
+            if (url.searchParams.has("limit")) {
+              const rawLimit = url.searchParams.get("limit")!;
+              if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+              limit = Number(rawLimit);
+            }
+            return json(response, 200, { adjustments: billing.listWalletAdjustments({ userId, limit }) });
+          }
+          if (request.method === "POST") {
+            const body = await readBody(request);
+            if (
+              typeof body.userId !== "string"
+              || typeof body.deltaCny !== "number"
+              || typeof body.reason !== "string"
+              || typeof body.eventId !== "string"
+            ) {
+              throw new WebsiteError(400, "invalid_request", "请填写目标账号、调额金额、原因与唯一操作标识。");
+            }
+            const result = billing.adjustWalletQuota({
+              userId: body.userId,
+              adminUserId: account.userId,
+              deltaCny: body.deltaCny,
+              reason: body.reason,
+              eventId: body.eventId,
+            });
+            return json(response, 200, result);
           }
         }
         if (url.pathname === "/v1/admin/billing") {

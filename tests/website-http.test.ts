@@ -2171,3 +2171,117 @@ test("4-layer anti-abuse: L1 device, L2 fingerprint, L3 PoW (valid/invalid/repla
     assert.equal(challengesDump.includes(rawSecret), false, `website_trial_challenges must never store plaintext ${rawSecret}`);
   }
 });
+
+test("manual admin quota adjustment (audited & idempotent), lifetime-deduped email bind bonus, and rate guard config", async (t) => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+
+  const admin = await h.login("admin@example.com");
+  const guestUser = await h.guest();
+
+  // 1) Non-admin is forbidden (403) from reading or mutating /v1/admin/accounts/quota.
+  assert.equal((await h.request("/v1/admin/accounts/quota", guestUser.cookie)).status, 403);
+  assert.equal(
+    (await h.request("/v1/admin/accounts/quota", guestUser.cookie, "POST", {
+      userId: guestUser.user.id,
+      deltaCny: 5,
+      reason: "unauthorized",
+      eventId: "unauth-1",
+    })).status,
+    403,
+  );
+
+  // 2) Admin adds +2.5 CNY, replays idempotently, rejects conflicting eventId, deducts -1.0, and rejects underflow below 0.
+  const addRes = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: guestUser.user.id,
+    deltaCny: 2.5,
+    reason: "内测手动补偿",
+    eventId: "quota-evt-1",
+  });
+  assert.equal(addRes.status, 200);
+  const addBody = await addRes.json() as {
+    adjustment: { deltaCny: number; beforeGrantedCny: number; afterGrantedCny: number; reason: string };
+    wallet: { grantedCny: number; availableCny: number };
+  };
+  assert.equal(addBody.adjustment.deltaCny, 2.5);
+  assert.equal(addBody.adjustment.beforeGrantedCny, 0);
+  assert.equal(addBody.adjustment.afterGrantedCny, 2.5);
+  assert.equal(addBody.wallet.grantedCny, 2.5);
+
+  const replayAdd = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: guestUser.user.id,
+    deltaCny: 2.5,
+    reason: "内测手动补偿",
+    eventId: "quota-evt-1",
+  });
+  assert.equal(replayAdd.status, 200);
+  assert.equal(h.billing.view(guestUser.user.id).grantedCny, 2.5, "idempotent replay must not double-grant");
+
+  const conflictAdd = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: guestUser.user.id,
+    deltaCny: 3,
+    reason: "内测手动补偿",
+    eventId: "quota-evt-1",
+  });
+  assert.equal(conflictAdd.status, 409);
+
+  const deductRes = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: guestUser.user.id,
+    deltaCny: -1,
+    reason: "修正多发金额",
+    eventId: "quota-evt-2",
+  });
+  assert.equal(deductRes.status, 200);
+  assert.equal(h.billing.view(guestUser.user.id).grantedCny, 1.5);
+
+  const underflowRes = await h.request("/v1/admin/accounts/quota", admin.cookie, "POST", {
+    userId: guestUser.user.id,
+    deltaCny: -2,
+    reason: "越界测试",
+    eventId: "quota-evt-3",
+  });
+  assert.equal(underflowRes.status, 400);
+  assert.equal(h.billing.view(guestUser.user.id).grantedCny, 1.5);
+
+  const historyRes = await h.request(`/v1/admin/accounts/quota?userId=${encodeURIComponent(guestUser.user.id)}`, admin.cookie);
+  assert.equal(historyRes.status, 200);
+  const historyBody = await historyRes.json() as { adjustments: Array<{ id: string; deltaCny: number; beforeGrantedCny: number; afterGrantedCny: number }> };
+  assert.equal(historyBody.adjustments.length, 2);
+  assert.equal(historyBody.adjustments[0]!.id, "quota-evt-2");
+  assert.equal(historyBody.adjustments[1]!.id, "quota-evt-1");
+
+  // 3) Optional emailBindBonusCny defaults to 0; when enabled, grants once per email_hmac even after account deletion & re-binding.
+  assert.equal(h.billing.config().emailBindBonusCny, 0);
+  const zeroBonusGuest = await h.guest();
+  await h.bind(zeroBonusGuest.cookie, "zero-bonus@example.com");
+  assert.equal(h.billing.view(zeroBonusGuest.user.id).grantedCny, 0);
+
+  // Configure emailBindBonusCny = 1.5 and rate guard fields via /v1/admin/billing.
+  const cfgPut = await h.request("/v1/admin/billing", admin.cookie, "PUT", {
+    ...h.billing.config(),
+    emailBindBonusCny: 1.5,
+    maxConcurrentCallsPerUser: 2,
+    maxHourlySpendCnyPerUser: 4,
+  });
+  assert.equal(cfgPut.status, 200);
+  const cfgAfter = await cfgPut.json() as { config: { emailBindBonusCny: number; maxConcurrentCallsPerUser: number; maxHourlySpendCnyPerUser: number } };
+  assert.equal(cfgAfter.config.emailBindBonusCny, 1.5);
+  assert.equal(cfgAfter.config.maxConcurrentCallsPerUser, 2);
+  assert.equal(cfgAfter.config.maxHourlySpendCnyPerUser, 4);
+
+  const bonusGuest1 = await h.guest();
+  const bonusEmail = "lifetime-bonus@example.com";
+  await h.bind(bonusGuest1.cookie, bonusEmail);
+  assert.equal(h.billing.view(bonusGuest1.user.id).grantedCny, 1.5);
+
+  // Verify email_hmac storage contains zero plaintext email.
+  const bonusTableDump = JSON.stringify(h.database.prepare("SELECT * FROM website_email_bonus_claims").all());
+  assert.equal(bonusTableDump.includes(bonusEmail), false, "website_email_bonus_claims must never store plaintext email");
+
+  // Delete bonusGuest1, create a fresh guest, bind the exact same email -> MUST NOT grant bonus again!
+  const delRes = await h.request("/v1/me", bonusGuest1.cookie, "DELETE", { confirmation: bonusEmail });
+  assert.equal(delRes.status, 200);
+  const bonusGuest2 = await h.guest();
+  await h.bind(bonusGuest2.cookie, bonusEmail);
+  assert.equal(h.billing.view(bonusGuest2.user.id).grantedCny, 0, "re-binding the same email after deletion must never re-grant bonus");
+});
