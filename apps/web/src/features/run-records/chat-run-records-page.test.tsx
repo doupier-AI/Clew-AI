@@ -423,4 +423,26 @@ describe("Token 消耗视图与回答调用小票", () => {
     expect(chartSvg.textContent).toContain("~$0.02");
     expect(chartSvg.textContent).not.toContain("¥");
   });
+
+  it("逐次调用账本正确展示 aborted_estimated（已取消（按估结算））状态", async () => {
+    const abortedCall: TokenUsageCallItem = {
+      ...sampleCalls[0]!,
+      id: "call-aborted-est",
+      status: "aborted_estimated",
+      amountStatus: "settled",
+      amountCny: 0.0042,
+    };
+    renderPage({
+      listTokenUsageCalls: async () => ({
+        items: [abortedCall],
+        totalCount: 1,
+      }),
+    });
+    const table = await screen.findByTestId("token-usage-ledger");
+    const row = table.querySelector("tbody tr");
+    expect(row).toBeTruthy();
+    fireEvent.click(row!);
+    const detail = await screen.findByTestId("token-usage-row-detail");
+    expect(detail).toHaveTextContent("已取消（按估结算）");
+  });
 });

@@ -3,7 +3,7 @@ import { access, mkdir, rm, lstat } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { DEFAULT_PROVIDER_REGISTRY, type ModelProvider, type ModelProviderRequest } from "@clew/model-gateway";
+import { createAbortReason, DEFAULT_PROVIDER_REGISTRY, type ModelProvider, type ModelProviderRequest, type PhysicalAbortReasonCode } from "@clew/model-gateway";
 import type { ProviderProfile } from "@clew/capture-contracts";
 import { SqliteStore, defaultDataPaths } from "../store.js";
 import { CaptureService } from "../service.js";
@@ -116,18 +116,18 @@ export class WebsiteUserRuntime {
     this.handlers += 1;
     try { return await run(); } finally { this.handlers -= 1; this.touch(); }
   }
-  async close(): Promise<void> {
-    this.closingPromise ??= this.drain();
+  async close(reason: PhysicalAbortReasonCode = "server_shutdown"): Promise<void> {
+    this.closingPromise ??= this.drain(reason);
     return this.closingPromise;
   }
-  private async drain(): Promise<void> {
+  private async drain(reason: PhysicalAbortReasonCode): Promise<void> {
     this.closing = true;
-    this.lifetime.abort();
+    this.lifetime.abort(createAbortReason(reason, reason === "account_disabled" ? "account disabled" : "runtime shutdown"));
     const draining = this.service.shutdown();
     for (const response of this.responses) response.destroy();
     for (const session of this.store.listResearchSessions()) {
       for (const task of this.store.listResearchTasks(session.id)) {
-        if (["queued", "running", "streaming"].includes(task.status)) await this.service.research.stopTask(task.id).catch(() => undefined);
+        if (["queued", "running", "streaming"].includes(task.status)) await this.service.research.stopTask(task.id, undefined, reason).catch(() => undefined);
       }
     }
     // Do not close a database underneath an upstream call that is still settling.
@@ -474,7 +474,7 @@ export class WebsiteRuntimes {
     }
     return evicted;
   }
-  async closeUser(userId: string): Promise<void> {
+  async closeUser(userId: string, reason: PhysicalAbortReasonCode = "server_shutdown"): Promise<void> {
     const existingClose = this.closingUsers.get(userId);
     const pending = this.runtimes.get(userId);
     const loadedRuntime = this.loaded.get(userId);
@@ -487,7 +487,7 @@ export class WebsiteRuntimes {
     const closeTask = (async () => {
       if (existingClose) await existingClose.catch(() => undefined);
       const runtime = loadedRuntime ?? await pending!;
-      await runtime.close();
+      await runtime.close(reason);
     })().finally(() => {
       if (this.closingUsers.get(userId) === closeTask) this.closingUsers.delete(userId);
     });
@@ -495,7 +495,7 @@ export class WebsiteRuntimes {
     await closeTask;
   }
   async removeUser(account: WebsiteAccount): Promise<void> {
-    await this.closeUser(account.userId);
+    await this.closeUser(account.userId, "account_disabled");
     const directory = this.directory(account);
     const info = await lstat(directory).catch(() => undefined);
     if (info?.isSymbolicLink()) throw new Error("Refusing to delete a linked account directory");
@@ -508,7 +508,7 @@ export class WebsiteRuntimes {
       this.evictionTimer = undefined;
     }
     await this.activeEviction?.catch(() => undefined);
-    for (const id of [...this.runtimes.keys()]) await this.closeUser(id);
+    for (const id of [...this.runtimes.keys()]) await this.closeUser(id, "server_shutdown");
     await Promise.allSettled([...this.closingUsers.values()]);
     await this.network.close();
   }

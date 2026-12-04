@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ModelProviderHttpError, resolveThinkingCapability, type ModelProvider, type ModelProviderRequest } from "@clew/model-gateway";
+import { createPromptEnvelope, estimatePromptTokenUnits, ModelProviderHttpError, resolveThinkingCapability, type ModelProvider, type ModelProviderRequest } from "@clew/model-gateway";
 import type { KnowledgeUnit, ProviderProfile } from "@clew/capture-contracts";
 import {
   DocumentReadingService,
@@ -17,7 +17,7 @@ import {
 } from "@clew/api";
 import { WebsiteAccounts } from "../apps/api/dist/website/accounts.js";
 import { WebsiteBilling, MIN_MEANINGFUL_OUTPUT_TOKENS, classifyQuotaCategory, money } from "../apps/api/dist/website/billing.js";
-import { WebsiteMeter } from "../apps/api/dist/website/meter.js";
+import { estimateBillingInputTokens, WebsiteMeter } from "../apps/api/dist/website/meter.js";
 import { explainUsagePricing, maxAffordableOutputTokens, priceUsage, type WebsitePrices } from "../apps/api/dist/website/pricing.js";
 import { listOfficialPriceCatalog } from "../apps/api/dist/website/price-catalog.js";
 
@@ -540,4 +540,51 @@ test("background_quota_skipped silently skips weak markers (chat & document), le
   assert.equal(groupedView.status, "ready");
   assert.equal(groupedView.groups[0]?.title, "深度学习");
   assert.equal(cloudCalls, 2);
+});
+
+test("estimateBillingInputTokens computes structured multi-protocol input + tools without altering shared estimatePromptTokenUnits", () => {
+  // Guard invariant: shared estimatePromptTokenUnits keeps its 1.0 / 0.25 weights untouched.
+  assert.equal(estimatePromptTokenUnits("中a"), 1.25);
+
+  const promptOnly = estimateBillingInputTokens({ prompt: "中文测试abcd" });
+  // 4 CJK * 0.75 + 4 ASCII * 0.28 = 3.0 + 1.12 = 4.12; * 1.1 = 4.532 -> ceil = 5
+  assert.equal(promptOnly, 5);
+
+  const withTools = estimateBillingInputTokens({
+    chatMessages: [
+      { role: "system", content: "系统指令" },
+      { role: "user", content: "请搜索", toolCalls: [{ id: "tc-1", name: "web_search", arguments: '{"q":"clew"}' }] },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "web_search",
+          description: "Search web pages",
+          parameters: { type: "object", properties: { q: { type: "string" } } },
+        },
+      },
+    ],
+  });
+  const withoutTools = estimateBillingInputTokens({
+    chatMessages: [
+      { role: "system", content: "系统指令" },
+      { role: "user", content: "请搜索", toolCalls: [{ id: "tc-1", name: "web_search", arguments: '{"q":"clew"}' }] },
+    ],
+  });
+  assert.ok(withTools > withoutTools, "tool declarations must be included in billing input estimate");
+
+  const fromEnvelope = estimateBillingInputTokens({
+    prompt: "",
+    envelope: createPromptEnvelope({
+      purpose: "direct_chat",
+      promptVersion: "v1",
+      messages: [
+        { role: "system", content: "系统指令" },
+        { role: "user", content: "请搜索" },
+      ],
+      outputContract: { format: "text", contractVersion: "1", minimumBodyTokens: 64 },
+    }),
+  });
+  assert.ok(fromEnvelope > 5);
 });

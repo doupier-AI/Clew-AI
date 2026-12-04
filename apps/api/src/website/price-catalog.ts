@@ -22,7 +22,7 @@ function buildDeepSeekEntry(modelId: string, label: string): OfficialPriceCatalo
     label,
     verifiedAt: "2026-11-24",
     sourceUrl: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
-    note: "含中国法定工作日峰谷时段自动 5 折日历。",
+    note: "周一至周五 9:00–12:00 / 14:00–18:00 高峰时段原价，其余时段含周末自动 5 折。",
     prices,
   };
 }

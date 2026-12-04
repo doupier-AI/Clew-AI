@@ -28,7 +28,7 @@ export interface WebsitePrices {
   effectiveFrom?: string;
   /** 可选超长上下文阶梯价，按 aboveInputTokens 升序匹配最高满足档。 */
   tiers?: WebsitePriceTier[];
-  schedule?: { kind: "deepseek"; holidays: string[]; workdays?: string[]; years: number[] };
+  schedule?: { kind: "deepseek"; holidays?: string[]; workdays?: string[]; years?: number[] };
 }
 export interface FrozenPrice {
   id: string;
@@ -92,9 +92,12 @@ export function validatePrices(prices: WebsitePrices): void {
     (!prices.schedule ||
       typeof prices.schedule !== "object" ||
       prices.schedule.kind !== "deepseek" ||
-      !Array.isArray(prices.schedule.years) ||
-      !prices.schedule.years.every(Number.isSafeInteger) ||
-      !isIsoDateList(prices.schedule.holidays) ||
+      (prices.schedule.years !== undefined && (
+        !Array.isArray(prices.schedule.years) ||
+        prices.schedule.years.length === 0 ||
+        !prices.schedule.years.every(Number.isSafeInteger)
+      )) ||
+      (prices.schedule.holidays !== undefined && !isIsoDateList(prices.schedule.holidays)) ||
       (prices.schedule.workdays !== undefined && !isIsoDateList(prices.schedule.workdays)))
   ) {
     throw invalidPrice("DeepSeek price calendar is invalid");
@@ -110,11 +113,11 @@ export function freezePrice(identity: { providerId: string; baseUrl: string; mod
   let period: FrozenPrice["period"] = "fixed";
   if (prices.schedule) {
     const local = new Date(new Date(at).getTime() + 8 * 3600_000);
-    if (!prices.schedule.years.includes(local.getUTCFullYear())) throw new Error("DeepSeek holiday calendar is not configured for this year");
-    const day = local.getUTCDay(), hour = local.getUTCHours(), date = local.toISOString().slice(0, 10);
-    const isWorkday = !prices.schedule.holidays.includes(date) && ((day >= 1 && day <= 5) || Boolean(prices.schedule.workdays?.includes(date)));
-    const peak = isWorkday && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
+    const day = local.getUTCDay(), hour = local.getUTCHours();
+    const isWeekday = day >= 1 && day <= 5;
+    const peak = isWeekday && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
     period = peak ? "peak" : "off_peak";
+    fixed.schedule = { kind: "deepseek" };
     if (!peak) {
       for (const key of ["input", "cachedInput", "output"] as const) fixed[key] = format(multiply(decimal(fixed[key]), decimal("0.5")));
       if (fixed.tiers) {
@@ -171,7 +174,20 @@ export interface UsagePricingBreakdown {
   microCny: number;
 }
 
-export interface UsageAmount { original: string; currency: string; cny: string; microCny: number; roundingCny: string }
+export interface UsageAmount { original: string; currency: string; cny: string; microCny: number; roundingCny: string; estimated?: boolean }
+
+export function amountFromMicroCny(microCny: number, estimated = false): UsageAmount {
+  const safe = Number.isSafeInteger(microCny) && microCny >= 0 ? microCny : Math.max(0, Math.round(microCny));
+  const cny = format({ n: BigInt(safe), scale: 6 });
+  return {
+    original: cny,
+    currency: "CNY",
+    cny,
+    microCny: safe,
+    roundingCny: "0",
+    ...(estimated ? { estimated: true } : {}),
+  };
+}
 
 export function priceUsage(usage: ProviderUsage, price: WebsitePrices): UsageAmount | undefined {
   if (usage.inputTokens === undefined || usage.outputTokens === undefined) return undefined;

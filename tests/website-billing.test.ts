@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 6);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 7);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 6);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 7);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -331,6 +331,31 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         physicalRequestIds: ["req-null-task", "req-bob"],
       }) as Array<{ physicalRequestId: string }>;
       assert.deepEqual(new Set(fallbackHits.map((h) => h.physicalRequestId)), new Set(["req-by-task", "req-null-task"]));
+
+      // Verify v7 is_estimated isolation: estimated settlement debits user wallet without consuming global totalBudgetCny.
+      const beforeGlobalAvail = billing.globalAvailable();
+      const beforeAliceAvail = billing.view("alice").availableCny;
+      const estRecord = {
+        physicalRequestId: "req-est-1",
+        requestedModel: "deepseek-chat",
+        endpoint: "https://api.deepseek.com/chat/completions",
+        createdAt: "2026-11-28T09:00:00.000Z",
+        status: "started" as const,
+        outputTokenEstimate: 0,
+      };
+      billing.startPhysical("alice", {
+        connectionId: "website-platform",
+        connectionVersion: 1,
+        providerId: "deepseek",
+        authorizationChannel: "api_key",
+        fundingSource: "platform",
+        price: frozen,
+      }, estRecord, money(0.5));
+      billing.updatePhysical({ ...estRecord, completedAt: "2026-11-28T09:00:02.000Z", status: "aborted_estimated", reasonCode: "user_cancelled_mid_stream" }, undefined, undefined, money(0.6));
+      assert.equal(billing.view("alice").availableCny, Number((beforeAliceAvail - 0.6).toFixed(6)));
+      assert.equal(billing.view("alice").reservedCny, 0);
+      assert.equal(billing.globalAvailable(), beforeGlobalAvail, "estimated abort must not inflate globalSpentMicroCny");
+      assert.equal(billing.overview().estimatedSettledCny, 0.6);
     } finally {
       billing.close();
     }

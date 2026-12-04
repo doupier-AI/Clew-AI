@@ -70,6 +70,7 @@ const FILTER_FIELDS = {
 const STATUS_LABELS: Record<string, { label: string; tone: "success" | "danger" | "accent" | "neutral" }> = {
   completed: { label: "已完成", tone: "success" },
   budget_stopped: { label: "额度封顶停止", tone: "accent" },
+  aborted_estimated: { label: "已取消（按估结算）", tone: "accent" },
   local_rejected: { label: "本地拦截", tone: "neutral" },
   rejected: { label: "上游拒收", tone: "neutral" },
   unknown: { label: "待核对", tone: "danger" },

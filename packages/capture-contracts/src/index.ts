@@ -1426,7 +1426,15 @@ export const TOKEN_USAGE_CATEGORIES = [
 export type TokenUsageCategory = (typeof TOKEN_USAGE_CATEGORIES)[number];
 export type TokenUsageAmountStatus = "settled" | "estimated" | "subscription" | "unknown";
 export type TokenUsageFundingSource = "platform" | "personal" | "subscription" | "local" | "infrastructure";
-export type TokenUsageCallStatus = "completed" | "started" | "failed" | "rejected" | "local_rejected" | "unknown" | "budget_stopped";
+export type TokenUsageCallStatus =
+  | "completed"
+  | "started"
+  | "failed"
+  | "rejected"
+  | "local_rejected"
+  | "unknown"
+  | "budget_stopped"
+  | "aborted_estimated";
 
 export interface TokenUsageNodeRef {
   nodeId: string;

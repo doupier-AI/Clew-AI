@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createAbortReason, type PhysicalAbortReasonCode } from "@clew/model-gateway";
 import {
   DEFAULT_COMPOSER_PREFERENCES,
   deriveMessageBlocks,
@@ -87,7 +88,7 @@ export class ResearchTermPreviewService {
   }
   async shutdown(): Promise<void> {
     this.closed = true;
-    for (const controller of this.controllers.values()) controller.abort();
+    for (const controller of this.controllers.values()) controller.abort(createAbortReason("server_shutdown", "service shutdown"));
     await import("./drain.js").then(({ waitForIdle }) => waitForIdle(() => this.active > 0));
   }
 
@@ -335,12 +336,12 @@ export class ResearchTermPreviewService {
 
   private readonly controllers = new Map<string, AbortController>();
 
-  async stopTask(id: string): Promise<void> {
+  async stopTask(id: string, abortReason: PhysicalAbortReasonCode = "user_cancel"): Promise<void> {
     const preview = this.getPreview(id);
     const activeExpansion = preview.expanding?.status === "queued" || preview.expanding?.status === "running";
     if (preview.status !== "queued" && preview.status !== "running" && !activeExpansion) return;
     await this.store.stopResearchTermPreview(id);
-    this.controllers.get(id)?.abort();
+    this.controllers.get(id)?.abort(createAbortReason(abortReason, "term preview stopped"));
     this.options.research.publishTaskEvents(id);
   }
 
@@ -415,7 +416,7 @@ export class ResearchTermPreviewService {
         controller = new AbortController();
         this.controllers.set(id, controller);
         const checkWrite = (ok: boolean) => {
-          if (!ok) { controller!.abort(); throw new Error("Term preview execution changed"); }
+          if (!ok) { controller!.abort(createAbortReason("user_cancel", "term preview execution changed")); throw new Error("Term preview execution changed"); }
           this.options.research.publishTaskEvents(id);
         };
         await this.options.research.answerSelection(

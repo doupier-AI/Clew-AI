@@ -151,6 +151,7 @@ export function formatCallStatus(status: TokenUsageCallStatus): string {
   return ({
     completed: "已完成",
     budget_stopped: "额度封顶停止",
+    aborted_estimated: "已取消（按估结算）",
     started: "进行中",
     failed: "失败",
     rejected: "供应商拒绝",

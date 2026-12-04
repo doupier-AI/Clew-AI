@@ -229,7 +229,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             const body = await readBody(request);
             if (typeof body.userId !== "string" || typeof body.disabled !== "boolean" || body.userId === account.userId) throw new WebsiteError(400, "invalid_request", "账号操作无效。");
             accounts.disable(body.userId, body.disabled);
-            if (body.disabled) await runtimes.closeUser(body.userId);
+            if (body.disabled) await runtimes.closeUser(body.userId, "account_disabled");
             return json(response, 200, { updated: true });
           }
         }
@@ -245,7 +245,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (url.pathname === "/v1/admin/billing/reconcile" && request.method === "POST") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           const body = await readBody(request);
-          if (typeof body.callId !== "string" || typeof body.original !== "string" || typeof body.evidence !== "string" || typeof body.eventId !== "string") throw new WebsiteError(400, "invalid_request", "请填写调用标识、原币种金额、账单依据及核对标识。");
+          const isQuickResolution = body.resolution === "settle_estimated" || body.resolution === "release_zero";
+          if (typeof body.callId !== "string" || typeof body.evidence !== "string" || typeof body.eventId !== "string" || (!isQuickResolution && typeof body.original !== "string")) throw new WebsiteError(400, "invalid_request", "请填写调用标识、原币种金额、账单依据及核对标识。");
           billing.reconcile(body.callId, body as unknown as Parameters<WebsiteBilling["reconcile"]>[1]);
           return json(response, 200, billing.overview());
         }

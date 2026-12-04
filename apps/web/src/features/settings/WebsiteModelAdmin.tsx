@@ -416,7 +416,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                 </div>
 
                 {model.prices.schedule ? (
-                  <p className="settings-note">已启用中国法定工作日峰谷日历，非高峰时段自动按官方折扣折算。</p>
+                  <p className="settings-note">已启用工作日峰谷定价规则（周一至周五 9:00–12:00 / 14:00–18:00 原价，其余时段含周末自动 5 折）。</p>
                 ) : null}
                 {Array.isArray(model.prices.tiers) && model.prices.tiers.length > 0 ? (
                   <p className="settings-note">

@@ -769,3 +769,42 @@ test("receiptsForNode returns primary, marker, preview, memory, and website task
   assert.ok(receipt.calls.some((c) => c.id === primaryPhysicalId && c.amountStatus === "settled"));
   assert.ok(receipt.calls.some((c) => c.id === previewPhysicalId && c.category === "explanation" && !c.isBackground));
 });
+
+test("TokenUsageService preserves aborted_estimated status and estimated settlement amount without degrading to unknown", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  h.service.setTokenUsageExternalSource({
+    mode: "website",
+    listPhysicalRequests: () => [
+      {
+        physicalRequestId: "phys-aborted-est-1",
+        requestedModel: "deepseek-flash",
+        createdAt: new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+        purpose: "direct_chat",
+        status: "aborted_estimated",
+        reasonCode: "user_cancelled_mid_stream",
+        fundingSource: "platform",
+        amountBasis: "estimated_settlement",
+        userSettlementAmount: { cny: "0.0042", microCny: 4200 },
+        userChargedCny: 0.0042,
+        reservedCny: 0,
+      },
+    ],
+    getQuota: () => ({
+      grantedCny: 1,
+      spentCny: 0.0042,
+      reservedCny: 0,
+      availableCny: 0.9958,
+      reconciliationPending: false,
+      platformAvailable: true,
+    }),
+  });
+  const res = await fetch(`${h.base}/v1/token-usage/calls`, { headers: { Authorization: `Bearer ${h.token}` } });
+  assert.equal(res.status, 200);
+  const page = await res.json() as TokenUsageLedgerPage;
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0]!.status, "aborted_estimated");
+  assert.equal(page.items[0]!.amountStatus, "settled");
+  assert.equal(page.items[0]!.amountCny, 0.0042);
+});

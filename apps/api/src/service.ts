@@ -315,7 +315,7 @@ export class CaptureService {
         }
       },
       retryExplanation: id => this.termPreviews.retryTask(id),
-      stopExplanation: id => this.termPreviews.stopTask(id),
+      stopExplanation: (id, abortReason) => this.termPreviews.stopTask(id, abortReason),
       beforeTaskCompleted: (task) => this.prepareCompletedAnswerTermMarkers(task),
       onTaskCompleted: async (task) => {
         if (task.nodeId && task.nodeId !== task.sessionId) {

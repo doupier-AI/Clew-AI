@@ -1,7 +1,83 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { estimatePromptTokenUnits } from "./model-call.js";
-import type { ModelProvider, ModelProviderRequest, ProviderUsage } from "./index.js";
+import { ModelProviderAbortedError, type ModelProvider, type ModelProviderRequest, type ProviderUsage } from "./index.js";
+
+export type PhysicalAbortReasonCode =
+  | "user_cancel"
+  | "idle_timeout"
+  | "server_shutdown"
+  | "account_disabled"
+  | "budget_stopped";
+
+export interface PhysicalAbortReason {
+  readonly code: PhysicalAbortReasonCode;
+  readonly detail?: string;
+}
+
+const VALID_ABORT_REASON_CODES = new Set<string>([
+  "user_cancel",
+  "idle_timeout",
+  "server_shutdown",
+  "account_disabled",
+  "budget_stopped",
+]);
+
+export function createAbortReason(code: PhysicalAbortReasonCode, detail?: string): Error & PhysicalAbortReason {
+  const error = new Error(detail ?? code) as Error & PhysicalAbortReason;
+  error.name = "PhysicalAbortError";
+  (error as { code: PhysicalAbortReasonCode }).code = code;
+  if (detail) (error as { detail?: string }).detail = detail;
+  return error;
+}
+
+export function extractAbortReason(value: unknown, depth = 0): PhysicalAbortReason | undefined {
+  if (!value || depth > 4 || typeof value !== "object") return undefined;
+  const obj = value as { code?: unknown; name?: unknown; message?: unknown; detail?: unknown; cause?: unknown };
+  if (typeof obj.code === "string" && VALID_ABORT_REASON_CODES.has(obj.code)) {
+    const rawDetail = typeof obj.detail === "string" ? obj.detail : typeof obj.message === "string" ? obj.message : undefined;
+    return {
+      code: obj.code as PhysicalAbortReasonCode,
+      ...(rawDetail ? { detail: sanitizeReasonDetail(rawDetail) } : {}),
+    };
+  }
+  if (obj.name === "ModelProviderTimeoutError") {
+    return {
+      code: "idle_timeout",
+      ...(typeof obj.message === "string" ? { detail: sanitizeReasonDetail(obj.message) } : {}),
+    };
+  }
+  if (obj.cause !== undefined) {
+    return extractAbortReason(obj.cause, depth + 1);
+  }
+  return undefined;
+}
+
+function sanitizeReasonDetail(raw: string): string {
+  return raw
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/sk-[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+function httpRejectionReasonCode(status: number): string {
+  switch (status) {
+    case 400: return "provider_bad_request";
+    case 401: return "provider_unauthorized";
+    case 402: return "provider_insufficient_balance";
+    case 403: return "provider_forbidden";
+    case 404: return "provider_not_found";
+    case 408: return "provider_timeout";
+    case 413: return "provider_payload_too_large";
+    case 422: return "provider_unprocessable";
+    case 429: return "provider_rate_limited";
+    case 451: return "provider_content_blocked";
+    case 529: return "provider_overloaded";
+    default: return status >= 500 ? "provider_server_error" : `provider_http_${status}`;
+  }
+}
 
 export interface PhysicalRequestRecord {
   physicalRequestId: string;
@@ -11,12 +87,16 @@ export interface PhysicalRequestRecord {
   providerRequestId?: string;
   createdAt: string;
   completedAt?: string;
+  firstByteAt?: string;
+  firstContentAt?: string;
   workflowRunId?: string;
   workflowStepId?: string;
   purpose?: string;
   promptVersion?: string;
   retryCount?: number;
-  status: "started" | "completed" | "rejected" | "unknown" | "local_rejected" | "budget_stopped";
+  status: "started" | "completed" | "rejected" | "unknown" | "local_rejected" | "budget_stopped" | "aborted_estimated";
+  reasonCode?: string;
+  reasonDetail?: string;
   httpStatus?: number;
   usage?: ProviderUsage;
   usageFinal?: boolean;
@@ -25,10 +105,12 @@ export interface PhysicalRequestRecord {
   budgetStopped?: boolean;
   nativeToolRequests?: Record<string, number>;
 }
+
 export interface PhysicalRequestObserver {
   start(record: PhysicalRequestRecord, input: { body: unknown; request: ModelProviderRequest }): void | Promise<void>;
   update(record: PhysicalRequestRecord): void | Promise<void>;
 }
+
 interface Scope { request: ModelProviderRequest; observer?: PhysicalRequestObserver }
 const scopes = new AsyncLocalStorage<Scope>();
 
@@ -87,6 +169,36 @@ export function physicalUsage(value: Json, previous?: ProviderUsage): ProviderUs
   return usage;
 }
 
+function resolveTerminalFailure(
+  abortReason: PhysicalAbortReason | undefined,
+  sawSseError: boolean,
+  hasFirstByte: boolean,
+): { status: PhysicalRequestRecord["status"]; reasonCode: string; reasonDetail?: string } {
+  if (abortReason?.code === "budget_stopped") {
+    return { status: "budget_stopped", reasonCode: "budget_stopped", reasonDetail: abortReason.detail };
+  }
+  if (sawSseError) {
+    return { status: "unknown", reasonCode: "stream_error_frame" };
+  }
+  if (abortReason?.code === "user_cancel") {
+    return {
+      status: "aborted_estimated",
+      reasonCode: hasFirstByte ? "user_cancelled_mid_stream" : "user_cancelled_during_prefill",
+      reasonDetail: abortReason.detail,
+    };
+  }
+  if (abortReason?.code === "idle_timeout") {
+    return { status: "aborted_estimated", reasonCode: "stream_idle_timeout", reasonDetail: abortReason.detail };
+  }
+  if (abortReason?.code === "server_shutdown") {
+    return { status: "unknown", reasonCode: "server_shutdown", reasonDetail: abortReason.detail };
+  }
+  if (abortReason?.code === "account_disabled") {
+    return { status: "unknown", reasonCode: "account_disabled", reasonDetail: abortReason.detail };
+  }
+  return { status: "unknown", reasonCode: "transport_or_stream_error" };
+}
+
 /** Wrap the actual HTTP transport, including adapter-internal stages and retries. */
 export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
   return async (input, init) => {
@@ -107,23 +219,48 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
     scope.request.physicalRequestIds?.push(record.physicalRequestId);
     const publish = () => scope.observer?.update({ ...record, usage: record.usage ? { ...record.usage } : undefined });
     try { await scope.observer?.start({ ...record }, { body, request: scope.request }); }
-    catch (error) { record.status = "local_rejected"; record.completedAt = new Date().toISOString(); await publish(); throw error; }
+    catch (error) {
+      record.status = "local_rejected";
+      record.completedAt = new Date().toISOString();
+      record.reasonCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "local_rejected";
+      if (error instanceof Error && error.message) record.reasonDetail = sanitizeReasonDetail(error.message);
+      await publish();
+      throw error;
+    }
     let finished = false;
     const finish = async (status: PhysicalRequestRecord["status"]) => {
       if (finished) return;
       record.status = status; record.completedAt = new Date().toISOString(); finished = true;
       await publish();
     };
+    const abortBeforeSend = init?.signal?.aborted || scope.request.signal?.aborted;
+    if (abortBeforeSend) {
+      const reason = init?.signal?.reason ?? scope.request.signal?.reason;
+      const parsed = extractAbortReason(reason);
+      record.reasonCode = "aborted_before_stream";
+      record.reasonDetail = parsed?.detail ?? "aborted_before_send";
+      await finish("rejected");
+      throw reason instanceof Error ? reason : new ModelProviderAbortedError("Model request aborted before sending");
+    }
+    let sawSseError = false;
     try {
       const response = await fetchImpl(input, init);
       record.httpStatus = response.status;
       record.providerRequestId = response.headers.get("x-request-id") ?? response.headers.get("request-id") ?? undefined;
       if (!response.ok) {
         // Only explicit pre-generation rejection releases the reservation. A streamed error never enters here.
+        record.reasonCode = httpRejectionReasonCode(response.status);
+        record.reasonDetail = `HTTP ${response.status}`;
         await finish([400, 401, 402, 403, 404, 413, 422, 429, 451].includes(response.status) ? "rejected" : "unknown");
         return response;
       }
-      if (!response.body) { await finish("unknown"); return response; }
+      if (!response.body) {
+        record.reasonCode = "empty_response_body";
+        await finish("unknown");
+        return response;
+      }
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -134,6 +271,21 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
         let value: Json;
         try { value = JSON.parse(data); } catch { return; }
         if (!value || typeof value !== "object") return;
+        if (value.type === "error" || value.type === "response.failed" || (value.error && typeof value.error === "object")) {
+          sawSseError = true;
+          record.reasonCode = "stream_error_frame";
+          const errObj = (value.error ?? value.response?.error ?? {}) as Json;
+          const detail = typeof errObj.message === "string"
+            ? errObj.message
+            : typeof errObj.type === "string"
+              ? errObj.type
+              : typeof errObj.code === "string"
+                ? errObj.code
+                : errObj.status !== undefined
+                  ? `HTTP ${errObj.status}`
+                  : "stream_error";
+          record.reasonDetail = sanitizeReasonDetail(String(detail));
+        }
         const payload = value.response ?? value.message ?? value;
         if (typeof payload.model === "string") record.returnedModel = payload.model;
         if (typeof value.responseId === "string" && !record.providerRequestId) record.providerRequestId = value.responseId;
@@ -170,12 +322,30 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
           typeof value.delta === "string" && /(?:output_text|reasoning|function_call_arguments).*delta/.test(value.type ?? "") ? value.delta : undefined,
           ...geminiFragments,
         ];
-        for (const fragment of fragments) if (typeof fragment === "string") record.outputTokenEstimate += estimatePromptTokenUnits(fragment);
+        for (const fragment of fragments) {
+          if (typeof fragment === "string") {
+            if (fragment.length > 0 && !record.firstContentAt) record.firstContentAt = new Date().toISOString();
+            record.outputTokenEstimate += estimatePromptTokenUnits(fragment);
+          }
+        }
+        if (whole && !record.firstContentAt) {
+          const hasNonStreamContent = Boolean(
+            payload.choices?.[0]?.message?.content
+            || payload.choices?.[0]?.message?.reasoning_content
+            || payload.output_text
+            || (Array.isArray(payload.output) && payload.output.length > 0)
+            || (Array.isArray(value.content) && value.content.length > 0),
+          );
+          if (hasNonStreamContent) record.firstContentAt = record.firstByteAt ?? new Date().toISOString();
+        }
       };
       const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           try {
             const chunk = await reader.read();
+            if (!chunk.done && chunk.value && chunk.value.byteLength > 0 && !record.firstByteAt) {
+              record.firstByteAt = new Date().toISOString();
+            }
             buffer += decoder.decode(chunk.value, { stream: !chunk.done });
             if (sse) {
               buffer = buffer.replace(/\r\n/g, "\n");
@@ -188,7 +358,20 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
             }
             if (chunk.done) {
               if (buffer.trim()) consume(sse ? buffer.replace(/^data:\s*/, "") : buffer, !sse);
-              await finish(record.usageFinal ? "completed" : "unknown");
+              if (record.usageFinal) {
+                await finish("completed");
+              } else {
+                const abortReason = extractAbortReason(init?.signal?.reason) ?? extractAbortReason(scope.request.signal?.reason);
+                if (!sawSseError && (abortReason?.code === "user_cancel" || abortReason?.code === "idle_timeout")) {
+                  const resolved = resolveTerminalFailure(abortReason, false, Boolean(record.firstByteAt));
+                  record.reasonCode = resolved.reasonCode;
+                  if (resolved.reasonDetail) record.reasonDetail = resolved.reasonDetail;
+                  await finish(resolved.status);
+                } else {
+                  if (!record.reasonCode) record.reasonCode = sawSseError ? "stream_error_frame" : "stream_ended_without_usage";
+                  await finish("unknown");
+                }
+              }
               controller.close();
             } else {
               // Persist final usage before the adapter or business cancellation can see this frame.
@@ -197,17 +380,55 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
             }
           } catch (error) {
             await reader.cancel().catch(() => undefined);
-            const budgetStopped = error instanceof Error && (error as { code?: string }).code === "budget_stopped";
-            if (budgetStopped) record.budgetStopped = true;
-            await finish(budgetStopped ? "budget_stopped" : record.usageFinal ? "completed" : "unknown");
+            if (!record.usageFinal) {
+              const abortReason = extractAbortReason(error)
+                ?? extractAbortReason(init?.signal?.reason)
+                ?? extractAbortReason(scope.request.signal?.reason);
+              const resolved = resolveTerminalFailure(abortReason, sawSseError, Boolean(record.firstByteAt));
+              if (resolved.status === "budget_stopped") record.budgetStopped = true;
+              if (!sawSseError || !record.reasonCode) record.reasonCode = resolved.reasonCode;
+              if (resolved.reasonDetail && !record.reasonDetail) record.reasonDetail = resolved.reasonDetail;
+              await finish(resolved.status);
+            } else {
+              await finish("completed");
+            }
             controller.error(error);
           }
         },
         async cancel(reason) {
-          try { await reader.cancel(reason); } finally { await finish(record.usageFinal ? "completed" : "unknown"); }
+          try {
+            await reader.cancel(reason);
+          } finally {
+            if (record.usageFinal) {
+              await finish("completed");
+            } else {
+              const abortReason = extractAbortReason(reason)
+                ?? extractAbortReason(init?.signal?.reason)
+                ?? extractAbortReason(scope.request.signal?.reason);
+              const resolved = resolveTerminalFailure(abortReason, sawSseError, Boolean(record.firstByteAt));
+              if (resolved.status === "budget_stopped") record.budgetStopped = true;
+              if (!sawSseError || !record.reasonCode) record.reasonCode = resolved.reasonCode;
+              if (resolved.reasonDetail && !record.reasonDetail) record.reasonDetail = resolved.reasonDetail;
+              await finish(resolved.status);
+            }
+          }
         },
       }, { highWaterMark: 0 });
       return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
-    } catch (error) { await finish(record.usageFinal ? "completed" : "unknown"); throw error; }
+    } catch (error) {
+      if (record.usageFinal) {
+        await finish("completed");
+      } else {
+        const abortReason = extractAbortReason(error)
+          ?? extractAbortReason(init?.signal?.reason)
+          ?? extractAbortReason(scope.request.signal?.reason);
+        const resolved = resolveTerminalFailure(abortReason, sawSseError, Boolean(record.firstByteAt));
+        if (resolved.status === "budget_stopped") record.budgetStopped = true;
+        record.reasonCode = resolved.reasonCode;
+        if (resolved.reasonDetail) record.reasonDetail = resolved.reasonDetail;
+        await finish(resolved.status);
+      }
+      throw error;
+    }
   };
 }

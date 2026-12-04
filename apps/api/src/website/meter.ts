@@ -1,10 +1,58 @@
-import { clampThinkingForBudgetCeiling, estimatePromptEnvelopeTokens, estimatePromptTokens, estimatePromptTokenUnits, LOW_QUOTA_THINKING_DISABLE_THRESHOLD, observeModelProvider, instrumentModelFetch, ModelProviderHttpError, resolveModelBudgetLimits, type ModelProvider, type ModelProviderRequest, type ModelProviderResponse, type ModelProviderStreamEvent } from "@clew/model-gateway";
+import { clampThinkingForBudgetCeiling, estimatePromptTokenUnits, extractAbortReason, LOW_QUOTA_THINKING_DISABLE_THRESHOLD, observeModelProvider, instrumentModelFetch, ModelProviderHttpError, resolveModelBudgetLimits, type ModelProvider, type ModelProviderRequest, type ModelProviderResponse, type ModelProviderStreamEvent } from "@clew/model-gateway";
 import { thinkingIsEnabled, type ProviderProfile } from "@clew/capture-contracts";
+import { WebsiteError } from "./accounts.js";
 import { WebsiteBilling, classifyQuotaCategory, money, usageCost, type AdmissionPlan, type Funding, type QuotaCallCategory, type WebsitePrices } from "./billing.js";
 import { freezePrice, maxAffordableOutputTokens, priceUsage, searchAmount, type FrozenPrice } from "./pricing.js";
 import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { randomUUID } from "node:crypto";
 import type { PhysicalRequestRecord } from "@clew/model-gateway";
+
+function billingTextUnits(value: string): number {
+  let units = 0;
+  for (const ch of value) {
+    units += ch.codePointAt(0)! > 0x7f ? 0.75 : 0.28;
+  }
+  return units;
+}
+
+/**
+ * 计费专用结构化输入估算器：直接消费 scope.request 中的结构化消息与工具声明，
+ * 剔除 JSON.stringify 键名与转义膨胀噪音，统一事前封顶、预留与内存计量口径。
+ * 严禁改动共享函数 estimatePromptTokenUnits。
+ */
+export function estimateBillingInputTokens(
+  request: Pick<ModelProviderRequest, "chatMessages" | "envelope" | "tools"> & { prompt?: string },
+): number {
+  let units = 0;
+  if (request.chatMessages?.length) {
+    for (const msg of request.chatMessages) {
+      units += 4 + billingTextUnits(msg.content ?? "");
+      if (msg.reasoningContent) units += billingTextUnits(msg.reasoningContent);
+      for (const call of msg.toolCalls ?? []) {
+        units += 4 + billingTextUnits(call.name) + billingTextUnits(call.arguments);
+      }
+    }
+  } else if (request.envelope?.messages.length) {
+    for (const msg of request.envelope.messages) {
+      units += 4 + billingTextUnits(msg.content ?? "");
+      for (const call of msg.toolCalls ?? []) {
+        units += 4 + billingTextUnits(call.name) + billingTextUnits(call.arguments);
+      }
+    }
+  } else {
+    units += billingTextUnits(request.prompt ?? "");
+  }
+  if (request.tools?.length) {
+    for (const tool of request.tools) {
+      const fn = tool.function;
+      units += 16
+        + billingTextUnits(fn.name ?? "")
+        + billingTextUnits(fn.description ?? "")
+        + billingTextUnits(JSON.stringify(fn.parameters ?? {}));
+    }
+  }
+  return Math.max(1, Math.ceil(units * 1.1));
+}
 
 function estimateExpectedOutputTokens(category: QuotaCallCategory, inputTokens: number, requestedMaxTokens: number): number {
   if (category === "foreground_batch") {
@@ -80,7 +128,7 @@ export class WebsiteMeter {
         try {
           const cfg = meter.billing.config();
           const frozenPreview = freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: request.model }, initialPrices);
-          const estInput = request.envelope ? estimatePromptEnvelopeTokens(request.envelope) : estimatePromptTokens(request.prompt);
+          const estInput = estimateBillingInputTokens(request);
           const estInputCost = priceUsage({ inputTokens: estInput, outputTokens: 0 }, frozenPreview.prices)?.microCny ?? 0;
           const userAvail = money(meter.billing.view(meter.userId).availableCny);
           const globalAvail = meter.billing.globalAvailable();
@@ -100,17 +148,17 @@ export class WebsiteMeter {
       if (provider.physicalRequestsInstrumented) {
         const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; plan?: AdmissionPlan }>();
         const observed = observeModelProvider(provider, {
-          start(record, { body }) {
+          start(record, { request: observedRequest }) {
             let recorded = false;
             try {
             meter.validate(profile);
             const startAccess = meter.access?.(profile, record.requestedModel);
             const official = meter.access ? officialDeepSeekPrices(profile.baseUrl, record.requestedModel, record.createdAt) : undefined;
             const prices = startAccess?.prices ?? (source === "platform" ? meter.platform?.prices : official);
-            if (source === "platform" && (!prices || (!startAccess && record.requestedModel !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402);
+            if (source === "platform" && (!prices || (!startAccess && record.requestedModel !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402, "platform_model_unavailable");
             const price = prices ? freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: record.requestedModel }, prices, record.createdAt) : undefined;
             const supplierPrice = official ? freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: record.requestedModel }, official, record.createdAt) : price;
-            const estimatedInputTokens = estimatePromptTokens(JSON.stringify(body));
+            const estimatedInputTokens = estimateBillingInputTokens(observedRequest);
             const inputCost = price ? priceUsage({ inputTokens: estimatedInputTokens, outputTokens: 0 }, price.prices)?.microCny ?? 0 : 0;
             const expectedOutputTokens = estimateExpectedOutputTokens(category, estimatedInputTokens, effectiveCap);
             const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price.prices)?.microCny ?? 0 : 0;
@@ -124,9 +172,17 @@ export class WebsiteMeter {
             });
             estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, plan });
             } catch (error) {
-              if (!recorded) meter.billing.rejectPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
-                providerId: profile.providerId, authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
-                fundingSource: ["openai-codex-subscription", "openai-chatgpt-plan"].includes(profile.providerId) ? "subscription" : source }, record);
+              if (!recorded) {
+                const reasonCode = error instanceof ModelProviderHttpError
+                  ? (error.code ?? `local_http_${error.status}`)
+                  : error instanceof WebsiteError
+                    ? error.code
+                    : "local_rejected";
+                const reasonDetail = error instanceof Error ? error.message.slice(0, 120) : undefined;
+                meter.billing.rejectPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
+                  providerId: profile.providerId, authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
+                  fundingSource: ["openai-codex-subscription", "openai-chatgpt-plan"].includes(profile.providerId) ? "subscription" : source }, { ...record, reasonCode, ...(reasonDetail ? { reasonDetail } : {}) });
+              }
               throw error;
             }
           },
@@ -171,8 +227,8 @@ export class WebsiteMeter {
 
       // Controlled in-memory providers have no HTTP transport. Apply the same 3-category budget admission & clamp!
       const price = initialPrices;
-      if (source === "platform" && (!price || (!access && request.model !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402);
-      const inputTokens = request.envelope ? estimatePromptEnvelopeTokens(request.envelope) : estimatePromptTokens(request.prompt);
+      if (source === "platform" && (!price || (!access && request.model !== meter.platform?.model))) throw new ModelProviderHttpError("平台模型或价格配置不可用。", 402, "platform_model_unavailable");
+      const inputTokens = estimateBillingInputTokens(request);
       const inputCost = price ? priceUsage({ inputTokens, outputTokens: 0 }, price)?.microCny ?? 0 : 0;
       const expectedOutputTokens = estimateExpectedOutputTokens(category, inputTokens, effectiveCap);
       const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price)?.microCny ?? 0 : 0;
@@ -194,11 +250,18 @@ export class WebsiteMeter {
       const controller = new AbortController();
       const signal = AbortSignal.any([lifetime, controller.signal, ...(effectiveInMemoryRequest.signal ? [effectiveInMemoryRequest.signal] : [])]);
       let actual: number | undefined;
+      let settleEstimated = false;
       let outputEstimate = 0;
       let searches = 0;
       let received = false;
+      let dispatched = false;
       const searchIds = new Set<string>();
       try {
+        if (signal.aborted) {
+          actual = 0;
+          signal.throwIfAborted();
+        }
+        dispatched = true;
         const events: AsyncIterable<ModelProviderStreamEvent> = provider.completeStream ? provider.completeStream({ ...effectiveInMemoryRequest, signal }) : (async function* () {
           const result = await provider.complete({ ...effectiveInMemoryRequest, signal });
           if (result.reasoning) yield { type: "reasoning" as const, text: result.reasoning };
@@ -230,16 +293,24 @@ export class WebsiteMeter {
           }
         }
       } catch (error) {
+        const abortReason = extractAbortReason(error) ?? extractAbortReason(signal.reason) ?? extractAbortReason(effectiveInMemoryRequest.signal?.reason);
         if (error instanceof ModelProviderHttpError && error.code === "budget_stopped") {
           const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
           actual = inputCost + outputCost;
+          settleEstimated = source !== "personal";
         } else if (!received && error instanceof ModelProviderHttpError && [400, 401, 402, 403, 404, 413, 422, 429, 451].includes(error.status)) {
           actual = 0;
+        } else if (!dispatched) {
+          actual = 0;
+        } else if (abortReason?.code === "user_cancel" || abortReason?.code === "idle_timeout") {
+          const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
+          actual = source === "personal" ? 0 : inputCost + outputCost;
+          settleEstimated = source !== "personal";
         }
         throw error;
       } finally {
         controller.abort();
-        meter.billing.settle(id, actual);
+        meter.billing.settle(id, actual, undefined, undefined, settleEstimated ? { estimated: true } : undefined);
       }
     }
     return new Proxy(provider, { get(target, property) {

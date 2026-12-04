@@ -45,6 +45,7 @@ const VALID_CALL_STATUSES = new Set<TokenUsageCallStatus>([
   "local_rejected",
   "unknown",
   "budget_stopped",
+  "aborted_estimated",
 ]);
 const VALID_FUNDING_SOURCES = new Set<TokenUsageFundingSource>([
   "platform",
@@ -77,12 +78,16 @@ export interface WebsitePhysicalUsageRecord {
   returnedModel?: string;
   createdAt?: string;
   completedAt?: string;
+  firstByteAt?: string;
+  firstContentAt?: string;
   workflowRunId?: string;
   workflowStepId?: string;
   purpose?: string;
   promptVersion?: string;
   retryCount?: number;
   status?: string;
+  reasonCode?: string;
+  reasonDetail?: string;
   httpStatus?: number;
   usage?: {
     inputTokens?: number;

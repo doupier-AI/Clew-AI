@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createAbortReason } from "@clew/model-gateway";
 import {
   DEFAULT_COMPOSER_PREFERENCES,
   DEFAULT_WEAK_MARKERS,
@@ -108,7 +109,7 @@ export class DocumentReadingService {
     this.closed = true;
     for (const timer of this.explanationCleanupTimers.values()) clearTimeout(timer);
     this.explanationCleanupTimers.clear();
-    for (const controller of this.controllers.values()) controller.abort();
+    for (const controller of this.controllers.values()) controller.abort(createAbortReason("server_shutdown", "service shutdown"));
     await Promise.allSettled(this.running.values());
   }
 
@@ -302,7 +303,7 @@ export class DocumentReadingService {
       createdAt: now, updatedAt: now,
     };
     const accepted = await this.store.createResearchDocumentTranslation(task, options.retranslate === true || Boolean(continuing));
-    if (accepted.id === task.id && current) this.controllers.get(current.id)?.abort();
+    if (accepted.id === task.id && current) this.controllers.get(current.id)?.abort(createAbortReason("user_cancel", "translation superseded"));
     if ((this.options.autoRunSubmittedTasks ?? this.options.autoRunTasks) !== false) this.scheduleTranslation(accepted.id);
     return accepted;
   }
@@ -341,7 +342,7 @@ export class DocumentReadingService {
     if (task.status !== "queued" && task.status !== "running") return task;
     const cancelled = { ...task, status: "cancelled" as const, retryable: false, updatedAt: new Date().toISOString(), completedAt: new Date().toISOString() };
     await this.store.saveResearchDocumentTranslationTask(cancelled);
-    this.controllers.get(task.id)?.abort();
+    this.controllers.get(task.id)?.abort(createAbortReason("user_cancel", "translation cancelled"));
     return cancelled;
   }
 
@@ -1095,7 +1096,7 @@ export class DocumentReadingService {
                 onThinking: async (delta) => {
                   const current = this.store.getResearchDocumentExplanation(id);
                   if (!ownsExecution(current)) {
-                    controller.abort();
+                    controller.abort(createAbortReason("user_cancel", "document explanation execution changed"));
                     throw new Error("Document explanation execution changed");
                   }
                   const target = isExpanding ? "expanding" as const : "primary" as const;
@@ -1128,7 +1129,7 @@ export class DocumentReadingService {
           onDelta: async (delta) => {
             const current = this.store.getResearchDocumentExplanation(id);
             if (!ownsExecution(current)) {
-              controller.abort();
+              controller.abort(createAbortReason("user_cancel", "document explanation execution changed"));
               throw new Error("Document explanation execution changed");
             }
             const target = isExpanding ? "expanding" as const : "primary" as const;
@@ -1157,7 +1158,7 @@ export class DocumentReadingService {
           onResetBody: async () => {
             const current = this.store.getResearchDocumentExplanation(id);
             if (!ownsExecution(current)) {
-              controller.abort();
+              controller.abort(createAbortReason("user_cancel", "document explanation execution changed"));
               throw new Error("Document explanation execution changed");
             }
             content = "";

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { createAbortReason, type PhysicalAbortReasonCode } from "@clew/model-gateway";
 import {
   DEFAULT_COMPOSER_PREFERENCES,
   DIRECT_CHAT_ACTIVITY_STAGES,
@@ -138,7 +139,7 @@ export interface ResearchGenerationProvider {
 
 export interface ResearchServiceOptions {
   retryExplanation?: (previewId: string) => Promise<unknown>;
-  stopExplanation?: (previewId: string) => Promise<unknown>;
+  stopExplanation?: (previewId: string, abortReason?: PhysicalAbortReasonCode) => Promise<unknown>;
   nodeContext?: import("./node-context-chat.js").NodeContextChatService;
   personalization?: () => import("@clew/capture-contracts").PersonalizationPreferences;
   visualization?: () => import("@clew/capture-contracts").VisualizationPreferences;
@@ -861,7 +862,7 @@ export class ResearchSessionService {
     this.requestedInterrupts.set(id, "paused");
     try {
       const paused = await this.store.pauseResearchTask(id);
-      this.abortControllers.get(id)?.abort();
+      this.abortControllers.get(id)?.abort(createAbortReason("user_cancel", "task paused"));
       return this.withExecutionEvents(paused);
     } finally {
       if (this.requestedInterrupts.get(id) === "paused") this.requestedInterrupts.delete(id);
@@ -879,14 +880,14 @@ export class ResearchSessionService {
   }
 
   /** 停止当前物理流并写入终态事件。 */
-  async stopTask(id: string, expectedAttempt?: number): Promise<ResearchTaskRecord> {
+  async stopTask(id: string, expectedAttempt?: number, abortReason: PhysicalAbortReasonCode = "user_cancel"): Promise<ResearchTaskRecord> {
     const current = this.requireStoredTask(id);
     const attempt = expectedAttempt ?? current.generationAttempt ?? 1;
     assertGenerationAttempt(current, attempt);
     const explanation = this.store.getResearchMessage(current.outputMessageId)?.termPreviewId;
     if (explanation) {
       if (this.options.stopExplanation && this.store.getResearchTermPreview(explanation)) {
-        await this.options.stopExplanation(explanation);
+        await this.options.stopExplanation(explanation, abortReason);
         return this.getTask(id);
       }
       if (current.status !== "streaming" && current.status !== "running" && current.status !== "paused" && current.status !== "queued") {
@@ -900,7 +901,7 @@ export class ResearchSessionService {
     }
     assertGenerationAttempt(this.requireStoredTask(id), attempt);
     this.requestedInterrupts.set(id, "stopped");
-    this.abortControllers.get(id)?.abort();
+    this.abortControllers.get(id)?.abort(createAbortReason(abortReason, "task stopped"));
     try {
       const active = current.executionIntent?.taskMode === "chat" ? currentView.activityEvents?.at(-1) : undefined;
       if (active?.status === "started") {

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderHttpError, resolveModelBudgetLimits, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
 import { WebsiteAccounts, WebsiteError } from "./accounts.js";
-import { billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
+import { amountFromMicroCny, billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
 import { UsageAudit } from "./usage-audit.js";
 export type { WebsitePrices } from "./pricing.js";
 
@@ -30,7 +30,7 @@ export interface AdmissionPlan {
   allowPersonalOverrun: boolean;
 }
 
-interface Call { id: string; user_id: string; source: Funding; state: "started" | "settled" | "unknown"; reserved: number; actual: number | null; charged: number; is_test: number }
+interface Call { id: string; user_id: string; source: Funding; model: string; state: "started" | "settled" | "unknown"; reserved: number; actual: number | null; charged: number; is_test: number }
 export interface RequestOwnership {
   connectionId: string;
   connectionVersion: number;
@@ -79,7 +79,7 @@ export class WebsiteBilling {
     database.prepare("UPDATE website_calls SET state = 'unknown' WHERE state = 'started'").run();
     for (const row of database.prepare("SELECT id,payload FROM website_physical_requests").all() as { id: string; payload: string }[]) {
       const record = JSON.parse(row.payload);
-      if (record.status === "started") this.record({ ...record, status: "unknown", completedAt: new Date().toISOString() });
+      if (record.status === "started") this.record({ ...record, status: "unknown", reasonCode: record.reasonCode ?? "process_restarted_mid_flight", completedAt: new Date().toISOString() });
     }
     this.flushAudit();
   }
@@ -126,7 +126,20 @@ export class WebsiteBilling {
       reconciliationPending: unknown > 0, platformAvailable: this.config().enabled && this.globalAvailable() > 0 };
   }
   globalSpentMicroCny(): number {
-    return this.sum("SELECT COALESCE(SUM(CASE WHEN state='settled' THEN COALESCE(supplier_confirmed,supplier_actual,actual) ELSE MAX(COALESCE(supplier_confirmed,supplier_actual,0),reserved) END),0) AS total FROM website_calls WHERE source='platform' AND is_test=0");
+    return this.sum(`
+      SELECT COALESCE(SUM(
+        CASE
+          WHEN state='settled' AND is_estimated=1 THEN COALESCE(supplier_confirmed, 0)
+          WHEN state='settled' THEN COALESCE(supplier_confirmed, supplier_actual, actual)
+          ELSE MAX(COALESCE(supplier_confirmed, supplier_actual, 0), reserved)
+        END
+      ),0) AS total
+      FROM website_calls
+      WHERE source='platform' AND is_test=0
+    `);
+  }
+  globalEstimatedSettledMicroCny(): number {
+    return this.sum("SELECT COALESCE(SUM(actual),0) AS total FROM website_calls WHERE source='platform' AND is_test=0 AND state='settled' AND is_estimated=1 AND supplier_confirmed IS NULL");
   }
   globalAvailable(): number {
     return Math.max(0, money(this.config().totalBudgetCny) - this.globalSpentMicroCny());
@@ -279,11 +292,11 @@ export class WebsiteBilling {
     });
   }
 
-  settle(id: string, actual?: number, record?: PhysicalRequestRecord, supplierActual?: number): void {
-    this.transaction(() => this.settleInTransaction(id, actual, record, supplierActual));
+  settle(id: string, actual?: number, record?: PhysicalRequestRecord, supplierActual?: number, options?: { estimated?: boolean }): void {
+    this.transaction(() => this.settleInTransaction(id, actual, record, supplierActual, options));
     this.flushAudit();
   }
-  private settleInTransaction(id: string, actual?: number, record?: PhysicalRequestRecord, supplierActual?: number): void {
+  private settleInTransaction(id: string, actual?: number, record?: PhysicalRequestRecord, supplierActual?: number, options?: { estimated?: boolean }): void {
       const call = this.call(id);
       if (call.state === "settled") return;
       if (actual === undefined) {
@@ -292,18 +305,20 @@ export class WebsiteBilling {
         return;
       }
       if (!Number.isSafeInteger(actual) || actual < 0) throw new Error("Invalid settlement");
+      const isEstimated = options?.estimated === true ? 1 : 0;
+      const effectiveSupplierActual = isEstimated ? null : (supplierActual ?? (record ? null : actual));
       const wallet = this.database.prepare("SELECT granted, charged FROM website_wallets WHERE user_id=?").get(call.user_id) as { granted: number; charged: number } | undefined;
       // Never make the user's free balance negative; actual provider overage remains in the site total.
       const others = this.sum("SELECT COALESCE(SUM(reserved),0) AS total FROM website_calls WHERE user_id=? AND id!=? AND source='platform' AND state!='settled'", call.user_id, id);
       const charged = call.source === "platform" && !call.is_test ? Math.min(actual, Math.max(0, (wallet?.granted ?? 0) - (wallet?.charged ?? 0) - others)) : 0;
-      this.database.prepare("UPDATE website_calls SET state='settled',actual=?,supplier_actual=?,charged=?,settled_at=? WHERE id=?").run(actual, supplierActual ?? (record ? null : actual), charged, new Date().toISOString(), id);
+      this.database.prepare("UPDATE website_calls SET state='settled',actual=?,supplier_actual=?,charged=?,is_estimated=?,settled_at=? WHERE id=?").run(actual, effectiveSupplierActual, charged, isEstimated, new Date().toISOString(), id);
       this.database.prepare("UPDATE website_wallets SET charged=charged+? WHERE user_id=?").run(charged, call.user_id);
       if (record) this.record({ ...this.metadata(id), ...record, userChargedCny: charged / MONEY_SCALE, reservedCny: 0,
-        platformDifferenceCny: call.source === "platform" && !call.is_test && supplierActual !== undefined ? (supplierActual - charged) / MONEY_SCALE : undefined,
-        differenceBasis: supplierActual === undefined ? "unknown" : "usage_estimate" });
+        platformDifferenceCny: !isEstimated && call.source === "platform" && !call.is_test && supplierActual !== undefined ? (supplierActual - charged) / MONEY_SCALE : undefined,
+        differenceBasis: isEstimated ? "estimated_settlement" : supplierActual === undefined ? "unknown" : "usage_estimate" });
   }
   rejectPhysical(userId: string, ownership: RequestOwnership, request: PhysicalRequestRecord): void {
-    this.transaction(() => this.record({ ...request, ...ownership, userId, status: "local_rejected", completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 }));
+    this.transaction(() => this.record({ ...request, ...ownership, userId, status: "local_rejected", reasonCode: request.reasonCode ?? "local_rejected", completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 }));
     this.flushAudit();
   }
   startPhysical(userId: string, ownership: RequestOwnership, request: PhysicalRequestRecord, estimate: number, admission?: {
@@ -343,7 +358,13 @@ export class WebsiteBilling {
       this.flushAudit();
       return plan;
     } catch (error) {
-      this.record({ ...requestRecord, status: "local_rejected", completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 });
+      const reasonCode = error instanceof ModelProviderHttpError
+        ? (error.code ?? `local_http_${error.status}`)
+        : error instanceof WebsiteError
+          ? error.code
+          : "local_rejected";
+      const reasonDetail = error instanceof Error ? error.message.slice(0, 120) : undefined;
+      this.record({ ...requestRecord, status: "local_rejected", reasonCode, ...(reasonDetail ? { reasonDetail } : {}), completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 });
       this.flushAudit();
       throw error;
     }
@@ -356,13 +377,43 @@ export class WebsiteBilling {
     const record = { ...existing, ...request, ...(amount ? { userSettlementAmount: amount } : {}), ...(supplierAmount ? { supplierUsageAmount: supplierAmount } : {}) };
     if (request.status === "local_rejected") { this.record(record); this.flushAudit(); return; }
     if (terminal) {
-      // 第三层流式兜底主动掐断：按触顶实耗直接封顶结算（余额归零），不再标记为 unknown 挂账。
+      // 第三层流式兜底主动掐断：按触顶实耗或保守估算直接封顶结算（余额归零），不再标记为 unknown 挂账。
       if (request.status === "budget_stopped") {
         const call = this.call(request.physicalRequestId);
-        const cappedActual = amount?.microCny ?? Math.max(call.reserved, estimatedBudgetStopCost ?? 0);
-        const supplierCapped = supplierAmount?.microCny ?? cappedActual;
-        if (call.state === "settled") this.record({ ...this.metadata(request.physicalRequestId), ...request, budgetStopped: true });
-        else this.settle(request.physicalRequestId, cappedActual, { ...record, status: "budget_stopped", budgetStopped: true }, supplierCapped);
+        const isEstimated = !amount && existing.fundingSource === "platform";
+        const cappedActual = amount?.microCny ?? Math.max(call.reserved, Math.round(estimatedBudgetStopCost ?? 0));
+        const supplierCapped = isEstimated ? undefined : (supplierAmount?.microCny ?? cappedActual);
+        const userSettlementAmount = amount ?? (existing.fundingSource === "platform" ? amountFromMicroCny(cappedActual, true) : undefined);
+        if (call.state === "settled") {
+          this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}), budgetStopped: true });
+        } else {
+          this.settle(
+            request.physicalRequestId,
+            existing.fundingSource === "platform" ? cappedActual : 0,
+            { ...record, status: "budget_stopped", budgetStopped: true, ...(userSettlementAmount ? { userSettlementAmount } : {}), ...(isEstimated ? { amountBasis: "estimated_settlement" } : {}) },
+            supplierCapped,
+            { estimated: isEstimated },
+          );
+        }
+        this.flushAudit();
+        return;
+      }
+      if (request.status === "aborted_estimated") {
+        const call = this.call(request.physicalRequestId);
+        const isEstimated = !amount && existing.fundingSource === "platform";
+        const estActual = amount?.microCny ?? (existing.fundingSource === "platform" ? Math.max(call.reserved, Math.round(estimatedBudgetStopCost ?? 0)) : 0);
+        const userSettlementAmount = amount ?? (existing.fundingSource === "platform" ? amountFromMicroCny(estActual, true) : undefined);
+        if (call.state === "settled") {
+          this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}) });
+        } else {
+          this.settle(
+            request.physicalRequestId,
+            estActual,
+            { ...record, status: "aborted_estimated", ...(userSettlementAmount ? { userSettlementAmount } : {}), ...(isEstimated ? { amountBasis: "estimated_settlement" } : {}) },
+            amount ? supplierAmount?.microCny : undefined,
+            { estimated: isEstimated },
+          );
+        }
         this.flushAudit();
         return;
       }
@@ -506,11 +557,83 @@ export class WebsiteBilling {
     };
   }
   close(): void { this.flushAudit(); this.audit?.close(); }
-  reconcile(id: string, input: { eventId: string; evidence: string; original: string; currency?: string; cnyPerUnit?: string; usage?: ProviderUsage }): void {
+  reconcile(id: string, input: {
+    eventId: string;
+    evidence: string;
+    resolution?: "settle_estimated" | "release_zero";
+    original?: string;
+    currency?: string;
+    cnyPerUnit?: string;
+    usage?: ProviderUsage;
+  }): void {
     if (!input.eventId?.trim() || !input.evidence?.trim()) throw new WebsiteError(400, "evidence_required", "请填写账单依据和本次核对标识。");
-    const billed = billAmount(input.original, input.currency, input.cnyPerUnit);
+    if (input.resolution !== undefined && input.resolution !== "settle_estimated" && input.resolution !== "release_zero") {
+      throw new WebsiteError(400, "invalid_request", "不支持的核对处理方式。");
+    }
     const existing = this.metadata(id);
     if (existing?.fundingSource === "subscription") throw new WebsiteError(400, "subscription_amount", "订阅通道没有 API 单次账单金额。");
+    if (input.resolution === "release_zero" || input.resolution === "settle_estimated") {
+      const hasOriginal = input.original !== undefined && input.original !== "";
+      const billed = hasOriginal
+        ? billAmount(input.original!, input.currency, input.cnyPerUnit)
+        : input.resolution === "release_zero"
+          ? billAmount("0")
+          : undefined;
+      this.transaction(() => {
+        const call = this.call(id);
+        const before = this.database.prepare("SELECT request_id,evidence,amount_cny FROM website_billing_adjustments WHERE id=?").get(input.eventId) as { request_id: string; evidence: string; amount_cny: string } | undefined;
+        const kind = input.resolution === "release_zero" ? "admin_release_zero" : "admin_settle_estimated";
+        const evidence = JSON.stringify({ kind, reference: input.evidence, ...(billed ? { billed } : {}) });
+        const recordedAmountCny = billed ? billed.cny : amountFromMicroCny(call.reserved, true).cny;
+        if (before) {
+          if (before.request_id !== id || before.evidence !== evidence) throw new WebsiteError(409, "idempotency_conflict", "核对标识已用于另一笔记录。");
+          return;
+        }
+        this.database.prepare("INSERT INTO website_billing_adjustments VALUES (?,?,?,?,?)").run(input.eventId, id, evidence, recordedAmountCny, new Date().toISOString());
+        if (billed) {
+          this.database.prepare("UPDATE website_calls SET supplier_confirmed=? WHERE id=?").run(billed.microCny, id);
+        }
+        if (call.state === "unknown") {
+          const baseRecord = (existing ?? { physicalRequestId: id, userId: call.user_id, requestedModel: call.model }) as PhysicalRequestRecord;
+          if (input.resolution === "release_zero") {
+            const zero = billAmount("0");
+            this.settleInTransaction(id, 0, {
+              ...baseRecord,
+              status: "rejected",
+              reasonCode: "admin_released_zero",
+              userSettlementAmount: zero,
+              amountBasis: "admin_release_zero",
+            } as PhysicalRequestRecord, billed?.microCny ?? 0, { estimated: false });
+          } else {
+            const estAmount = amountFromMicroCny(call.reserved, true);
+            this.settleInTransaction(id, call.reserved, {
+              ...baseRecord,
+              status: "aborted_estimated",
+              reasonCode: existing?.reasonCode ?? "admin_settled_estimated",
+              userSettlementAmount: estAmount,
+              amountBasis: "estimated_settlement",
+            } as PhysicalRequestRecord, undefined, { estimated: true });
+          }
+        }
+        const charged = this.call(id).charged;
+        this.record({
+          ...(this.metadata(id) ?? { physicalRequestId: id, userId: call.user_id, requestedModel: "legacy", status: "unknown" }),
+          ...(billed ? { supplierBilledAmount: billed } : {}),
+          billingEvidence: input.evidence,
+          billingEventId: input.eventId,
+          ...(billed
+            ? {
+                platformDifferenceCny: call.source === "platform" && !call.is_test ? (billed.microCny - charged) / MONEY_SCALE : 0,
+                differenceBasis: "supplier_bill",
+              }
+            : {}),
+        });
+      });
+      this.flushAudit();
+      return;
+    }
+    if (typeof input.original !== "string") throw new WebsiteError(400, "invalid_request", "请填写原币种金额。");
+    const billed = billAmount(input.original, input.currency, input.cnyPerUnit);
     const frozen = existing?.price as FrozenPrice | undefined;
     const amount = input.usage && frozen ? priceUsage(input.usage, frozen.prices) : undefined;
     this.transaction(() => {
@@ -565,7 +688,7 @@ export class WebsiteBilling {
     const rows = this.database.prepare(`
       SELECT substr(created_at, 1, 10) AS day,
         COUNT(*) AS requests,
-        COALESCE(SUM(CASE WHEN state='settled' THEN COALESCE(supplier_confirmed,supplier_actual,actual,0) ELSE reserved END), 0) AS spent,
+        COALESCE(SUM(CASE WHEN state='settled' AND is_estimated=1 THEN COALESCE(supplier_confirmed,0) WHEN state='settled' THEN COALESCE(supplier_confirmed,supplier_actual,actual,0) ELSE reserved END), 0) AS spent,
         COALESCE(SUM(charged), 0) AS charged
       FROM website_calls
       WHERE source='platform' AND is_test=0 AND created_at >= ?
@@ -609,6 +732,7 @@ export class WebsiteBilling {
       config: this.config(),
       availableCny: this.globalAvailable() / MONEY_SCALE,
       spentCny,
+      estimatedSettledCny: this.globalEstimatedSettledMicroCny() / MONEY_SCALE,
       dailyTrend: this.dailyTrend(30),
       accountSummary: { total, active, disabled },
       unknown,

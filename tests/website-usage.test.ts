@@ -11,7 +11,7 @@ import { WebsiteMeter } from "../apps/api/dist/website/meter.js";
 import { listOfficialPriceCatalog } from "../apps/api/dist/website/price-catalog.js";
 import { freezePrice, priceUsage, validatePrices } from "../apps/api/dist/website/pricing.js";
 import { UsageAudit } from "../apps/api/dist/website/usage-audit.js";
-import { instrumentModelFetch, ModelGateway, ModelProviderHttpError, physicalUsage, type ModelProvider } from "@clew/model-gateway";
+import { createAbortReason, instrumentModelFetch, ModelGateway, ModelProviderHttpError, ModelProviderTimeoutError, physicalUsage, type ModelProvider } from "@clew/model-gateway";
 import type { ProviderProfile } from "@clew/capture-contracts";
 
 const profile: ProviderProfile = { id: "website-platform", providerId: "deepseek", displayName: "Platform", baseUrl: "https://api.deepseek.com", model: "deepseek-flash", enabled: true, credentialConfigured: true, configurationVersion: 2, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -112,18 +112,21 @@ test("cache writes, currency conversion and rounding retain exact amounts", () =
   assert.equal(amount.microCny, 449); assert.equal(amount.roundingCny, "0.000000251");
   assert.equal(priceUsage(usage, prices), undefined);
 });
-test("request-start prices freeze peak, holiday and weekend classification", () => {
-  const schedule = { kind: "deepseek" as const, holidays: ["2026-10-01"], years: [2026] };
+test("request-start prices freeze peak and weekend classification while remaining compatible with legacy schedule metadata", () => {
+  const legacySchedule = { kind: "deepseek" as const, holidays: ["2026-10-01"], years: [2026] };
   const identity = { providerId: "deepseek", baseUrl: profile.baseUrl, model: profile.model };
-  const peak = freezePrice(identity, { ...prices, schedule }, "2026-11-24T01:00:00Z");
+  const peak = freezePrice(identity, { ...prices, schedule: legacySchedule }, "2026-11-24T01:00:00Z");
   assert.equal(peak.period, "peak"); assert.equal(peak.prices.input, 2);
-  for (const date of ["2026-11-24T04:00:00Z", "2026-11-28T01:00:00Z", "2026-10-01T01:00:00Z"]) {
-    const price = freezePrice(identity, { ...prices, schedule }, date);
+  assert.deepEqual(peak.prices.schedule, { kind: "deepseek" });
+  for (const date of ["2026-11-24T04:00:00Z", "2026-11-28T01:00:00Z", "2027-01-02T01:00:00Z"]) {
+    const price = freezePrice(identity, { ...prices, schedule: legacySchedule }, date);
     assert.equal(price.period, "off_peak"); assert.equal(price.prices.input, "1");
   }
+  // 2026-10-01 (Thu) and 2027-01-01 (Fri) are weekdays: simplified Mon-Fri rule treats 09:00 UTC+8 as peak without holiday calendar lookup or year cutoff.
+  assert.equal(freezePrice(identity, { ...prices, schedule: legacySchedule }, "2026-10-01T01:00:00Z").period, "peak");
+  assert.equal(freezePrice(identity, { ...prices, schedule: legacySchedule }, "2027-01-01T01:00:00Z").period, "peak");
   assert.notEqual(freezePrice(identity, { ...prices, input: 3 }, peak.capturedAt).id, peak.id);
   assert.equal(peak.prices.input, 2);
-  assert.throws(() => freezePrice(identity, { ...prices, schedule }, "2027-01-01T01:00:00Z"), /calendar/);
 });
 
 test("unknown charges retain only their current hold; bill evidence, frozen-price settlement and refunds are atomic and idempotent", () => {
@@ -210,50 +213,28 @@ test("native Responses search counts completed tool IDs once and official DeepSe
   }
 });
 
-test("DeepSeek 2026/2027 holiday and compensatory workday calendar + CLEW_DEEPSEEK_CALENDAR_JSON override", () => {
+test("DeepSeek official pricing simplifies to Mon-Fri peak/off-peak without holiday arrays and works seamlessly in 2028+", () => {
   const identity = { providerId: "deepseek", baseUrl: profile.baseUrl, model: "deepseek-flash" };
-  // Compensatory Sunday workday 2026-01-04 is peak during 09:00-12:00 / 14:00-18:00 UTC+8 and off_peak outside.
-  const schedule2026 = { kind: "deepseek" as const, holidays: ["2026-01-01"], workdays: ["2026-01-04"], years: [2026] };
-  assert.equal(freezePrice(identity, { ...prices, schedule: schedule2026 }, "2026-01-04T01:00:00Z").period, "peak");
-  assert.equal(freezePrice(identity, { ...prices, schedule: schedule2026 }, "2026-01-04T05:00:00Z").period, "off_peak");
-  assert.equal(freezePrice(identity, { ...prices, schedule: schedule2026 }, "2026-01-01T01:00:00Z").period, "off_peak");
+  const simple = officialDeepSeekPrices("https://api.deepseek.com", "deepseek-flash", "2028-06-01T01:00:00Z")!;
+  assert.ok(simple);
+  assert.deepEqual(simple.schedule, { kind: "deepseek" });
+  assert.equal("holidays" in (simple.schedule ?? {}), false);
+  assert.equal("workdays" in (simple.schedule ?? {}), false);
+  assert.equal("years" in (simple.schedule ?? {}), false);
+
+  // 2028-06-01 (Thu) 09:00 UTC+8 = peak; 13:00 UTC+8 = off_peak; 2028-06-03 (Sat) 09:00 UTC+8 = off_peak
+  assert.equal(freezePrice(identity, simple, "2028-06-01T01:00:00Z").period, "peak");
+  assert.equal(freezePrice(identity, simple, "2028-06-01T05:00:00Z").period, "off_peak");
+  assert.equal(freezePrice(identity, simple, "2028-06-03T01:00:00Z").period, "off_peak");
+  assert.equal(freezePrice(identity, simple, "2028-06-04T01:00:00Z").period, "off_peak");
+
+  // Legacy payloads containing calendar arrays still validate strictly if provided.
   assert.throws(() => validatePrices({ ...prices, schedule: { kind: "deepseek", years: [2026], holidays: [], workdays: ["2026-02-29"] } }));
   assert.throws(() => validatePrices({ ...prices, schedule: { kind: "deepseek", years: [2026], holidays: [], workdays: "2026-01-04" as any } }));
-
-  const prices2027 = officialDeepSeekPrices("https://api.deepseek.com", "deepseek-flash", "2027-02-05T01:00:00Z")!;
-  assert.ok(prices2027);
-  assert.ok(prices2027.schedule?.workdays?.includes("2026-01-04"));
-  assert.ok(prices2027.schedule?.workdays?.includes("2027-01-31"));
-  assert.equal(freezePrice(identity, { ...prices2027, effectiveFrom: undefined }, "2026-01-04T01:00:00Z").period, "peak");
-  assert.equal(freezePrice(identity, prices2027, "2027-02-05T01:00:00Z").period, "off_peak");
-  assert.equal(freezePrice(identity, prices2027, "2027-06-09T01:00:00Z").period, "off_peak");
-  assert.equal(freezePrice(identity, prices2027, "2027-09-15T01:00:00Z").period, "off_peak");
-  assert.equal(freezePrice(identity, prices2027, "2027-01-31T01:00:00Z").period, "peak");
-  assert.equal(freezePrice(identity, prices2027, "2027-01-31T05:00:00Z").period, "off_peak");
-
-  // Unconfigured 2028 is rejected unless explicitly configured via CLEW_DEEPSEEK_CALENDAR_JSON.
-  assert.equal(officialDeepSeekPrices("https://api.deepseek.com", "deepseek-flash", "2028-01-01T01:00:00Z"), undefined);
-  assert.throws(() => freezePrice(identity, prices2027, "2028-01-01T01:00:00Z"), /calendar/);
-
-  const previous = process.env.CLEW_DEEPSEEK_CALENDAR_JSON;
-  try {
-    process.env.CLEW_DEEPSEEK_CALENDAR_JSON = JSON.stringify({
-      years: [2028],
-      holidays: ["2028-01-01"],
-      workdays: ["2028-01-02"],
-    });
-    const prices2028 = officialDeepSeekPrices("https://api.deepseek.com", "deepseek-flash", "2028-01-01T01:00:00Z")!;
-    assert.ok(prices2028);
-    assert.deepEqual(prices2028.schedule?.years, [2026, 2027, 2028]);
-    assert.equal(freezePrice(identity, prices2028, "2028-01-01T01:00:00Z").period, "off_peak");
-    assert.equal(freezePrice(identity, prices2028, "2028-01-02T01:00:00Z").period, "peak");
-
-    process.env.CLEW_DEEPSEEK_CALENDAR_JSON = JSON.stringify({ years: [2028], holidays: ["2028-02-30"] });
-    assert.throws(() => officialDeepSeekPrices("https://api.deepseek.com", "deepseek-flash", "2028-01-01T01:00:00Z"), /holidays/);
-  } finally {
-    if (previous === undefined) delete process.env.CLEW_DEEPSEEK_CALENDAR_JSON;
-    else process.env.CLEW_DEEPSEEK_CALENDAR_JSON = previous;
-  }
+  const legacyPrices = { ...simple, effectiveFrom: undefined, schedule: { kind: "deepseek" as const, holidays: ["2026-01-01"], workdays: ["2026-01-04"], years: [2026] } };
+  const frozenLegacy = freezePrice(identity, legacyPrices, "2026-01-05T01:00:00Z");
+  assert.equal(frozenLegacy.period, "peak");
+  assert.deepEqual(frozenLegacy.prices.schedule, { kind: "deepseek" });
 });
 
 test("official price catalog defines DeepSeek $0 tools, OpenAI/Anthropic $0.01 search pricing, and preserves proxy reservation holds", async () => {
@@ -346,4 +327,154 @@ test("HTTP 413 and 451 release reservation as rejected while 408 and 529 remain 
       } finally { billing.close(); db.close(); }
     }
   }
+});
+
+test("user_cancel and idle_timeout settle as aborted_estimated without burning globalBudget, pre-send aborts are free rejected, and server_shutdown remains unknown", async () => {
+  // 1. Pre-send abort -> rejected (aborted_before_stream), zero cost
+  {
+    const { db, billing, meter } = setup();
+    try {
+      let dispatched = false;
+      const transport = instrumentModelFetch(async () => { dispatched = true; return Response.json({}); });
+      const provider: ModelProvider = {
+        name: "physical",
+        physicalRequestsInstrumented: true,
+        async complete(request) {
+          await transport("https://api.deepseek.com/chat/completions", { method: "POST", body: JSON.stringify({ model: request.model }), signal: request.signal });
+          return { model: request.model, content: "" };
+        },
+      };
+      const controller = new AbortController();
+      controller.abort(createAbortReason("user_cancel", "cancelled before dispatch"));
+      await assert.rejects(meter.provider(provider, profile).complete({ model: profile.model, prompt: "hello", signal: controller.signal }));
+      assert.equal(dispatched, false);
+      const [record] = billing.requests() as any[];
+      assert.equal(record.status, "rejected");
+      assert.equal(record.reasonCode, "aborted_before_stream");
+      assert.equal(billing.view("alice").spentCny, 0);
+      assert.equal(billing.view("alice").reservedCny, 0);
+    } finally { billing.close(); db.close(); }
+  }
+
+  // 2. Post-send prefill cancel -> aborted_estimated (user_cancelled_during_prefill), debits user input reserve, spares globalAvailable
+  {
+    const { db, billing, meter } = setup();
+    try {
+      const beforeGlobal = billing.globalAvailable();
+      const transport = instrumentModelFetch(async (_input, init) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+        });
+      });
+      const provider: ModelProvider = {
+        name: "physical",
+        physicalRequestsInstrumented: true,
+        async complete(request) {
+          await transport("https://api.deepseek.com/chat/completions", { method: "POST", body: JSON.stringify({ model: request.model }), signal: request.signal });
+          return { model: request.model, content: "" };
+        },
+      };
+      const controller = new AbortController();
+      const pending = meter.provider(provider, profile).complete({ model: profile.model, prompt: "长提示词".repeat(100), signal: controller.signal });
+      setTimeout(() => controller.abort(createAbortReason("user_cancel", "user stopped during prefill")), 15);
+      await assert.rejects(pending);
+      const [record] = billing.requests() as any[];
+      assert.equal(record.status, "aborted_estimated");
+      assert.equal(record.reasonCode, "user_cancelled_during_prefill");
+      assert.equal(record.userSettlementAmount?.estimated, true);
+      assert.ok(billing.view("alice").spentCny > 0, "prefill cancel must debit user balance");
+      assert.equal(billing.view("alice").reservedCny, 0);
+      assert.equal(billing.view("alice").reconciliationPending, false);
+      assert.equal(billing.globalAvailable(), beforeGlobal, "estimated settlement must not burn totalBudgetCny");
+    } finally { billing.close(); db.close(); }
+  }
+
+  // 3. Mid-stream cancel & idle_timeout -> aborted_estimated with firstByteAt/firstContentAt; usageFinal race wins as completed
+  for (const kind of ["user_cancel", "idle_timeout", "usage_final_race", "server_shutdown"] as const) {
+    const { db, billing, meter } = setup();
+    try {
+      const transport = instrumentModelFetch(async () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "中文回答" } }] })}\n\n`));
+            if (kind === "usage_final_race") {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ finish_reason: "stop", delta: {} }], usage: { prompt_tokens: 100, completion_tokens: 10 } })}\n\n`));
+              controller.close();
+            }
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      });
+      const provider: ModelProvider = {
+        name: "physical",
+        physicalRequestsInstrumented: true,
+        async complete(request) {
+          const response = await transport("https://api.deepseek.com/chat/completions", { method: "POST", body: JSON.stringify({ model: request.model, stream: true }), signal: request.signal });
+          const reader = response.body!.getReader();
+          await reader.read();
+          if (kind === "usage_final_race") {
+            await reader.read();
+            await reader.cancel(createAbortReason("user_cancel", "late cancel after usage"));
+            return { model: request.model, content: "中文回答" };
+          }
+          const reason = kind === "idle_timeout"
+            ? new ModelProviderTimeoutError("stream idle timed out")
+            : createAbortReason(kind, `${kind} triggered`);
+          await reader.cancel(reason);
+          throw reason;
+        },
+      };
+      if (kind === "usage_final_race") {
+        await meter.provider(provider, profile).complete({ model: profile.model, prompt: "hello" });
+      } else {
+        await assert.rejects(meter.provider(provider, profile).complete({ model: profile.model, prompt: "hello" }));
+      }
+      const [record] = billing.requests() as any[];
+      assert.ok(record.firstByteAt);
+      assert.ok(record.firstContentAt);
+      if (kind === "usage_final_race") {
+        assert.equal(record.status, "completed");
+        assert.equal(billing.view("alice").reconciliationPending, false);
+        assert.ok(billing.view("alice").spentCny > 0);
+      } else if (kind === "server_shutdown") {
+        assert.equal(record.status, "unknown");
+        assert.equal(record.reasonCode, "server_shutdown");
+        assert.equal(billing.view("alice").reconciliationPending, true);
+      } else {
+        assert.equal(record.status, "aborted_estimated");
+        assert.equal(record.reasonCode, kind === "idle_timeout" ? "stream_idle_timeout" : "user_cancelled_mid_stream");
+        assert.equal(billing.view("alice").reconciliationPending, false);
+        assert.ok(billing.view("alice").spentCny > 0);
+      }
+    } finally { billing.close(); db.close(); }
+  }
+});
+
+test("billing.reconcile quick resolutions (settle_estimated & release_zero) release unknown holds idempotently", () => {
+  const { db, billing } = setup();
+  try {
+    const price = freezePrice({ providerId: profile.providerId, baseUrl: profile.baseUrl, model: profile.model }, prices);
+    const makeUnknown = (id: string, reserved: number) => {
+      const record = { physicalRequestId: id, requestedModel: profile.model, endpoint: profile.baseUrl, createdAt: new Date().toISOString(), status: "started" as const, outputTokenEstimate: 0 };
+      billing.startPhysical("alice", { connectionId: profile.id, connectionVersion: 2, providerId: profile.providerId, fundingSource: "platform", authorizationChannel: "api_key", price }, record, reserved);
+      billing.updatePhysical({ ...record, status: "unknown" });
+    };
+    makeUnknown("u-est", 50_000);
+    makeUnknown("u-zero", 30_000);
+    assert.equal(billing.view("alice").reservedCny, 0.08);
+    assert.equal(billing.view("alice").reconciliationPending, true);
+
+    billing.reconcile("u-est", { eventId: "ev-est", evidence: "confirmed partial", resolution: "settle_estimated" });
+    billing.reconcile("u-est", { eventId: "ev-est", evidence: "confirmed partial", resolution: "settle_estimated" });
+    assert.equal(billing.view("alice").spentCny, 0.05);
+    assert.equal(billing.view("alice").reservedCny, 0.03);
+
+    billing.reconcile("u-zero", { eventId: "ev-zero", evidence: "no upstream charge", resolution: "release_zero" });
+    billing.reconcile("u-zero", { eventId: "ev-zero", evidence: "no upstream charge", resolution: "release_zero" });
+    assert.equal(billing.view("alice").spentCny, 0.05);
+    assert.equal(billing.view("alice").reservedCny, 0);
+    assert.equal(billing.view("alice").reconciliationPending, false);
+    assert.throws(() => billing.reconcile("u-zero", { eventId: "ev-zero", evidence: "other", resolution: "settle_estimated" }), /标识/);
+  } finally { billing.close(); db.close(); }
 });

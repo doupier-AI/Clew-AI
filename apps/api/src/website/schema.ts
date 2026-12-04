@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 6;
+export const WEBSITE_SCHEMA_VERSION = 7;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -51,6 +51,13 @@ export function migrateWebsite(database: DatabaseSync): void {
       DELETE FROM website_usage_outbox WHERE collected_at IS NOT NULL;
       INSERT INTO website_migrations VALUES (6,datetime('now'));
     `);
+    if (version < 7) {
+      const columns = database.prepare("PRAGMA table_info(website_calls)").all() as { name: string }[];
+      if (!columns.some(column => column.name === "is_estimated")) {
+        database.exec("ALTER TABLE website_calls ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 0");
+      }
+      database.exec("INSERT INTO website_migrations VALUES (7,datetime('now'))");
+    }
     database.exec("COMMIT");
   } catch (error) { database.exec("ROLLBACK"); throw error; }
 }

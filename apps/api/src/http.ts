@@ -23,6 +23,7 @@ import { ChatRunRecordsValidationError } from "./chat-run-records.js";
 import { TokenUsageValidationError } from "./token-usage.js";
 import { createStaticWebHandler, parseOnboardingMediaBaseUrl } from "./static-web.js";
 import type { SemanticSearchModule } from "./semantic-search/module.js";
+import { createAbortReason } from "@clew/model-gateway";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MAX_GRAPH_PROJECTION_DEPTH = 32;
@@ -248,7 +249,7 @@ export function createApiHandler(service: CaptureService, auth: LocalAuth, optio
         }
         if (request.method === "POST" && searchServiceMatch[2] === "test") {
           const controller = new AbortController();
-          const cancel = () => controller.abort();
+          const cancel = () => controller.abort(createAbortReason("user_cancel", "client closed"));
           response.on("close", cancel);
           try {
             const result = await service.testExternalServiceConnection(id, controller.signal);
