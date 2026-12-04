@@ -1,5 +1,6 @@
 import { readFile, statfs } from "node:fs/promises";
 import { join } from "node:path";
+import { sanitizeSensitiveText } from "@clew/model-gateway";
 
 export type HealthEventCategory =
   | "lifecycle"
@@ -27,7 +28,7 @@ export interface BackupStatusSummary {
   ok: boolean;
   release: string;
   databaseCount: number;
-  ageHours: number;
+  ageHours: number | null;
 }
 
 export interface SystemHealthSnapshot {
@@ -87,22 +88,7 @@ export interface SystemHealthSnapshot {
 const MAX_HEALTH_EVENTS = 500;
 
 export function sanitizeHealthText(input: unknown, maxLength = 200): string {
-  const raw = typeof input === "string"
-    ? input
-    : input instanceof Error
-      ? input.message
-      : input === undefined || input === null
-        ? ""
-        : String(input);
-  const redacted = raw
-    .replace(/\bBearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}/gi, "[REDACTED_KEY]")
-    .replace(/\b(cookie|set-cookie|authorization|x-api-key|api[_-]?key|secret|token|password|passwd)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (redacted.length <= maxLength) return redacted;
-  return `${redacted.slice(0, maxLength - 3)}...`;
+  return sanitizeSensitiveText(input, maxLength);
 }
 
 function sanitizeRoute(raw: string | undefined): string | undefined {
@@ -165,7 +151,7 @@ export class WebsiteHealthMonitor {
       const availableBytes = Number(stats.bavail) * bsize;
       const freeBytes = Number(stats.bfree) * bsize;
       if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
-      const usedPercent = Math.max(0, Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 1000) / 10));
+      const usedPercent = Math.max(0, Math.min(100, Math.round(((totalBytes - availableBytes) / totalBytes) * 1000) / 10));
       return { totalBytes, availableBytes, freeBytes, usedPercent };
     } catch {
       return null;
@@ -180,7 +166,7 @@ export class WebsiteHealthMonitor {
       const createdMs = Date.parse(parsed.createdAt);
       const ageHours = Number.isFinite(createdMs)
         ? Math.max(0, Math.round(((nowMs - createdMs) / 3_600_000) * 100) / 100)
-        : 0;
+        : null;
       return {
         version: typeof parsed.version === "number" ? parsed.version : 1,
         mode: sanitizeHealthText(parsed.mode, 24),

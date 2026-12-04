@@ -33,6 +33,7 @@ exit 0
   await writeFile(join(bin, "flock"), '#!/usr/bin/env bash\n[[ "$CLEW_TEST_FAIL" != locked ]]\n', { mode: 0o700 });
   await writeFile(join(bin, "install"), '#!/usr/bin/env bash\nmkdir -p "${@: -1}"\n', { mode: 0o700 });
   await writeFile(join(bin, "id"), '#!/usr/bin/env bash\nif [[ "${CLEW_TEST_UID:-1000}" == "0" ]]; then echo 0; else echo 1000; fi\n', { mode: 0o700 });
+  await writeFile(join(bin, "stat"), '#!/usr/bin/env bash\necho "${CLEW_TEST_STAT_OWNER:-0:0}"\n', { mode: 0o700 });
   await writeFile(join(bin, "chown"), '#!/usr/bin/env bash\nprintf "chown %s\\n" "$*" >> "$CLEW_TEST_EVENTS"\n', { mode: 0o700 });
 
   const events = join(root, "events");
@@ -76,12 +77,24 @@ exit 0
   assert.equal(releaseFailure.status, 1);
   assert.equal(releaseFailure.events.some(line => line.includes(" start ")), false, "never reopen migrated data with the old image");
 
-  const backup = await run("backup", "", { CLEW_TEST_UID: "0" });
+  const backup = await run("backup", "", { CLEW_TEST_UID: "0", CLEW_TEST_STAT_OWNER: "0:0" });
   assert.equal(backup.status, 0, backup.stderr);
   assert.equal(backup.events.some(line => line.startsWith("stop ") || line.includes(" start ")), false, "hourly backup must not stop or restart app");
-  assert.ok(backup.events.some(line => line.startsWith("chown -R 1000:1000 ")), "root runner must normalize backup dir ownership to 1000:1000");
+  assert.ok(backup.events.some(line => line.startsWith("chown -R 1000:1000 ")), "root runner must normalize legacy root backup dir ownership to 1000:1000");
   const onlineRunLine = backup.events.find(line => line.includes(" run "));
   assert.ok(onlineRunLine && onlineRunLine.includes("--user 1000:1000") && onlineRunLine.includes("scripts/website-backup.mjs online-backup /data /backups"));
+
+  // Once backup dir is already owned by 1000:1000, root runner skips redundant hourly recursive chown -R.
+  const backupAlreadyOwned = await run("backup", "", { CLEW_TEST_UID: "0", CLEW_TEST_STAT_OWNER: "1000:1000" });
+  assert.equal(backupAlreadyOwned.status, 0, backupAlreadyOwned.stderr);
+  assert.equal(backupAlreadyOwned.events.some(line => line.startsWith("chown ")), false, "must skip chown -R when backup dir is already 1000:1000");
+
+  // Also resolve CLEW_BACKUP_PATH from .env.production when shell env CLEW_BACKUP_PATH is unset.
+  const envBackupDir = toPosixPath(join(root, "env-backups"));
+  await writeFile(join(root, ".env.production"), `CLEW_BACKUP_PATH=${envBackupDir}\n`);
+  const backupFromEnvFile = await run("backup", "", { CLEW_BACKUP_PATH: "", CLEW_TEST_UID: "1000" });
+  assert.equal(backupFromEnvFile.status, 0, backupFromEnvFile.stderr);
+  assert.ok(backupFromEnvFile.events.some(line => line.includes(`-v ${envBackupDir}:/backups`)), "maintenance.sh must read CLEW_BACKUP_PATH from .env.production");
 
   const locked = await run("release", "locked");
   assert.equal(locked.status, 1);
@@ -111,6 +124,8 @@ test("diagnose.sh is strictly read-only, summarizes system & backup state, and r
   const bin = join(root, "bin");
   await mkdir(bin);
   const fakeSk = "sk-" + "1234567890abcdef12345678";
+  const fakeGemini = "AIza" + "SyTestDiagnoseKey1234567890";
+  const fakeTavily = "tvly-" + "dev-9876543210abcdef";
   await writeFile(join(bin, "docker"), `#!/usr/bin/env bash
 if [[ "$*" == *" ps "* ]]; then
   if [[ "$*" == *"-q app"* ]]; then echo cid-app;
@@ -121,8 +136,9 @@ elif [[ "$1" == "inspect" ]]; then
 elif [[ "$*" == *" logs "* ]]; then
   echo "Authorization: Bearer my-secret-jwt-token"
   echo "Failed upstream header Bearer another-secret-bearer"
-  echo "Cookie: clew.session_token=secret-cookie-value"
-  echo "Upstream key error ${fakeSk}"
+  echo "Cookie: theme=dark; clew.session_token=secret-cookie-value; extra=second-cookie-secret"
+  echo '{"apiKey": "secret-json-key-val", "ok": true}'
+  echo "Upstream key error ${fakeSk} ${fakeGemini} ${fakeTavily} ?key=query-secret-val"
 fi
 `, { mode: 0o700 });
   await writeFile(join(bin, "free"), '#!/usr/bin/env bash\necho "Mem: 1950 900 400"\n', { mode: 0o700 });
@@ -147,5 +163,10 @@ fi
   assert.equal(result.stdout.includes("my-secret-jwt-token"), false);
   assert.equal(result.stdout.includes("another-secret-bearer"), false);
   assert.equal(result.stdout.includes("secret-cookie-value"), false);
+  assert.equal(result.stdout.includes("second-cookie-secret"), false);
+  assert.equal(result.stdout.includes("secret-json-key-val"), false);
+  assert.equal(result.stdout.includes("query-secret-val"), false);
   assert.equal(result.stdout.includes(fakeSk), false);
+  assert.equal(result.stdout.includes(fakeGemini), false);
+  assert.equal(result.stdout.includes(fakeTavily), false);
 });

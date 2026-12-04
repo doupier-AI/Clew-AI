@@ -11,7 +11,9 @@ import { WebsiteMeter } from "../apps/api/dist/website/meter.js";
 import { listOfficialPriceCatalog } from "../apps/api/dist/website/price-catalog.js";
 import { freezePrice, priceUsage, validatePrices } from "../apps/api/dist/website/pricing.js";
 import { UsageAudit } from "../apps/api/dist/website/usage-audit.js";
-import { createAbortReason, instrumentModelFetch, ModelGateway, ModelProviderHttpError, ModelProviderTimeoutError, physicalUsage, type ModelProvider } from "@clew/model-gateway";
+import { createAbortReason, instrumentModelFetch, ModelGateway, ModelProviderAbortedError, ModelProviderHttpError, ModelProviderTimeoutError, physicalUsage, rethrowStreamError, sanitizeSensitiveText, type ModelProvider } from "@clew/model-gateway";
+import { activityReasonCode } from "../apps/api/dist/direct-chat.js";
+import { isFatalToolExecutionError } from "../apps/api/dist/direct-chat-tools.js";
 import type { ProviderProfile } from "@clew/capture-contracts";
 
 const profile: ProviderProfile = { id: "website-platform", providerId: "deepseek", displayName: "Platform", baseUrl: "https://api.deepseek.com", model: "deepseek-flash", enabled: true, credentialConfigured: true, configurationVersion: 2, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -572,11 +574,138 @@ test("UsageAudit upgrades legacy table, backfills indexed columns, filters witho
       assert.equal(report.byPurpose[0]!.purpose, "research_chat");
       assert.equal(report.topAccounts[0]!.userId, "alice");
       assert.equal(report.topAccounts[0]!.email, "alice@example.com");
+
+      // days=1 uses rolling 24h window across UTC midnight (e.g. at 00:05Z, a call 6h earlier must still be counted).
+      const crossMidnightNow = new Date("2026-12-10T00:05:00.000Z");
+      const sixHoursAgo = new Date("2026-12-09T18:05:00.000Z").toISOString();
+      const rollingAudit = new UsageAudit(auditPath);
+      try {
+        rollingAudit.collect({
+          id: "ev-rolling-24h",
+          request_id: "req-rolling-24h",
+          payload: JSON.stringify({
+            physicalRequestId: "req-rolling-24h",
+            instanceId: "inst-1",
+            environment: "production",
+            userId: "alice",
+            requestedModel: "deepseek-chat",
+            fundingSource: "platform",
+            purpose: "session_titling",
+            status: "completed",
+            createdAt: sixHoursAgo,
+            completedAt: sixHoursAgo,
+            usage: { inputTokens: 1_000_000, inputCacheHitTokens: 500_000, outputTokens: 10_000 },
+            price: frozen,
+            supplierUsageAmount: { cny: "1.18" },
+            userChargedCny: 1.18,
+          }),
+        });
+      } finally {
+        rollingAudit.close();
+      }
+      const rolling1d = billing.costMetrics({ days: 1, source: "platform", now: crossMidnightNow });
+      assert.equal(rolling1d.summary.requests, 1);
+      assert.equal(rolling1d.byPurpose[0]!.purpose, "session_titling");
+      assert.ok(Math.abs(rolling1d.summary.estimatedCacheSavingsCny - 0.9) < 1e-6);
     } finally {
       billing.close();
       db.close();
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sanitizeSensitiveText redacts JSON keys, multi-segment cookies, non-sk provider keys, JWTs, and URL secrets", () => {
+  const fakeSk = "sk-" + "liveSecretKey999888777";
+  const fakeGemini = "AIza" + "SyAbCdEfGhIjKlMnOpQrStUvWxYz";
+  const fakeTavily = "tvly-" + "dev-1234567890abcdef";
+  const fakeBrave = "BSA" + "1234567890abcdef";
+  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".sig12345678";
+  const input = [
+    `{"apiKey": "json-secret-value-1", "cookie": "theme=dark; clew.session_token=json-cookie-secret", "safe": "ok"}`,
+    `Cookie: theme=dark; clew.session_token=header-cookie-secret; lang=zh`,
+    `https://admin:hunter2@proxy.internal/v1?key=${fakeGemini}&token=url-tok-secret`,
+    `keys: ${fakeSk} ${fakeTavily} ${fakeBrave} ${fakeJwt}`,
+  ].join("\n");
+  const out = sanitizeSensitiveText(input, 600);
+  for (const leaked of [
+    "json-secret-value-1",
+    "json-cookie-secret",
+    "header-cookie-secret",
+    "hunter2",
+    "url-tok-secret",
+    fakeSk,
+    fakeGemini,
+    fakeTavily,
+    fakeBrave,
+    fakeJwt,
+  ]) {
+    assert.equal(out.includes(leaked), false, `must redact ${leaked}`);
+  }
+  assert.ok(out.includes('"safe": "ok"'), "non-sensitive JSON fields remain readable");
+});
+
+test("PhysicalAbortError preserves ModelProviderAbortedError vs ModelProviderTimeoutError across rethrow, tool-loop, activity, SSE whitelist, and started-call reconcile guard", async () => {
+  // 1. user_cancel / server_shutdown / account_disabled are ModelProviderAbortedError; idle_timeout is ModelProviderTimeoutError (NOT AbortedError).
+  for (const code of ["user_cancel", "server_shutdown", "account_disabled"] as const) {
+    const err = createAbortReason(code, `${code} detail`);
+    assert.ok(err instanceof ModelProviderAbortedError, `${code} must be ModelProviderAbortedError`);
+    assert.equal(err instanceof ModelProviderTimeoutError, false);
+    assert.throws(() => rethrowStreamError(err), (thrown: unknown) => thrown instanceof ModelProviderAbortedError);
+    assert.equal(isFatalToolExecutionError(err), true);
+    assert.equal(activityReasonCode(err), "stopped");
+  }
+
+  const idleErr = createAbortReason("idle_timeout", "stream idle timed out");
+  assert.ok(idleErr instanceof ModelProviderTimeoutError, "idle_timeout must be ModelProviderTimeoutError");
+  assert.equal(idleErr instanceof ModelProviderAbortedError, false, "idle_timeout must NOT be misclassified as ModelProviderAbortedError");
+  assert.throws(() => rethrowStreamError(idleErr), (thrown: unknown) => thrown instanceof ModelProviderTimeoutError);
+  assert.equal(isFatalToolExecutionError(idleErr), false);
+  assert.equal(activityReasonCode(idleErr), "timeout");
+
+  const budgetErr = createAbortReason("budget_stopped", "budget hit");
+  assert.equal(isFatalToolExecutionError(budgetErr), true);
+
+  // 2. Untrusted remote SSE error.message must never be persisted into reasonDetail (whitelist type/code only).
+  const { db, billing, meter } = setup();
+  try {
+    const transport = instrumentModelFetch(async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", error: { type: "server_error", message: "Echoed user private prompt: medical secret" } })}\n\n`));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    });
+    const provider: ModelProvider = {
+      name: "physical",
+      physicalRequestsInstrumented: true,
+      async complete(request) {
+        const res = await transport("https://api.deepseek.com/chat/completions", { method: "POST", body: JSON.stringify({ model: request.model, stream: true }), signal: request.signal });
+        const reader = res.body!.getReader();
+        while (!(await reader.read()).done) { /* drain */ }
+        return { model: request.model, content: "" };
+      },
+    };
+    await meter.provider(provider, profile).complete({ model: profile.model, prompt: "hello" });
+    const [sseRecord] = billing.requests() as any[];
+    assert.equal(sseRecord.status, "unknown");
+    assert.equal(sseRecord.reasonCode, "stream_error_frame");
+    assert.equal(sseRecord.reasonDetail, "server_error");
+    assert.equal(JSON.stringify(sseRecord).includes("medical secret"), false);
+
+    // 3. reconcile quick resolution rejects calls still in `started` state with 409 call_in_progress.
+    const startedRec = { physicalRequestId: "in-flight-1", requestedModel: profile.model, endpoint: profile.baseUrl, createdAt: new Date().toISOString(), status: "started" as const, outputTokenEstimate: 0 };
+    billing.startPhysical("alice", { connectionId: profile.id, connectionVersion: 2, providerId: profile.providerId, fundingSource: "platform", authorizationChannel: "api_key" }, startedRec, 10_000);
+    assert.throws(
+      () => billing.reconcile("in-flight-1", { eventId: "ev-in-flight", evidence: "premature", resolution: "release_zero" }),
+      (err: any) => err?.status === 409 && err?.code === "call_in_progress",
+    );
+  } finally {
+    billing.close();
+    db.close();
   }
 });

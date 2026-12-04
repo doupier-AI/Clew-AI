@@ -468,15 +468,16 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (response.headersSent) { response.end(); return; }
         const errorCode = (error as { code?: unknown })?.code;
         const errorMsg = error instanceof Error ? error.message : String(error);
+        const errorName = error instanceof Error && /^[A-Za-z0-9_]{1,48}$/.test(error.name) ? error.name : "Error";
         if (errorCode === "SQLITE_BUSY" || /SQLITE_BUSY|database is locked/i.test(errorMsg)) {
           recordedHealthError = true;
-          healthMonitor.recordEvent({ category: "sqlite_busy", code: "sqlite_busy", message: errorMsg, route: request.url, statusCode: 500 });
+          healthMonitor.recordEvent({ category: "sqlite_busy", code: "sqlite_busy", message: "SQLite busy or locked", route: request.url, statusCode: 500 });
         }
         if (error instanceof CodexProtocolError) {
           const status = error.status && error.status >= 500 ? 502 : 400;
           if (status >= 500) {
             recordedHealthError = true;
-            healthMonitor.recordEvent({ category: "upstream_error", code: "codex_authorization_error", message: error.message, route: request.url, statusCode: status });
+            healthMonitor.recordEvent({ category: "upstream_error", code: "codex_authorization_error", message: `Codex upstream error (HTTP ${status})`, route: request.url, statusCode: status });
           }
           json(response, status, { error: { code: "codex_authorization_error", message: error.message } });
         }
@@ -485,7 +486,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         else {
           if (!recordedHealthError) {
             recordedHealthError = true;
-            healthMonitor.recordEvent({ category: "http_5xx", code: "internal_error", message: errorMsg, route: request.url, statusCode: 500 });
+            healthMonitor.recordEvent({ category: "http_5xx", code: "internal_error", message: `Internal error (${errorName})`, route: request.url, statusCode: 500 });
           }
           console.error("Clew website request failed", { code: "internal_error", method: request.method });
           json(response, 500, { error: { code: "internal_error", message: "请求暂时失败，请稍后重试。" } });

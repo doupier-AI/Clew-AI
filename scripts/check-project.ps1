@@ -22,6 +22,33 @@ if (-not $packageJson) {
 } else {
   $package = $packageJson | ConvertFrom-Json
   if (-not $package.scripts.test) { Add-Issue "error" "missing-tests" "package.json has no test script" }
+  else {
+    $testScript = [string]$package.scripts.test
+    foreach ($requiredTest in @(
+      "dist-tests/website-*.test.js",
+      "scripts/*.test.mjs",
+      "src/styles/global.test.ts",
+      "src/components/AppShell/app-shell.test.tsx",
+      "src/app/production-surface.test.ts",
+      "src/features/settings/usage-labels.test.ts"
+    )) {
+      if ($testScript -notlike "*$requiredTest*") {
+        Add-Issue "error" "orphan-invariant-test" "Required invariant test missing from npm test: $requiredTest"
+      }
+    }
+    foreach ($match in [regex]::Matches($testScript, 'src/[A-Za-z0-9_./-]+\.test\.tsx?')) {
+      $webTestPath = Join-Path $Root ("apps\web\" + ($match.Value -replace '/', '\'))
+      if (-not (Test-Path -LiteralPath $webTestPath)) {
+        Add-Issue "error" "stale-test-entry" "Listed web test in package.json does not exist: $($match.Value)"
+      }
+    }
+    foreach ($match in [regex]::Matches($testScript, 'dist-tests/([A-Za-z0-9_.-]+)\.test\.js')) {
+      $apiTestPath = Join-Path $Root ("tests\" + $match.Groups[1].Value + ".test.ts")
+      if (-not (Test-Path -LiteralPath $apiTestPath)) {
+        Add-Issue "error" "stale-test-entry" "Listed API test in package.json has no source file: $($match.Value)"
+      }
+    }
+  }
   if (-not $package.scripts.'test:e2e:sentinel') { Add-Issue "error" "missing-e2e-sentinel" "package.json has no high-risk E2E sentinel script" }
   if ($package.scripts.'dev:desktop' -or $package.scripts.'test:gui') { Add-Issue "error" "retired-desktop-script" "Electron scripts remain in package.json" }
   $ralphScripts = @($package.scripts.PSObject.Properties.Name | Where-Object { $_ -like 'ralph:*' })
@@ -99,6 +126,17 @@ if ((Test-Path -LiteralPath $ralphSource) -and @(Get-ChildItem -LiteralPath $ral
 $http = Read-ProjectFile "apps\api\src\http.ts"
 if ($http -match 'Access-Control-Allow-Origin[^\r\n]*\*') {
   Add-Issue "error" "wildcard-cors" "Local API still permits wildcard CORS"
+}
+
+$apiSrcDir = Join-Path $Root "apps\api\src"
+if (Test-Path -LiteralPath $apiSrcDir) {
+  foreach ($apiFile in Get-ChildItem -LiteralPath $apiSrcDir -Recurse -File -Filter "*.ts") {
+    $apiContent = Get-Content -LiteralPath $apiFile.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($apiContent -match 'process\.(?:on|once|addListener)\(\s*["'']unhandledRejection["'']') {
+      $relApi = $apiFile.FullName.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
+      Add-Issue "error" "swallowed-unhandled-rejection" "Do not attach process.on('unhandledRejection') in $relApi; let Node crash cleanly and use uncaughtExceptionMonitor for read-only observation"
+    }
+  }
 }
 
 $candidatePaths = & git -C $Root ls-files --cached --others --exclude-standard

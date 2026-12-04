@@ -5,6 +5,7 @@ import { websiteApi } from "../auth/website-session";
 import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
 import { WebsiteModelAdmin } from "./WebsiteModelAdmin";
 import { WebsiteUsageAdmin, type UnknownBillingCall } from "./WebsiteUsageAdmin";
+import { formatCallPurpose } from "./usage-labels";
 
 interface DailyTrendPoint {
   date: string;
@@ -107,7 +108,7 @@ interface SystemHealthSnapshot {
     ok: boolean;
     release: string;
     databaseCount: number;
-    ageHours: number;
+    ageHours: number | null;
   } | null;
   billing: {
     enabled: boolean;
@@ -215,21 +216,6 @@ const ACCOUNT_TYPE_OPTIONS = [
   { value: "email", label: "仅邮箱" },
   { value: "guest", label: "仅访客" },
 ] as const;
-
-const PURPOSE_LABELS: Record<string, string> = {
-  direct_chat: "直接对话",
-  research_chat: "研究问答",
-  term_preview: "划词解释",
-  document_explanation: "文档解释",
-  document_translation: "文档翻译",
-  node_naming: "节点命名",
-  session_title: "标题生成",
-  term_marker: "术语提取",
-  knowledge_cloud: "知识云图",
-  memory_summary: "记忆提炼",
-  external_search: "外部检索",
-  connection_test: "连通测试",
-};
 
 const formatDateShort = (iso?: string | null) => {
   if (!iso) return "—";
@@ -645,7 +631,7 @@ export function WebsiteAdminPage() {
                               ) : (
                                 costMetrics.byPurpose.map((item) => (
                                   <tr key={item.purpose}>
-                                    <td>{PURPOSE_LABELS[item.purpose] ?? item.purpose}</td>
+                                    <td>{formatCallPurpose(item.purpose, item.purpose)}</td>
                                     <td>{item.requests}</td>
                                     <td>{item.inputTokens.toLocaleString()} / {item.cacheHitTokens.toLocaleString()}</td>
                                     <td>{(item.cacheHitRate * 100).toFixed(1)}%</td>
@@ -891,7 +877,11 @@ export function WebsiteAdminPage() {
                         <span className="admin-kpi-card__label">最近在线热备</span>
                         <span className="admin-kpi-card__value">
                           {systemHealth.backup
-                            ? (systemHealth.backup.ok ? `${systemHealth.backup.ageHours} 小时前` : "失败")
+                            ? (!systemHealth.backup.ok
+                              ? "失败"
+                              : systemHealth.backup.ageHours !== null
+                                ? `${systemHealth.backup.ageHours} 小时前`
+                                : "时间异常")
                             : "尚无记录"}
                         </span>
                         <span className="admin-kpi-card__sub">

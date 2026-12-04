@@ -1840,12 +1840,14 @@ test("GET /v1/admin/system/health enforces admin guard, reads backup-status.json
     databaseCount: 3,
   }));
 
-  // Emit > 500 events with secret/Bearer/cookie patterns to verify ring buffer cap & whitelist redaction.
+  const fakeJsonKey = "json-secret-" + "9988776655";
+  const fakeGemini = "AIza" + "SyFakeGeminiKeyForTest1234567";
+  // Emit > 500 events with secret/Bearer/cookie/JSON/non-sk patterns to verify ring buffer cap & whitelist redaction.
   for (let i = 0; i < 515; i += 1) {
     h.healthMonitor.recordEvent({
       category: "upstream_error",
       code: "upstream_502",
-      message: `err #${i} Authorization: Bearer secret-jwt-${i} sk-liveSecretKey999 cookie=session_abc_${i}`,
+      message: `err #${i} {"apiKey": "${fakeJsonKey}"} Authorization: Bearer secret-jwt-${i} sk-liveSecretKey999 Cookie: theme=dark; clew.session_token=session_abc_${i} ?key=${fakeGemini}`,
       route: `/v1/research/chat?token=leak_${i}`,
       statusCode: 502,
     });
@@ -1878,8 +1880,54 @@ test("GET /v1/admin/system/health enforces admin guard, reads backup-status.json
   const rawBundle = JSON.stringify(snap.checkupBundle);
   assert.equal(rawBundle.includes("secret-jwt"), false);
   assert.equal(rawBundle.includes("sk-liveSecretKey999"), false);
+  assert.equal(rawBundle.includes(fakeJsonKey), false);
+  assert.equal(rawBundle.includes(fakeGemini), false);
   assert.equal(rawBundle.includes("session_abc"), false);
   assert.equal(rawBundle.includes("leak_"), false);
   assert.ok(snap.recentEvents[0]!.message.includes("[REDACTED"));
   assert.equal(snap.recentEvents[0]!.route, "/v1/research/chat");
+
+  // Corrupt createdAt in backup-status.json must produce ageHours: null (never 0).
+  await writeFile(join(h.root, "backup-status.json"), JSON.stringify({
+    version: 1,
+    mode: "online",
+    name: "snap-corrupt",
+    createdAt: "not-a-valid-date",
+    durationMs: 12,
+    ok: true,
+    release: "sha-corrupt",
+    databaseCount: 1,
+  }));
+  const corruptRes = await h.request("/v1/admin/system/health", admin.cookie);
+  assert.equal(corruptRes.status, 200);
+  const corruptSnap = await corruptRes.json() as { backup: { ageHours: number | null } | null };
+  assert.equal(corruptSnap.backup?.ageHours, null);
+});
+
+test("backfillHasPersonalProviderOnce isolates corrupt user SQLite without crashing website startup", async (t) => {
+  const h = await websiteHarness();
+  t.after(() => h.dispose());
+
+  const broken = await h.login("broken-db@example.com");
+  const healthy = await h.login("healthy-db@example.com");
+  const putKey = await h.request("/v1/account/provider", healthy.cookie, "PUT", {
+    apiKey: "sk-healthy-test-key",
+  });
+  assert.equal(putKey.status, 200);
+
+  // Corrupt broken user's clew.sqlite and reset the backfill marker + column.
+  await h.runtimes.closeUser(broken.user.id);
+  const brokenAccount = h.accounts.get(broken.user.id)!;
+  const brokenDir = h.runtimes.directory(brokenAccount);
+  await mkdir(brokenDir, { recursive: true });
+  await writeFile(join(brokenDir, "clew.sqlite"), "not-a-valid-sqlite-header");
+  h.database.prepare("DELETE FROM website_settings WHERE key = 'backfilled_has_personal_provider_v1'").run();
+  h.database.prepare("UPDATE website_accounts SET has_personal_provider = 0").run();
+
+  // Must not throw despite broken user's corrupt SQLite, and must still backfill healthy user.
+  await h.runtimes.backfillHasPersonalProviderOnce();
+  const healthyRow = h.database.prepare("SELECT has_personal_provider FROM website_accounts WHERE user_id = ?").get(healthy.user.id) as { has_personal_provider: number };
+  assert.equal(healthyRow.has_personal_provider, 1);
+  const marker = h.database.prepare("SELECT value FROM website_settings WHERE key = 'backfilled_has_personal_provider_v1'").get();
+  assert.equal(marker, undefined, "marker stays unset until all accounts succeed cleanly");
 });

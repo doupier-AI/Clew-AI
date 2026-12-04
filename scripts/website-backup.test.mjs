@@ -137,6 +137,7 @@ test("online hot backup snapshots live WAL databases, skips empty user dirs, wri
   assert.equal(dataStatus.databaseCount, snapshot.databaseCount);
   const lastSuccess = JSON.parse(await readFile(join(backupsDir, "last-success.json"), "utf8"));
   assert.equal(lastSuccess.mode, "online");
+  assert.equal(lastSuccess.name, dataStatus.name);
   await assert.rejects(readFile(join(snapshot.directory, "backup-status.json")), { code: "ENOENT" });
 
   // Verify usage-audit.sqlite in backup contains the live WAL row and passes quick_check.

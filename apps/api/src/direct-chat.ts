@@ -142,6 +142,7 @@ import {
   type WebSearchUsage,
 } from "@clew/capture-contracts";
 import {
+  extractAbortReason,
   ModelProviderAbortedError,
   ModelProviderHttpError,
   ModelProviderTimeoutError,
@@ -1152,6 +1153,11 @@ class DirectChatStoppedError extends Error {}
 export function activityReasonCode(error: unknown): DirectChatActivityReasonCode {
   if (error instanceof ModelProviderTimeoutError) return "timeout";
   if (error instanceof ModelProviderAbortedError || error instanceof DirectChatStoppedError) return "stopped";
+  const abortReason = extractAbortReason(error);
+  if (abortReason?.code === "idle_timeout") return "timeout";
+  if (abortReason && (abortReason.code === "user_cancel" || abortReason.code === "server_shutdown" || abortReason.code === "account_disabled")) {
+    return "stopped";
+  }
 
   const structuredCode = error instanceof AnswerExecutionError
     ? error.failure.code

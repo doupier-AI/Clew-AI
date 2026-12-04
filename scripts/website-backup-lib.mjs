@@ -169,10 +169,20 @@ async function backupSingleDatabase(srcPath, destPath, { optional = false } = {}
   return false;
 }
 
+async function writeJsonAtomic(filePath, payload) {
+  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(tempPath, JSON.stringify(payload), { mode: 0o600 });
+    await rename(tempPath, filePath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function writeBackupStatus(source, status) {
   const statusPath = join(source, "backup-status.json");
-  const tempPath = join(source, `backup-status.json.tmp-${process.pid}-${randomUUID()}`);
-  const payload = JSON.stringify({
+  await writeJsonAtomic(statusPath, {
     version: 1,
     mode: status.mode,
     name: status.name,
@@ -182,8 +192,6 @@ async function writeBackupStatus(source, status) {
     release: status.release,
     databaseCount: status.databaseCount,
   });
-  await writeFile(tempPath, payload, { mode: 0o600 });
-  await rename(tempPath, statusPath);
 }
 
 async function pruneOldBackups(backupRoot, currentName) {
@@ -207,6 +215,7 @@ export async function backupWebsite(source, backupRoot, release = "development")
   const name = new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID();
   const target = join(backupRoot, name);
   const started = Date.now();
+  let committed = false;
   try {
     await validateTree(source);
     await checkDatabases(source);
@@ -216,13 +225,16 @@ export async function backupWebsite(source, backupRoot, release = "development")
     const databaseCount = await checkDatabases(target);
     const createdAt = new Date().toISOString();
     const durationMs = Date.now() - started;
-    await writeFile(join(target, "backup.json"), JSON.stringify({ version: 1, mode: "offline", complete: true, createdAt, release, durationMs, databaseCount }), { mode: 0o600 });
-    await writeFile(join(backupRoot, "last-success.json"), JSON.stringify({ name, mode: "offline", createdAt, release, durationMs }), { mode: 0o600 });
+    await writeJsonAtomic(join(target, "backup.json"), { version: 1, mode: "offline", complete: true, createdAt, release, durationMs, databaseCount });
     await writeBackupStatus(source, { mode: "offline", name, createdAt, durationMs, release, databaseCount });
+    await writeJsonAtomic(join(backupRoot, "last-success.json"), { name, mode: "offline", createdAt, release, durationMs });
+    committed = true;
     await pruneOldBackups(backupRoot, name);
     return { directory: target, durationMs, mode: "offline", databaseCount };
   } catch (error) {
-    await rm(target, { recursive: true, force: true }).catch(() => undefined);
+    if (!committed) {
+      await rm(target, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   } finally {
     await lock.release();
@@ -236,6 +248,7 @@ export async function onlineBackupWebsite(source, backupRoot, release = "develop
   const name = new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID();
   const target = join(backupRoot, name);
   const started = Date.now();
+  let committed = false;
   try {
     await validateTree(source, { allowMissing: true });
     await mkdir(backupRoot, { recursive: true, mode: 0o700 });
@@ -250,13 +263,16 @@ export async function onlineBackupWebsite(source, backupRoot, release = "develop
     await checkDatabases(target);
     const createdAt = new Date().toISOString();
     const durationMs = Date.now() - started;
-    await writeFile(join(target, "backup.json"), JSON.stringify({ version: 1, mode: "online", complete: true, createdAt, release, durationMs, databaseCount }), { mode: 0o600 });
-    await writeFile(join(backupRoot, "last-success.json"), JSON.stringify({ name, mode: "online", createdAt, release, durationMs }), { mode: 0o600 });
+    await writeJsonAtomic(join(target, "backup.json"), { version: 1, mode: "online", complete: true, createdAt, release, durationMs, databaseCount });
     await writeBackupStatus(source, { mode: "online", name, createdAt, durationMs, release, databaseCount });
+    await writeJsonAtomic(join(backupRoot, "last-success.json"), { name, mode: "online", createdAt, release, durationMs });
+    committed = true;
     await pruneOldBackups(backupRoot, name);
     return { directory: target, durationMs, mode: "online", databaseCount };
   } catch (error) {
-    await rm(target, { recursive: true, force: true }).catch(() => undefined);
+    if (!committed) {
+      await rm(target, { recursive: true, force: true }).catch(() => undefined);
+    }
     throw error;
   }
 }

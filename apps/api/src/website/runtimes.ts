@@ -83,11 +83,11 @@ export class WebsiteUserRuntime {
     const reportError = (error: unknown) => {
       if (!owner.onHealthEvent) return;
       if (error instanceof ModelProviderTimeoutError) {
-        owner.onHealthEvent({ category: "upstream_error", code: "upstream_timeout", message: error.message });
+        owner.onHealthEvent({ category: "upstream_error", code: "upstream_timeout", message: "Upstream model request timed out" });
       } else if (error instanceof ModelProviderHttpError && (error.status === 429 || error.status >= 500)) {
-        owner.onHealthEvent({ category: "upstream_error", code: error.code ?? `upstream_${error.status}`, message: error.message, statusCode: error.status });
+        owner.onHealthEvent({ category: "upstream_error", code: error.code ?? `upstream_${error.status}`, message: `Upstream model HTTP ${error.status}`, statusCode: error.status });
       } else if ((error as { code?: unknown })?.code === "SQLITE_BUSY" || (error instanceof Error && /SQLITE_BUSY|database is locked/i.test(error.message))) {
-        owner.onHealthEvent({ category: "sqlite_busy", code: "sqlite_busy", message: error instanceof Error ? error.message : String(error) });
+        owner.onHealthEvent({ category: "sqlite_busy", code: "sqlite_busy", message: "SQLite busy or locked" });
       }
     };
     return new Proxy(provider, { get(target, property) {
@@ -388,11 +388,13 @@ export class WebsiteRuntimes {
     const markerKey = "backfilled_has_personal_provider_v1";
     const existing = this.accounts.database.prepare("SELECT value FROM website_settings WHERE key = ?").get(markerKey) as { value: string } | undefined;
     if (existing) return;
+    let failedCount = 0;
     for (const account of this.accounts.list()) {
       const dbPath = defaultDataPaths(this.directory(account)).database;
       if (!(await access(dbPath).then(() => true, () => false))) continue;
-      const db = new DatabaseSync(dbPath, { readOnly: true });
+      let db: DatabaseSync | undefined;
       try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
         const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_profiles'").get();
         if (!table) continue;
         const rows = db.prepare("SELECT record_json FROM provider_profiles").all() as Array<{ record_json: string }>;
@@ -406,11 +408,23 @@ export class WebsiteRuntimes {
           }
         });
         if (hasPersonal) this.accounts.setHasPersonalProvider(account.userId, true);
+      } catch (error) {
+        failedCount += 1;
+        console.warn("Skipping has_personal_provider backfill for account", {
+          userId: account.userId,
+          code: (error as { code?: string })?.code ?? "unknown",
+        });
       } finally {
-        db.close();
+        try {
+          db?.close();
+        } catch {
+          // Ignore close errors after corrupt or locked handle.
+        }
       }
     }
-    this.accounts.database.prepare("INSERT OR IGNORE INTO website_settings VALUES (?, '1')").run(markerKey);
+    if (failedCount === 0) {
+      this.accounts.database.prepare("INSERT OR IGNORE INTO website_settings VALUES (?, '1')").run(markerKey);
+    }
   }
   async hasPendingRecoveryWork(account: WebsiteAccount): Promise<boolean> {
     const dbPath = defaultDataPaths(this.directory(account)).database;

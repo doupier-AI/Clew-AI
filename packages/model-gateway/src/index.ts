@@ -8,7 +8,7 @@ export * from "./chatgpt-plan.js";
 export * from "./codex-subscription.js";
 import { CODEX_RESOURCE, CodexSubscriptionResponsesProvider, type CodexCredentials } from "./codex-subscription.js";
 export * from "./physical-call.js";
-import { instrumentModelFetch, observeModelProvider } from "./physical-call.js";
+import { createAbortReason, extractAbortReason, instrumentModelFetch, observeModelProvider } from "./physical-call.js";
 import { AiSdkModelProvider, resolveProviderManagedOutputTokens } from "./ai-sdk-provider.js";
 export { AiSdkModelProvider } from "./ai-sdk-provider.js";
 import { TERM_EXTRACTION_PROMPT } from "./learning-prompts.js";
@@ -3013,7 +3013,7 @@ export class OpenAiCompatibleProvider extends AiSdkModelProvider {
     const apiKey = await this.options.apiKey();
     if (!apiKey) throw new Error(`${this.options.definition.label} API key is not configured`);
     const controller = new AbortController();
-    const timer = requestTimer(() => controller.abort(new Error(`${this.options.definition.label} request timed out`)), options.timeoutMs ?? 120_000);
+    const timer = requestTimer(() => controller.abort(new ModelProviderTimeoutError(`${this.options.definition.label} request timed out`)), options.timeoutMs ?? 120_000);
     let response: Response;
     let payload: any;
     try {
@@ -3438,7 +3438,7 @@ export class OpenAiResponsesProvider extends AiSdkModelProvider implements Groun
     const apiKey = await this.options.apiKey();
     if (!apiKey) throw new Error(`${this.options.definition.label} API key is not configured`);
     const controller = new AbortController();
-    const timer = requestTimer(() => controller.abort(new Error(`${this.options.definition.label} request timed out`)), timeoutMs);
+    const timer = requestTimer(() => controller.abort(new ModelProviderTimeoutError(`${this.options.definition.label} request timed out`)), timeoutMs);
     try {
       const response = await this.fetchImpl(`${normalizeBaseUrl(this.options.baseUrl ?? this.options.definition.defaultBaseUrl)}/responses`, {
         method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, signal: combinedAbortSignal(signal, controller), redirect: "error", body: JSON.stringify(body),
@@ -3489,7 +3489,7 @@ export class GeminiGroundingProvider extends AiSdkModelProvider implements Groun
     const apiKey = await this.options.apiKey();
     if (!apiKey) throw new Error(`${this.options.definition.label} API key is not configured`);
     const controller = new AbortController();
-    const timer = requestTimer(() => controller.abort(new Error(`${this.options.definition.label} request timed out`)), timeoutMs);
+    const timer = requestTimer(() => controller.abort(new ModelProviderTimeoutError(`${this.options.definition.label} request timed out`)), timeoutMs);
     try {
       const response = await this.fetchImpl(`${normalizeBaseUrl(this.options.baseUrl ?? this.options.definition.defaultBaseUrl)}/models/${encodeURIComponent(model)}:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, signal: combinedAbortSignal(signal, controller), redirect: "error", body: JSON.stringify(body) });
       if (!response.ok) throw await providerHttpError(this.options.definition.label, response);
@@ -3517,9 +3517,9 @@ export class AnthropicMessagesProvider extends AiSdkModelProvider implements Gro
     let payload: any;
     for (let continuation = 0; continuation <= MAX_ANTHROPIC_SERVER_TOOL_CONTINUATIONS; continuation += 1) {
       const remainingMs = deadline === undefined ? 0 : deadline - Date.now();
-      if (deadline !== undefined && remainingMs <= 0) throw new Error(`${this.options.definition.label} request timed out`);
+      if (deadline !== undefined && remainingMs <= 0) throw new ModelProviderTimeoutError(`${this.options.definition.label} request timed out`);
       const controller = new AbortController();
-      const timer = requestTimer(() => controller.abort(new Error(`${this.options.definition.label} request timed out`)), remainingMs);
+      const timer = requestTimer(() => controller.abort(new ModelProviderTimeoutError(`${this.options.definition.label} request timed out`)), remainingMs);
       try {
         const response = await this.fetchImpl(`${normalizeBaseUrl(this.options.baseUrl ?? this.options.definition.defaultBaseUrl)}/messages`, {
           method: "POST",
@@ -3617,7 +3617,7 @@ export async function discoverProviderModels(
 ): Promise<ProviderModelDiscoveryResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();
-  const timer = requestTimer(() => controller.abort(new Error("model discovery timed out")), options.timeoutMs ?? 10_000);
+  const timer = requestTimer(() => controller.abort(new ModelProviderTimeoutError("model discovery timed out")), options.timeoutMs ?? 10_000);
   try {
     const root = normalizeBaseUrl(baseUrl);
     const headers: Record<string, string> = definition.apiMode === "anthropic_messages"
@@ -4005,6 +4005,11 @@ function redactError(error: unknown): string {
   if (error instanceof ModelProviderHttpError) return `模型供应商请求失败（HTTP ${error.status}）`;
   if (error instanceof ModelProviderTimeoutError) return "模型供应商请求超时";
   if (error instanceof ModelProviderAbortedError) return "模型供应商请求已中止";
+  const abortReason = extractAbortReason(error);
+  if (abortReason?.code === "idle_timeout") return "模型供应商请求超时";
+  if (abortReason && (abortReason.code === "user_cancel" || abortReason.code === "server_shutdown" || abortReason.code === "account_disabled")) {
+    return "模型供应商请求已中止";
+  }
   return safeProviderErrorSummary(error);
 }
 
@@ -4095,6 +4100,14 @@ export function rethrowStreamError(error: unknown): never {
   if (error instanceof ModelProviderTimeoutError) throw error;
   const cause = (error as { cause?: unknown })?.cause;
   if (cause instanceof ModelProviderTimeoutError) throw cause;
+  const abortReason = extractAbortReason(error);
+  if (abortReason?.code === "idle_timeout") {
+    throw new ModelProviderTimeoutError(abortReason.detail ?? "provider stream idle timed out");
+  }
+  if (abortReason && (abortReason.code === "user_cancel" || abortReason.code === "server_shutdown" || abortReason.code === "account_disabled")) {
+    throw error instanceof ModelProviderAbortedError ? error : createAbortReason(abortReason.code, abortReason.detail);
+  }
+  if (error instanceof ModelProviderAbortedError) throw error;
   // 外部中止（暂停/停止）：AbortSignal.any 无 reason 中止表现为 AbortError，映射为致命类、不重试。
   if ((error as { name?: string })?.name === "AbortError") throw new ModelProviderAbortedError("provider stream aborted");
   throw error;

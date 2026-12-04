@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
+import { createAbortReason } from "@clew/model-gateway";
 import {
   RESEARCH_IMPORT_MAX_BYTES,
   researchMessageMaterialReferences,
@@ -102,7 +103,7 @@ export class ResearchImportService {
 
   async shutdown(): Promise<void> {
     this.closed = true;
-    for (const controller of this.controllers.values()) controller.abort();
+    for (const controller of this.controllers.values()) controller.abort(createAbortReason("server_shutdown", "import service shutdown"));
     for (const taskId of this.taskEvents.eventNames()) {
       if (typeof taskId === "string") this.publishTaskEvents(taskId);
     }
@@ -229,7 +230,7 @@ export class ResearchImportService {
     const current = this.getTask(sessionId, id);
     if (!["queued", "running"].includes(current.status)) throw new ResearchImportConflictError("Research import task cannot be cancelled", "import_not_cancellable");
     this.cancelled.add(id);
-    this.controllers.get(id)?.abort();
+    this.controllers.get(id)?.abort(createAbortReason("user_cancel", "import task cancelled"));
     const cancelled = await this.store.cancelResearchImport(id);
     if (!cancelled) throw new ResearchImportConflictError("Research import task cannot be cancelled", "import_not_cancellable");
     return cancelled;
@@ -374,7 +375,7 @@ export class ResearchImportService {
       for (const attachment of attachments) {
         const task = this.store.getResearchImportTask(attachment.importTaskId);
         if (task?.status === "queued" || task?.status === "running") await this.store.cancelResearchImport(task.id);
-        this.controllers.get(attachment.importTaskId)?.abort();
+        this.controllers.get(attachment.importTaskId)?.abort(createAbortReason("user_cancel", "session permanently deleted"));
         await this.waitForTask(attachment.importTaskId);
         const objectKey = this.store.getResearchAttachmentObjectKey(attachment.id);
         if (!objectKey) continue;

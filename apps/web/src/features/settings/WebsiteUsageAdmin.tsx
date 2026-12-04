@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { websiteApi } from "../auth/website-session";
 import { SegmentedControl, Select, StatusBadge } from "../../components/ui";
+import { formatCallPurpose, getCallStatusMeta } from "./usage-labels";
 
 export interface UnknownBillingCall {
   id: string;
@@ -96,21 +97,6 @@ const FUNDING_FILTER_OPTIONS = [
   { value: "infrastructure", label: "基础设施 / 解析" },
 ] as const;
 
-const PURPOSE_LABELS: Record<string, string> = {
-  direct_chat: "直接对话",
-  research_chat: "研究问答",
-  term_preview: "划词解释",
-  document_explanation: "文档解释",
-  document_translation: "文档翻译",
-  node_naming: "节点命名",
-  session_title: "标题生成",
-  term_marker: "术语提取",
-  knowledge_cloud: "知识云图",
-  memory_summary: "记忆提炼",
-  external_search: "外部检索",
-  connection_test: "连通测试",
-};
-
 function formatShortTime(iso?: string): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -171,21 +157,11 @@ function describeTerminalStatus(row: UsageRow): { title: string; detail: string 
       };
     default:
       return {
-        title: `当前状态：${STATUS_LABELS[row.status]?.label ?? row.status}`,
+        title: `当前状态：${getCallStatusMeta(row.status).label}`,
         detail: row.reasonCode ? `附加原因码：${row.reasonCode}` : "正在执行或等待终态回报。",
       };
   }
 }
-
-const STATUS_LABELS: Record<string, { label: string; tone: "success" | "danger" | "accent" | "neutral" }> = {
-  completed: { label: "已完成", tone: "success" },
-  budget_stopped: { label: "额度封顶停止", tone: "accent" },
-  aborted_estimated: { label: "已取消（按估结算）", tone: "accent" },
-  local_rejected: { label: "本地拦截", tone: "neutral" },
-  rejected: { label: "上游拒收", tone: "neutral" },
-  unknown: { label: "待核对", tone: "danger" },
-  started: { label: "进行中", tone: "accent" },
-};
 
 const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
 
@@ -586,9 +562,9 @@ export function WebsiteUsageAdmin({
                 </tr>
               ) : (
                 displayedRows.map((row) => {
-                  const statusMeta = STATUS_LABELS[row.status] ?? { label: row.status, tone: "neutral" as const };
+                  const statusMeta = getCallStatusMeta(row.status);
                   const isSelected = selected?.physicalRequestId === row.physicalRequestId;
-                  const purposeLabel = row.purpose ? (PURPOSE_LABELS[row.purpose] ?? row.purpose) : (row.recordKind ?? "—");
+                  const purposeLabel = formatCallPurpose(row.purpose, row.recordKind ?? "—");
                   return (
                     <tr
                       key={row.physicalRequestId}
@@ -699,7 +675,7 @@ export function WebsiteUsageAdmin({
                 <p className="settings-card__desc">
                   模型 {selected.returnedModel ?? selected.requestedModel}
                   {" · "}账号 {selected.accountEmail ?? selected.userId}
-                  {selected.purpose ? ` · 用途 ${PURPOSE_LABELS[selected.purpose] ?? selected.purpose}` : ""}
+                  {selected.purpose ? ` · 用途 ${formatCallPurpose(selected.purpose, selected.purpose)}` : ""}
                   {selected.latencyMs != null ? ` · 耗时 ${formatLatency(selected.latencyMs)}` : ""}
                   {selected.budgetClampedMaxTokens ? ` · 物理封顶 max_tokens=${selected.budgetClampedMaxTokens}` : ""}
                   {selected.budgetStopped ? " · 触发额度止损截断" : ""}

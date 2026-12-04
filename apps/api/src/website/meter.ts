@@ -1,4 +1,4 @@
-import { clampThinkingForBudgetCeiling, estimatePromptTokenUnits, extractAbortReason, LOW_QUOTA_THINKING_DISABLE_THRESHOLD, observeModelProvider, instrumentModelFetch, ModelProviderHttpError, resolveModelBudgetLimits, type ModelProvider, type ModelProviderRequest, type ModelProviderResponse, type ModelProviderStreamEvent } from "@clew/model-gateway";
+import { clampThinkingForBudgetCeiling, createAbortReason, estimatePromptTokenUnits, extractAbortReason, LOW_QUOTA_THINKING_DISABLE_THRESHOLD, observeModelProvider, instrumentModelFetch, ModelProviderHttpError, resolveModelBudgetLimits, sanitizeSensitiveText, type ModelProvider, type ModelProviderRequest, type ModelProviderResponse, type ModelProviderStreamEvent } from "@clew/model-gateway";
 import { thinkingIsEnabled, type ProviderProfile } from "@clew/capture-contracts";
 import { WebsiteError } from "./accounts.js";
 import { WebsiteBilling, classifyQuotaCategory, money, usageCost, type AdmissionPlan, type Funding, type QuotaCallCategory, type WebsitePrices } from "./billing.js";
@@ -178,7 +178,9 @@ export class WebsiteMeter {
                   : error instanceof WebsiteError
                     ? error.code
                     : "local_rejected";
-                const reasonDetail = error instanceof Error ? error.message.slice(0, 120) : undefined;
+                const reasonDetail = (error instanceof ModelProviderHttpError || error instanceof WebsiteError)
+                  ? sanitizeSensitiveText(error.message, 120)
+                  : undefined;
                 meter.billing.rejectPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
                   providerId: profile.providerId, authorizationChannel: profile.providerId === "openai-codex-subscription" ? "codex_subscription" : profile.providerId === "openai-chatgpt-plan" ? "chatgpt_plan" : "api_key",
                   fundingSource: ["openai-codex-subscription", "openai-chatgpt-plan"].includes(profile.providerId) ? "subscription" : source }, { ...record, reasonCode, ...(reasonDetail ? { reasonDetail } : {}) });
@@ -221,7 +223,7 @@ export class WebsiteMeter {
               ...(precomputedClamp !== undefined && result.finishReason === "length" ? { budgetStopped: true } : {}),
             };
           }
-        } finally { controller.abort(); }
+        } finally { controller.abort(createAbortReason("user_cancel", "meter stream closed")); }
         return;
       }
 
@@ -309,7 +311,7 @@ export class WebsiteMeter {
         }
         throw error;
       } finally {
-        controller.abort();
+        controller.abort(createAbortReason("user_cancel", "meter stream closed"));
         meter.billing.settle(id, actual, undefined, undefined, settleEstimated ? { estimated: true } : undefined);
       }
     }

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { estimatePromptTokenUnits } from "./model-call.js";
-import { ModelProviderAbortedError, type ModelProvider, type ModelProviderRequest, type ProviderUsage } from "./index.js";
+import { ModelProviderAbortedError, ModelProviderHttpError, ModelProviderTimeoutError, type ModelProvider, type ModelProviderRequest, type ProviderUsage } from "./index.js";
 
 export type PhysicalAbortReasonCode =
   | "user_cancel"
@@ -23,9 +23,50 @@ const VALID_ABORT_REASON_CODES = new Set<string>([
   "budget_stopped",
 ]);
 
+const SAFE_SHORT_IDENTIFIER_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+/**
+ * 唯一脱敏真相源：供模型网关、计费审计、系统健康与 AI 体检包共用。
+ * 覆盖 URL 凭据与查询参数、JSON 引号键值、Bearer/Basic、主流供应商 Key（sk-/AIza/tvly-/BSA）、JWT 与多段 Cookie/Authorization。
+ */
+export function sanitizeSensitiveText(input: unknown, maxLength = 200): string {
+  const raw = typeof input === "string"
+    ? input
+    : input instanceof Error
+      ? input.message
+      : input === undefined || input === null
+        ? ""
+        : String(input);
+  const redacted = raw
+    .replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, "$1[REDACTED]:[REDACTED]@")
+    .replace(/([?&](?:key|api[_-]?key|token|access_token|refresh_token|secret|auth|password|passwd|sig|signature)=)[^&\s#"'<>]+/gi, "$1[REDACTED]")
+    .replace(/(["'])(cookie|set-cookie|authorization|x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\1\s*:\s*(["'])[^"']*\3/gi, "$1$2$1: $3[REDACTED]$3")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+/gi, "$1 [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/gi, "[REDACTED_KEY]")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]")
+    .replace(/\btvly-[A-Za-z0-9_-]{8,}/gi, "[REDACTED_KEY]")
+    .replace(/\bBSA[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g, "[REDACTED_JWT]")
+    .replace(/\b(cookie|set-cookie|authorization)\s*[:=]\s*[^\r\n"'{}]+/gi, "$1=[REDACTED]")
+    .replace(/\b(x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\s*[:=]\s*["']?[^\s,;'"}\]]+["']?/gi, "$1=[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (redacted.length <= maxLength) return redacted;
+  return `${redacted.slice(0, maxLength - 3)}...`;
+}
+
 export function createAbortReason(code: PhysicalAbortReasonCode, detail?: string): Error & PhysicalAbortReason {
-  const error = new Error(detail ?? code) as Error & PhysicalAbortReason;
-  error.name = "PhysicalAbortError";
+  const message = detail ?? code;
+  let error: Error & PhysicalAbortReason;
+  if (code === "idle_timeout") {
+    error = new ModelProviderTimeoutError(message) as Error & PhysicalAbortReason;
+  } else if (code === "user_cancel" || code === "server_shutdown" || code === "account_disabled") {
+    error = new ModelProviderAbortedError(message) as Error & PhysicalAbortReason;
+  } else {
+    error = new Error(message) as Error & PhysicalAbortReason;
+    error.name = "PhysicalAbortError";
+  }
   (error as { code: PhysicalAbortReasonCode }).code = code;
   if (detail) (error as { detail?: string }).detail = detail;
   return error;
@@ -54,12 +95,7 @@ export function extractAbortReason(value: unknown, depth = 0): PhysicalAbortReas
 }
 
 function sanitizeReasonDetail(raw: string): string {
-  return raw
-    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
-    .replace(/sk-[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 120);
+  return sanitizeSensitiveText(raw, 120);
 }
 
 function httpRejectionReasonCode(status: number): string {
@@ -225,7 +261,9 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
       record.reasonCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
         ? (error as { code: string }).code
         : "local_rejected";
-      if (error instanceof Error && error.message) record.reasonDetail = sanitizeReasonDetail(error.message);
+      if (error instanceof ModelProviderHttpError && error.message) {
+        record.reasonDetail = sanitizeReasonDetail(error.message);
+      }
       await publish();
       throw error;
     }
@@ -242,7 +280,15 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
       record.reasonCode = "aborted_before_stream";
       record.reasonDetail = parsed?.detail ?? "aborted_before_send";
       await finish("rejected");
-      throw reason instanceof Error ? reason : new ModelProviderAbortedError("Model request aborted before sending");
+      if (parsed?.code === "idle_timeout") {
+        throw reason instanceof ModelProviderTimeoutError ? reason : createAbortReason("idle_timeout", parsed.detail);
+      }
+      if (parsed && (parsed.code === "user_cancel" || parsed.code === "server_shutdown" || parsed.code === "account_disabled")) {
+        throw reason instanceof ModelProviderAbortedError ? reason : createAbortReason(parsed.code, parsed.detail);
+      }
+      if (reason instanceof ModelProviderAbortedError || reason instanceof ModelProviderTimeoutError) throw reason;
+      if (reason instanceof Error && reason.name !== "AbortError") throw reason;
+      throw new ModelProviderAbortedError("Model request aborted before sending");
     }
     let sawSseError = false;
     try {
@@ -274,17 +320,14 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
         if (value.type === "error" || value.type === "response.failed" || (value.error && typeof value.error === "object")) {
           sawSseError = true;
           record.reasonCode = "stream_error_frame";
+          // 远端供应商的 error.message 可能回显用户输入，仅允许记录稳定结构化错误类型/码。
           const errObj = (value.error ?? value.response?.error ?? {}) as Json;
-          const detail = typeof errObj.message === "string"
-            ? errObj.message
-            : typeof errObj.type === "string"
-              ? errObj.type
-              : typeof errObj.code === "string"
-                ? errObj.code
-                : errObj.status !== undefined
-                  ? `HTTP ${errObj.status}`
-                  : "stream_error";
-          record.reasonDetail = sanitizeReasonDetail(String(detail));
+          const safeType = typeof errObj.type === "string" && SAFE_SHORT_IDENTIFIER_RE.test(errObj.type.trim()) ? errObj.type.trim() : undefined;
+          const safeCode = typeof errObj.code === "string" && SAFE_SHORT_IDENTIFIER_RE.test(errObj.code.trim()) ? errObj.code.trim() : undefined;
+          const detail = safeType
+            ?? safeCode
+            ?? (typeof errObj.status === "number" && Number.isSafeInteger(errObj.status) ? `HTTP ${errObj.status}` : "stream_error");
+          record.reasonDetail = sanitizeReasonDetail(detail);
         }
         const payload = value.response ?? value.message ?? value;
         if (typeof payload.model === "string") record.returnedModel = payload.model;

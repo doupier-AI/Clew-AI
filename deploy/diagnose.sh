@@ -19,10 +19,16 @@ read_env_path() {
 
 sanitize_logs() {
   sed -E \
-    -e 's/Bearer[[:space:]]+[A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/gI' \
-    -e 's/(Cookie|Set-Cookie|Authorization)[[:space:]]*[:=][[:space:]]*[^;\r\n]+/\1: [REDACTED]/gI' \
-    -e 's/sk-[A-Za-z0-9_-]{12,}/[REDACTED_KEY]/g' \
-    -e 's/((apiKey|api_key|secret|password|token|pass)[[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"',;\r\n} ]+/\1[REDACTED]/gI'
+    -e 's/(["'"'"'])(cookie|set-cookie|authorization|x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\1[[:space:]]*:[[:space:]]*(["'"'"'])[^"'"'"']*\3/\1\2\1: \3[REDACTED]\3/gI' \
+    -e 's/([?&](key|api[_-]?key|token|access_token|refresh_token|secret|auth|password|passwd|sig|signature)=)[^&[:space:]#"'"'"'<>]+/\1[REDACTED]/gI' \
+    -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/gI' \
+    -e 's/sk-[A-Za-z0-9_-]{6,}/[REDACTED_KEY]/gI' \
+    -e 's/AIza[0-9A-Za-z_-]{16,}/[REDACTED_KEY]/g' \
+    -e 's/tvly-[A-Za-z0-9_-]{8,}/[REDACTED_KEY]/gI' \
+    -e 's/BSA[A-Za-z0-9_-]{12,}/[REDACTED_KEY]/g' \
+    -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/[REDACTED_JWT]/g' \
+    -e 's/(Cookie|Set-Cookie|Authorization)[[:space:]]*[:=][[:space:]]*[^\r\n"'"'"'{}]+/\1: [REDACTED]/gI' \
+    -e 's/((x-api-key|x-goog-api-key|apiKey|api_key|secret|password|passwd|token|pass)[[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"',;\r\n} ]+/\1[REDACTED]/gI'
 }
 
 data_path=${CLEW_DATA_PATH:-$(read_env_path CLEW_DATA_PATH /srv/clew/data)}

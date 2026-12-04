@@ -1436,6 +1436,28 @@ export type TokenUsageCallStatus =
   | "budget_stopped"
   | "aborted_estimated";
 
+export const KNOWN_CALL_PURPOSES = [
+  "direct_chat",
+  "chat",
+  "research_chat",
+  "term_preview",
+  "document_explanation",
+  "document_translation",
+  "node_naming",
+  "session_titling",
+  "term_marker_extraction",
+  "term_entity_verification",
+  "knowledge_cloud_grouping",
+  "learning_memory",
+  "learning_memory_selection",
+  "query_reformulation",
+  "external_search",
+  "document_parsing",
+  "connection_test",
+] as const;
+
+export type KnownCallPurpose = (typeof KNOWN_CALL_PURPOSES)[number];
+
 export interface TokenUsageNodeRef {
   nodeId: string;
   sessionId: string;

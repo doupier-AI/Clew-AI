@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { ModelProviderHttpError, resolveModelBudgetLimits, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
+import { ModelProviderHttpError, resolveModelBudgetLimits, sanitizeSensitiveText, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
 import { WebsiteAccounts, WebsiteError } from "./accounts.js";
 import { amountFromMicroCny, billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
 import {
@@ -371,7 +371,9 @@ export class WebsiteBilling {
         : error instanceof WebsiteError
           ? error.code
           : "local_rejected";
-      const reasonDetail = error instanceof Error ? error.message.slice(0, 120) : undefined;
+      const reasonDetail = (error instanceof ModelProviderHttpError || error instanceof WebsiteError)
+        ? sanitizeSensitiveText(error.message, 120)
+        : undefined;
       this.record({ ...requestRecord, status: "local_rejected", reasonCode, ...(reasonDetail ? { reasonDetail } : {}), completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 });
       this.flushAudit();
       throw error;
@@ -683,6 +685,9 @@ export class WebsiteBilling {
           : undefined;
       this.transaction(() => {
         const call = this.call(id);
+        if (call.state === "started") {
+          throw new WebsiteError(409, "call_in_progress", "请求仍在执行中，暂不能快捷核销。");
+        }
         const before = this.database.prepare("SELECT request_id,evidence,amount_cny FROM website_billing_adjustments WHERE id=?").get(input.eventId) as { request_id: string; evidence: string; amount_cny: string } | undefined;
         const kind = input.resolution === "release_zero" ? "admin_release_zero" : "admin_settle_estimated";
         const evidence = JSON.stringify({ kind, reference: input.evidence, ...(billed ? { billed } : {}) });

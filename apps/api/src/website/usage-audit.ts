@@ -185,16 +185,17 @@ function roundCny6(microCny: number): number {
   return Math.round(microCny) / 1_000_000;
 }
 
-function estimateRowCacheSavingsMicroCny(hitTokens: number, payload: string): number {
+function estimateRowCacheSavingsMicroCny(hitTokens: number, totalInputTokens: number, pricesJson: string): number {
   if (hitTokens <= 0) return 0;
   try {
-    const parsed = JSON.parse(payload) as {
-      usage?: { inputTokens?: number };
-      price?: { prices?: { input?: unknown; cachedInput?: unknown; cnyPerUnit?: unknown; tiers?: Array<{ aboveInputTokens: number; input: unknown; cachedInput: unknown }> } };
-    };
-    const prices = parsed?.price?.prices;
-    if (!prices) return 0;
-    const totalInput = typeof parsed.usage?.inputTokens === "number" ? parsed.usage.inputTokens : hitTokens;
+    const prices = JSON.parse(pricesJson) as {
+      input?: unknown;
+      cachedInput?: unknown;
+      cnyPerUnit?: unknown;
+      tiers?: Array<{ aboveInputTokens: number; input: unknown; cachedInput: unknown }>;
+    } | null;
+    if (!prices || typeof prices !== "object") return 0;
+    const totalInput = totalInputTokens > 0 ? totalInputTokens : hitTokens;
     let inputRate = prices.input;
     let cachedRate = prices.cachedInput;
     if (Array.isArray(prices.tiers) && prices.tiers.length > 0) {
@@ -219,12 +220,20 @@ export function computeCostMetricsFromTable(
   options: { days: 1 | 7 | 30; source: "platform" | "personal" | "all"; now?: Date },
 ): CostMetricsReport {
   const now = options.now ?? new Date();
-  const dates: string[] = [];
-  for (let i = options.days - 1; i >= 0; i -= 1) {
-    dates.push(new Date(now.getTime() - i * 86_400_000).toISOString().slice(0, 10));
-  }
-  const fromIso = `${dates[0]}T00:00:00.000Z`;
   const toIso = now.toISOString();
+  let dates: string[];
+  let fromIso: string;
+  if (options.days === 1) {
+    // 近 1 天采用滚动 24 小时窗口，避免 UTC 凌晨刚过时只统计几分钟数据。
+    fromIso = new Date(now.getTime() - 86_400_000).toISOString();
+    dates = [...new Set([fromIso.slice(0, 10), toIso.slice(0, 10)])];
+  } else {
+    dates = [];
+    for (let i = options.days - 1; i >= 0; i -= 1) {
+      dates.push(new Date(now.getTime() - i * 86_400_000).toISOString().slice(0, 10));
+    }
+    fromIso = `${dates[0]}T00:00:00.000Z`;
+  }
 
   const clauses = [
     "test_run_id IS NULL",
@@ -239,7 +248,8 @@ export function computeCostMetricsFromTable(
     clauses.push("funding_source IN ('personal', 'subscription')");
   }
 
-  const rows = db.prepare(`
+  // 仅按需提取极小的 $.price.prices 子节点并用 iterate() 流式游标聚合，避免将 30 天整条 payload 拖入 768MB 堆。
+  const stmt = db.prepare(`
     SELECT
       user_id,
       model,
@@ -252,10 +262,11 @@ export function computeCostMetricsFromTable(
       output_tokens,
       supplier_micro_cny,
       user_charged_micro_cny,
-      CASE WHEN COALESCE(cache_hit_tokens, 0) > 0 THEN payload ELSE NULL END AS cache_payload
+      CASE WHEN COALESCE(cache_hit_tokens, 0) > 0 THEN json_extract(payload, '$.price.prices') ELSE NULL END AS cache_prices_json
     FROM ${tableName}
     WHERE ${clauses.join(" AND ")}
-  `).all(...params) as Array<{
+  `);
+  const rows = stmt.iterate(...params) as IterableIterator<{
     user_id: string;
     model: string;
     purpose: string | null;
@@ -267,7 +278,7 @@ export function computeCostMetricsFromTable(
     output_tokens: number | null;
     supplier_micro_cny: number | null;
     user_charged_micro_cny: number | null;
-    cache_payload: string | null;
+    cache_prices_json: string | null;
   }>;
 
   let requests = 0;
@@ -331,7 +342,7 @@ export function computeCostMetricsFromTable(
     const rowOutput = row.output_tokens ?? 0;
     const rowSpendMicro = row.supplier_micro_cny ?? 0;
     const rowUserMicro = row.user_charged_micro_cny ?? 0;
-    const rowSavingsMicro = row.cache_payload ? estimateRowCacheSavingsMicroCny(rowHit, row.cache_payload) : 0;
+    const rowSavingsMicro = row.cache_prices_json ? estimateRowCacheSavingsMicroCny(rowHit, rowInput, row.cache_prices_json) : 0;
 
     totalSpendMicro += rowSpendMicro;
     totalUserChargedMicro += rowUserMicro;
