@@ -2276,7 +2276,9 @@ button.model-status {
 
 @media (max-width: 960px) {
   .folder-deck-viewport {
-    height: 100dvh;
+    height: auto;
+    min-height: 0;
+    flex: 1;
     padding: 0;
   }
 

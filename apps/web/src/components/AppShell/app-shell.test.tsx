@@ -87,28 +87,43 @@ describe("AppShell 正式 DirectChat 壳层", () => {
     expect(screen.queryByText(/语义搜索|临时融合|深度研究/)).not.toBeInTheDocument();
   });
 
-  it("窄屏隐藏可见汉堡按钮，支持从屏幕左边缘右滑打开侧栏、左滑或 Escape 关闭并归还焦点", async () => {
+  it("窄屏渲染轻薄移动顶栏与可见会话侧栏入口按钮，支持点击/右滑打开及左滑/Escape 关闭并归还焦点", async () => {
     stubMatchMedia(false);
     const user = userEvent.setup();
     renderShell();
 
     const toggle = screen.getByRole("button", { name: "打开会话列表" });
-    expect(toggle).toHaveClass("chat-sidebar-edge-trigger");
+    expect(toggle).toHaveClass("mobile-app-bar__menu");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("complementary", { name: "会话列表" })).not.toBeInTheDocument();
 
     fireEvent.touchStart(window, { touches: [{ clientX: 12, clientY: 220 }] });
     fireEvent.touchEnd(window, { changedTouches: [{ clientX: 84, clientY: 226 }] });
     expect(await screen.findByRole("complementary", { name: "会话列表" })).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
 
     fireEvent.touchStart(window, { touches: [{ clientX: 180, clientY: 220 }] });
     fireEvent.touchEnd(window, { changedTouches: [{ clientX: 72, clientY: 222 }] });
     expect(screen.queryByRole("complementary", { name: "会话列表" })).not.toBeInTheDocument();
+    expect(toggle).toHaveFocus();
 
     await user.click(toggle);
     expect(await screen.findByRole("complementary", { name: "会话列表" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("complementary", { name: "会话列表" })).not.toBeInTheDocument();
     expect(toggle).toHaveFocus();
+  });
+
+  it("窄屏在 /map 与 /knowledge 沉浸页不渲染移动顶栏", async () => {
+    stubMatchMedia(false);
+    const mapView = renderShell("/map");
+    expect(await screen.findByText("图谱内容:/map")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "打开会话列表" })).not.toBeInTheDocument();
+    mapView.unmount();
+
+    renderShell("/knowledge");
+    expect(await screen.findByRole("heading", { name: "脑云" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "打开会话列表" })).not.toBeInTheDocument();
   });
 
   it("脑云球在工作区与 /knowledge 间常驻不卸载并支持双向进出与 Esc 退出，在 /map 隐藏", async () => {

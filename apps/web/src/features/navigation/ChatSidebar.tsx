@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useActivePathname } from "../../app/active-route";
 import {
@@ -28,14 +28,30 @@ function isEditableElement(target: EventTarget | null): boolean {
  * 正式产品深石墨侧栏（蓝图 I3）：
  * 顶部 Clew. 字标 + 「新对话」/「精读文档」双入口 + 会话搜索与项目分组树 + 底部五图标工具栏。
  */
-export function ChatSidebar({ mode }: { mode: "fixed" | "overlay" }) {
+export function ChatSidebar({
+  mode,
+  open: controlledOpen,
+  onOpenChange,
+  externalTriggerRef,
+}: {
+  mode: "fixed" | "overlay";
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  externalTriggerRef?: RefObject<HTMLButtonElement | null>;
+}) {
   const { api } = useServices();
   const location = useLocation();
   const routerNavigate = useNavigate();
   const activePathname = useActivePathname();
   const { triggerGuide } = useFeatureGuides();
 
-  const [open, setOpen] = useState(mode === "fixed");
+  const isControlled = controlledOpen !== undefined;
+  const [internalOpen, setInternalOpen] = useState(mode === "fixed");
+  const open = isControlled ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (!isControlled) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [footerMenu, setFooterMenu] = useState<FooterMenuKind>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -52,7 +68,9 @@ export function ChatSidebar({ mode }: { mode: "fixed" | "overlay" }) {
     setOpen(false);
   };
 
-  useEffect(() => setOpen(mode === "fixed"), [mode]);
+  useEffect(() => {
+    if (!isControlled) setInternalOpen(mode === "fixed");
+  }, [isControlled, mode]);
 
   useEffect(() => {
     if (mode !== "overlay") return;
@@ -96,8 +114,8 @@ export function ChatSidebar({ mode }: { mode: "fixed" | "overlay" }) {
   useEffect(() => {
     if (mode !== "overlay" || open || !restoreOverlayFocusRef.current) return;
     restoreOverlayFocusRef.current = false;
-    overlayToggleRef.current?.focus();
-  }, [mode, open]);
+    (externalTriggerRef?.current ?? overlayToggleRef.current)?.focus();
+  }, [externalTriggerRef, mode, open]);
 
   useEffect(() => {
     if (mode !== "overlay" || !open || footerMenu || importModalOpen) return;
@@ -157,13 +175,15 @@ export function ChatSidebar({ mode }: { mode: "fixed" | "overlay" }) {
   if (mode === "overlay" && !open) {
     return (
       <>
-        <button
-          ref={overlayToggleRef}
-          type="button"
-          className="chat-sidebar-edge-trigger"
-          aria-label="打开会话列表"
-          onClick={() => setOpen(true)}
-        />
+        {!isControlled ? (
+          <button
+            ref={overlayToggleRef}
+            type="button"
+            className="chat-sidebar-edge-trigger"
+            aria-label="打开会话列表"
+            onClick={() => setOpen(true)}
+          />
+        ) : null}
         <DocumentImportModal open={importModalOpen} onClose={() => setImportModalOpen(false)} returnFocusTo={readDocButtonRef} />
       </>
     );
