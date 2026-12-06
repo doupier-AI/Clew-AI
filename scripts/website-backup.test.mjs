@@ -5,8 +5,9 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { backupWebsite, checkBackupDiskSpace, isBackupDirectoryName, onlineBackupWebsite, pruneOldBackups, restoreWebsite } from "./website-backup-lib.mjs";
+import { backupWebsite, checkBackupDiskSpace, compactUsageAudit, isBackupDirectoryName, onlineBackupWebsite, pruneOldBackups, restoreWebsite } from "./website-backup-lib.mjs";
 import { createWebsiteServer } from "../apps/api/dist/website/server.js";
+import { UsageAudit } from "../apps/api/dist/website/usage-audit.js";
 import { WebsiteHealthMonitor } from "../apps/api/dist/website/system-health.js";
 import { WebsiteDeletions } from "../apps/api/dist/website/deletions.js";
 import { acquireServiceLock } from "../apps/api/dist/service-lock.js";
@@ -411,4 +412,144 @@ test("disk space guard skips backup cleanly with status alert, ENOSPC cleans up 
   await writeFile(join(legacyDir, "backup.json"), JSON.stringify(legacyMeta));
   const restoredLegacy = await restoreWebsite(legacyDir, join(root, "restored-legacy"), join(source, "privacy"));
   assert.equal(restoredLegacy.release, "rel-new");
+});
+
+test("compactUsageAudit losslessly preserves usage_requests and latest event_id anchors, reclaims bloated usage_events space, and respects service lock & disk space guard", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-compact-audit-test-"));
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const dbPath = join(dataDir, "usage-audit.sqlite");
+  // Simulate a legacy bloated usage-audit.sqlite (auto_vacuum = 0, 5 real billing records, 2,500 redundant ~2KB intermediate usage_events).
+  const bloatedPayload = JSON.stringify({
+    physicalRequestId: "req-placeholder",
+    instanceId: "prod-1",
+    environment: "production",
+    userId: "user-1",
+    requestedModel: "deepseek-chat",
+    status: "started",
+    padding: "x".repeat(2000),
+  });
+  const seedDb = new DatabaseSync(dbPath);
+  const expectedRequests = new Map();
+  try {
+    seedDb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE usage_events(event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE usage_requests(request_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, instance_id TEXT NOT NULL, environment TEXT NOT NULL, user_id TEXT NOT NULL, task_id TEXT, model TEXT NOT NULL, test_run_id TEXT, payload TEXT NOT NULL);
+    `);
+    seedDb.exec("BEGIN IMMEDIATE");
+    const insertEvent = seedDb.prepare("INSERT INTO usage_events(event_id, request_id, payload) VALUES (?,?,?)");
+    const insertReq = seedDb.prepare("INSERT INTO usage_requests(request_id, event_id, instance_id, environment, user_id, task_id, model, test_run_id, payload) VALUES (?,?,?,?,?,?,?,?,?)");
+    for (let r = 1; r <= 5; r += 1) {
+      const requestId = `req-prod-${r}`;
+      for (let e = 1; e <= 500; e += 1) {
+        insertEvent.run(`ev-noise-${r}-${e}`, requestId, bloatedPayload);
+      }
+      const finalEventId = `ev-final-${r}`;
+      const finalPayload = JSON.stringify({
+        physicalRequestId: requestId,
+        instanceId: "prod-1",
+        environment: "production",
+        userId: `user-${r}`,
+        requestedModel: "deepseek-chat",
+        status: "completed",
+        revision: 501,
+        userChargedCny: 0.01 * r,
+      });
+      insertEvent.run(finalEventId, requestId, finalPayload);
+      insertReq.run(requestId, finalEventId, "prod-1", "production", `user-${r}`, `task-${r}`, "deepseek-chat", null, finalPayload);
+      expectedRequests.set(requestId, { eventId: finalEventId, payload: finalPayload });
+    }
+    seedDb.exec("COMMIT");
+    seedDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  } finally {
+    seedDb.close();
+  }
+
+  // 1) Must refuse to run while live server holds service lock.
+  const activeLock = await acquireServiceLock(dataDir, { instanceId: "live-server-test", pid: process.pid, runtimeVersion: "test-live" });
+  try {
+    await assert.rejects(compactUsageAudit(dataDir), /already in use by another service/);
+  } finally {
+    await activeLock.release();
+  }
+
+  // 2) Must refuse to run when disk space is below guard threshold.
+  await assert.rejects(
+    compactUsageAudit(dataDir, {
+      minFreeBytes: 64 * 1024 * 1024,
+      statfsImpl: async () => ({ bsize: 4096, blocks: 1000, bavail: 100, bfree: 100 }),
+    }),
+    { code: "COMPACT_INSUFFICIENT_SPACE" },
+  );
+
+  // 3) Run offline compaction and verify zero billing loss + massive size reclamation + incremental auto_vacuum.
+  const report = await compactUsageAudit(dataDir);
+  assert.equal(report.integrityCheck, "ok");
+  assert.equal(report.autoVacuum, 2, "compaction must activate PRAGMA auto_vacuum = INCREMENTAL (2)");
+  assert.equal(report.usageRequestsBefore, 5);
+  assert.equal(report.usageRequestsAfter, 5);
+  assert.equal(report.usageEventsBefore, 2505);
+  assert.equal(report.usageEventsAfter, 5);
+  assert.equal(report.usageEventsPayloadBytesAfter, 0);
+  assert.ok(report.beforeBytes > 4_000_000, `expected bloated DB > 4 MB before compaction, got ${report.beforeBytes}`);
+  assert.ok(report.afterBytes < report.beforeBytes * 0.1, `expected >90% compaction (${report.beforeBytes} -> ${report.afterBytes})`);
+  assert.ok(report.reclaimedBytes > 3_500_000);
+
+  // 4) Verify every usage_requests row is byte-for-byte identical and preserved event_id anchors remain idempotent.
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = verifyDb.prepare("SELECT request_id, event_id, payload FROM usage_requests ORDER BY request_id").all();
+    assert.equal(rows.length, 5);
+    for (const row of rows) {
+      const expected = expectedRequests.get(row.request_id);
+      assert.ok(expected);
+      assert.equal(row.event_id, expected.eventId);
+      assert.equal(row.payload, expected.payload);
+    }
+  } finally {
+    verifyDb.close();
+  }
+
+  const audit = new UsageAudit(dbPath);
+  try {
+    // Replaying an already-committed final event_id is ignored (idempotent).
+    audit.collect({
+      id: "ev-final-1",
+      request_id: "req-prod-1",
+      payload: JSON.stringify({
+        physicalRequestId: "req-prod-1",
+        instanceId: "prod-1",
+        environment: "production",
+        userId: "user-1",
+        requestedModel: "deepseek-chat",
+        status: "completed",
+        revision: 999,
+        userChargedCny: 999,
+      }),
+    });
+    const r1 = audit.list().find((item) => item.physicalRequestId === "req-prod-1");
+    assert.equal(r1.userChargedCny, 0.01, "preserved event_id anchor must block duplicate replay");
+
+    // New events continue working with empty usage_events.payload.
+    audit.collect({
+      id: "ev-new-6",
+      request_id: "req-prod-6",
+      payload: JSON.stringify({
+        physicalRequestId: "req-prod-6",
+        instanceId: "prod-1",
+        environment: "production",
+        userId: "user-6",
+        requestedModel: "deepseek-chat",
+        status: "completed",
+        revision: 1,
+        userChargedCny: 0.06,
+      }),
+    });
+    assert.equal(audit.list().length, 6);
+  } finally {
+    audit.close();
+  }
 });

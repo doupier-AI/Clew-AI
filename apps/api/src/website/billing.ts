@@ -128,9 +128,20 @@ export class WebsiteBilling {
     if (path) this.audit = new UsageAudit(path);
     // A process died after admission. Never release its reservation or replay a charge blindly.
     database.prepare("UPDATE website_calls SET state = 'unknown' WHERE state = 'started'").run();
-    for (const row of database.prepare("SELECT id,payload FROM website_physical_requests").all() as { id: string; payload: string }[]) {
+    for (const row of database.prepare(
+      "SELECT r.id, r.payload, c.reserved AS call_reserved FROM website_physical_requests r LEFT JOIN website_calls c ON c.id = r.id WHERE r.status = 'started' OR r.status IS NULL",
+    ).all() as Array<{ id: string; payload: string; call_reserved: number | null }>) {
       const record = JSON.parse(row.payload);
-      if (record.status === "started") this.record({ ...record, status: "unknown", reasonCode: record.reasonCode ?? "process_restarted_mid_flight", completedAt: new Date().toISOString() });
+      if (record.status === "started") {
+        const reservedCny = typeof row.call_reserved === "number" ? row.call_reserved / MONEY_SCALE : record.reservedCny;
+        this.record({
+          ...record,
+          status: "unknown",
+          reasonCode: record.reasonCode ?? "process_restarted_mid_flight",
+          completedAt: new Date().toISOString(),
+          ...(reservedCny !== undefined ? { reservedCny } : {}),
+        });
+      }
     }
     this.backfillPhysicalRequestColumns();
     this.flushAudit();
@@ -625,7 +636,7 @@ export class WebsiteBilling {
     });
   }
 
-  /** 第三层流式实时兜底：严格模式下超额立即抛出 budget_stopped 切断流，宽松模式豁免个人钱包中途掐断（仍受全站预算保护）。 */
+  /** 第三层流式实时兜底：严格模式下超额立即抛出 budget_stopped 切断流，宽松模式豁免个人钱包中途掐断（仍受全站预算保护）。仅更新 website_calls.reserved，不写中间态审计事件。 */
   reserve(id: string, estimate: number, allowPersonalOverrun = false): void {
     this.transaction(() => {
       const call = this.call(id);
@@ -639,8 +650,6 @@ export class WebsiteBilling {
         const nextReserved = call.reserved + Math.min(delta, userAvail);
         if (nextReserved > call.reserved) {
           this.database.prepare("UPDATE website_calls SET reserved=? WHERE id=? AND state='started'").run(nextReserved, id);
-          const record = this.metadata(id);
-          if (record) this.record({ ...record, reservedCny: nextReserved / MONEY_SCALE });
         }
         return;
       }
@@ -649,8 +658,6 @@ export class WebsiteBilling {
         throw new ModelProviderHttpError("免费体验额度已用完，已停止本次生成。", 402, "budget_stopped");
       }
       this.database.prepare("UPDATE website_calls SET reserved=? WHERE id=? AND state='started'").run(estimate, id);
-      const record = this.metadata(id);
-      if (record) this.record({ ...record, reservedCny: estimate / MONEY_SCALE });
     });
   }
 

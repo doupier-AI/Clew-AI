@@ -97,6 +97,35 @@ function applyBudgetClamp(request: ModelProviderRequest, clampedMaxTokens: numbe
   };
 }
 
+const RESERVE_STEP_MAX_MICRO_CNY = 200;
+const RESERVE_CHECK_INTERVAL_MS = 500;
+
+interface StreamReserveTracker {
+  lastReserved: number;
+  knownCeiling: number;
+  stepMicroCny: number;
+  lastCheckAtMs: number;
+}
+
+function createReserveTracker(billing: WebsiteBilling, userId: string, initialReserved: number): StreamReserveTracker {
+  const remaining = Math.max(0, Math.min(money(billing.view(userId).availableCny), billing.globalAvailable()));
+  return {
+    lastReserved: initialReserved,
+    knownCeiling: initialReserved + remaining,
+    stepMicroCny: Math.max(1, Math.min(RESERVE_STEP_MAX_MICRO_CNY, Math.floor(remaining / 4))),
+    lastCheckAtMs: Date.now(),
+  };
+}
+
+function shouldFlushReserve(tracker: StreamReserveTracker, estimatedTotal: number, nowMs: number): boolean {
+  if (estimatedTotal <= tracker.lastReserved) return false;
+  return (
+    estimatedTotal > tracker.knownCeiling
+    || estimatedTotal - tracker.lastReserved >= tracker.stepMicroCny
+    || nowMs - tracker.lastCheckAtMs >= RESERVE_CHECK_INTERVAL_MS
+  );
+}
+
 /** Every physical request, including retries and background work, enters this boundary. */
 export class WebsiteMeter {
   constructor(private readonly billing: WebsiteBilling, private readonly userId: string,
@@ -146,7 +175,7 @@ export class WebsiteMeter {
       }
 
       if (provider.physicalRequestsInstrumented) {
-        const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; plan?: AdmissionPlan }>();
+        const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; plan?: AdmissionPlan; reserveTracker?: StreamReserveTracker }>();
         const observed = observeModelProvider(provider, {
           start(record, { request: observedRequest }) {
             let recorded = false;
@@ -163,14 +192,18 @@ export class WebsiteMeter {
             const expectedOutputTokens = estimateExpectedOutputTokens(category, estimatedInputTokens, effectiveCap);
             const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price.prices)?.microCny ?? 0 : 0;
             recorded = true;
+            const fundingSource = startAccess?.authorizationChannel && startAccess.authorizationChannel !== "api_key" ? "subscription" : source;
             const plan = meter.billing.startPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
-              providerId: profile.providerId, authorizationChannel: startAccess?.authorizationChannel ?? "api_key", fundingSource: startAccess?.authorizationChannel && startAccess.authorizationChannel !== "api_key" ? "subscription" : source, price, supplierPrice }, record, inputCost, {
+              providerId: profile.providerId, authorizationChannel: startAccess?.authorizationChannel ?? "api_key", fundingSource, price, supplierPrice }, record, inputCost, {
               category,
               estimatedInputTokens,
               estimatedOutputCost,
               requestedMaxTokens: effectiveCap,
             });
-            estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, plan });
+            const reserveTracker = fundingSource === "platform" && price
+              ? createReserveTracker(meter.billing, meter.userId, inputCost)
+              : undefined;
+            estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, plan, reserveTracker });
             } catch (error) {
               if (!recorded) {
                 const reasonCode = error instanceof ModelProviderHttpError
@@ -195,8 +228,13 @@ export class WebsiteMeter {
             const estOutputCost = entry?.price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(record.outputTokenEstimate) }, entry.price.prices)?.microCny ?? 0 : 0;
             const estimatedTotal = (entry?.inputCost ?? 0) + estOutputCost;
             meter.billing.updatePhysical(record, amount, supplierAmount, estimatedTotal);
-            if (record.status === "started" && !record.usageFinal && entry?.price) {
-              meter.billing.reservePhysical(record, estimatedTotal, entry.plan?.allowPersonalOverrun ?? false);
+            if (record.status === "started" && !record.usageFinal && entry?.price && entry.reserveTracker) {
+              const nowMs = Date.now();
+              if (shouldFlushReserve(entry.reserveTracker, estimatedTotal, nowMs)) {
+                meter.billing.reservePhysical(record, estimatedTotal, entry.plan?.allowPersonalOverrun ?? false);
+                entry.reserveTracker.lastReserved = estimatedTotal;
+                entry.reserveTracker.lastCheckAtMs = nowMs;
+              }
             }
           },
         });
@@ -246,6 +284,9 @@ export class WebsiteMeter {
         price,
       });
       const id = plan.id;
+      const inMemoryReserveTracker = source === "platform" && price
+        ? createReserveTracker(meter.billing, meter.userId, inputCost)
+        : undefined;
       const effectiveInMemoryRequest: ModelProviderRequest = plan.clampedMaxTokens !== undefined
         ? applyBudgetClamp(request, plan.clampedMaxTokens)
         : request;
@@ -287,9 +328,15 @@ export class WebsiteMeter {
               ? { ...event, budgetStopped: true }
               : event;
           } else {
-            if (price) {
+            if (price && inMemoryReserveTracker) {
               const outputCost = priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0;
-              meter.billing.reserve(id, inputCost + outputCost, plan.allowPersonalOverrun);
+              const estimatedTotal = inputCost + outputCost;
+              const nowMs = Date.now();
+              if (shouldFlushReserve(inMemoryReserveTracker, estimatedTotal, nowMs)) {
+                meter.billing.reserve(id, estimatedTotal, plan.allowPersonalOverrun);
+                inMemoryReserveTracker.lastReserved = estimatedTotal;
+                inMemoryReserveTracker.lastCheckAtMs = nowMs;
+              }
             }
             yield event;
           }

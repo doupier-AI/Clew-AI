@@ -709,3 +709,147 @@ test("PhysicalAbortError preserves ModelProviderAbortedError vs ModelProviderTim
     db.close();
   }
 });
+
+test("500-chunk streaming answer keeps usage_events constant (<=5/req) with empty payloads, preserves Layer-3 cutoff, and restores reservedCny on crash recovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "clew-usage-amp-"));
+  const auditPath = join(root, "usage-audit.sqlite");
+  try {
+    // Part 1: 500 SSE chunks on a physical instrumented stream must NOT amplify usage_events or usage_events.payload.
+    const { db, billing, meter } = setup(auditPath);
+    let closed = false;
+    try {
+      const transport = instrumentModelFetch(async () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (let i = 0; i < 500; i += 1) {
+              const frame = { choices: [{ delta: { content: "测" }, finish_reason: null }] };
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+            }
+            const doneFrame = {
+              choices: [{ delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 100, completion_tokens: 500 },
+            };
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(doneFrame)}\n\n`));
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      });
+      const provider: ModelProvider = {
+        name: "deepseek",
+        physicalRequestsInstrumented: true,
+        async complete(request) {
+          const res = await transport("https://api.deepseek.com/chat/completions", {
+            method: "POST",
+            body: JSON.stringify({ model: request.model, stream: true }),
+            signal: request.signal,
+          });
+          const reader = res.body!.getReader();
+          while (!(await reader.read()).done) { /* drain */ }
+          return { model: request.model, content: "测".repeat(500), usage: { inputTokens: 100, outputTokens: 500 } };
+        },
+      };
+      await meter.provider(provider, profile).complete({ prompt: "长文测试", model: profile.model, context: { purpose: "direct_chat" } });
+      billing.flushAudit();
+
+      const records = billing.requests() as any[];
+      assert.equal(records.length, 1);
+      assert.equal(records[0].status, "completed");
+
+      const auditDb = new DatabaseSync(auditPath, { readOnly: true });
+      try {
+        const autoVacuum = (auditDb.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum;
+        assert.equal(autoVacuum, 2, "fresh usage-audit.sqlite must enable PRAGMA auto_vacuum = INCREMENTAL (2)");
+        const evStats = auditDb.prepare(
+          "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(payload)), 0) AS payloadBytes FROM usage_events",
+        ).get() as { count: number; payloadBytes: number };
+        assert.ok(evStats.count >= 1 && evStats.count <= 5, `expected constant usage_events <= 5 for 500 chunks, got ${evStats.count}`);
+        assert.equal(evStats.payloadBytes, 0, "usage_events.payload must stay empty to prevent write amplification");
+      } finally {
+        auditDb.close();
+      }
+
+      // Part 2: Mid-flight reserve followed by process crash recovery must backfill latest website_calls.reserved into reservedCny.
+      const crashRecord = {
+        physicalRequestId: "crash-mid-stream-1",
+        requestedModel: profile.model,
+        endpoint: profile.baseUrl,
+        createdAt: new Date().toISOString(),
+        status: "started" as const,
+        outputTokenEstimate: 0,
+      };
+      billing.startPhysical(
+        "alice",
+        { connectionId: profile.id, connectionVersion: 2, providerId: profile.providerId, fundingSource: "platform", authorizationChannel: "api_key" },
+        crashRecord,
+        10_000,
+      );
+      // Multiple streaming reserve increases write only website_calls.reserved (not usage_events).
+      for (let step = 1; step <= 50; step += 1) {
+        billing.reservePhysical(crashRecord, 10_000 + step * 1_000);
+      }
+      assert.equal(billing.view("alice").reservedCny, 0.06);
+      billing.close();
+      closed = true;
+
+      // Simulate restart: new WebsiteBilling constructor transitions started -> unknown and backfills reservedCny = 0.06.
+      const accounts2 = new WebsiteAccounts(db);
+      const restarted = new WebsiteBilling(db, accounts2, { auditPath, instanceId: "test-instance-2" });
+      try {
+        assert.equal(restarted.view("alice").reservedCny, 0.06);
+        const crashAudited = (restarted.requests() as any[]).find((item) => item.physicalRequestId === "crash-mid-stream-1");
+        assert.ok(crashAudited);
+        assert.equal(crashAudited.status, "unknown");
+        assert.equal(crashAudited.reservedCny, 0.06, "crash recovery must backfill latest website_calls.reserved");
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      if (!closed) billing.close();
+      db.close();
+    }
+
+    // Part 3: Strict Layer-3 budget cutoff still aborts a 500-chunk stream accurately when balance runs out mid-stream.
+    const dbCut = new DatabaseSync(":memory:");
+    dbCut.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT); INSERT INTO "user" VALUES (\'bob\',\'bob@example.com\');');
+    const accountsCut = new WebsiteAccounts(dbCut);
+    accountsCut.ensure({ id: "bob", email: "bob@example.com", emailVerified: true });
+    const billingCut = new WebsiteBilling(dbCut, accountsCut, { instanceId: "cutoff-test" });
+    try {
+      // Balance = 0.0025 CNY (2,500 microCny), output price = 8 CNY / 1M (8 microCny / token -> ~312 output tokens max).
+      billingCut.configure({ enabled: true, trialCny: 0.0025, totalBudgetCny: 10, allowOverrunLastTask: false });
+      billingCut.grantInitialTrial("bob");
+      const meterCut = new WebsiteMeter(billingCut, "bob", () => new AbortController().signal, { model: profile.model, prices });
+      let yieldedChunks = 0;
+      const runawayProvider: ModelProvider = {
+        name: "deepseek",
+        async *completeStream() {
+          for (let i = 0; i < 500; i += 1) {
+            yieldedChunks += 1;
+            yield { type: "delta", text: "字字" };
+          }
+          yield { type: "done", model: profile.model, usage: { inputTokens: 10, outputTokens: 1000 } };
+        },
+        async complete() { return { content: "", model: profile.model }; },
+      };
+      await assert.rejects(
+        async () => {
+          for await (const _ of meterCut.provider(runawayProvider, profile).completeStream!({ prompt: "hi", model: profile.model, maxTokens: 4000, context: { purpose: "direct_chat" } })) {
+            // drain until Layer-3 cutoff
+          }
+        },
+        (error: unknown) => error instanceof Error && (error as { code?: string }).code === "budget_stopped",
+      );
+      assert.ok(yieldedChunks < 500, `Layer-3 cutoff must stop stream before 500 chunks (stopped at ${yieldedChunks})`);
+      assert.equal(billingCut.view("bob").availableCny, 0);
+      assert.equal(billingCut.overview().unknown.length, 0);
+    } finally {
+      billingCut.close();
+      dbCut.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -59,6 +59,31 @@ else
 fi
 
 echo ""
+echo "=== Core SQLite Sizes ==="
+if [[ -d "$data_path" ]]; then
+  for db_name in accounts.sqlite usage-audit.sqlite admin-telemetry.sqlite; do
+    db_file="$data_path/$db_name"
+    if [[ -f "$db_file" ]]; then
+      db_size=$(du -h "$db_file" 2>/dev/null | awk '{print $1}' || echo "unknown")
+      wal_info=""
+      if [[ -f "${db_file}-wal" ]]; then
+        wal_size=$(du -h "${db_file}-wal" 2>/dev/null | awk '{print $1}' || echo "unknown")
+        wal_info=" (wal=${wal_size})"
+      fi
+      echo "sqlite_${db_name}: ${db_size}${wal_info}"
+    else
+      echo "sqlite_${db_name}: missing"
+    fi
+  done
+  if [[ -d "$data_path/users" ]]; then
+    users_size=$(du -sh "$data_path/users" 2>/dev/null | awk '{print $1}' || echo "unknown")
+    echo "users_dir_size: ${users_size} ($data_path/users)"
+  fi
+else
+  echo "data_dir: missing ($data_path)"
+fi
+
+echo ""
 echo "=== Backup Status ==="
 if [[ -f "$data_path/backup-status.json" ]]; then
   echo "data/backup-status.json:"

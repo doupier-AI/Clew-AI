@@ -116,6 +116,12 @@ test("diagnose.sh is strictly read-only, summarizes system & backup state, and r
   const dataDir = join(root, "data");
   const backupDir = join(root, "backups");
   await mkdir(dataDir);
+  await mkdir(join(dataDir, "users", "u1"), { recursive: true });
+  await writeFile(join(dataDir, "accounts.sqlite"), "accounts-db-placeholder");
+  await writeFile(join(dataDir, "usage-audit.sqlite"), "usage-audit-db-placeholder");
+  await writeFile(join(dataDir, "usage-audit.sqlite-wal"), "wal-placeholder");
+  await writeFile(join(dataDir, "admin-telemetry.sqlite"), "telemetry-db-placeholder");
+  await writeFile(join(dataDir, "users", "u1", "clew.sqlite"), "user-db-placeholder");
   await mkdir(backupDir);
   await writeFile(join(dataDir, "backup-status.json"), JSON.stringify({ mode: "online", ok: true, databaseCount: 3 }));
   await writeFile(join(backupDir, "last-success.json"), JSON.stringify({ name: "snap-1", mode: "online" }));
@@ -159,6 +165,10 @@ fi
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /OOMKilled=false/);
+  assert.match(result.stdout, /sqlite_accounts\.sqlite:/);
+  assert.match(result.stdout, /sqlite_usage-audit\.sqlite:.*wal=/);
+  assert.match(result.stdout, /sqlite_admin-telemetry\.sqlite:/);
+  assert.match(result.stdout, /users_dir_size:/);
   assert.match(result.stdout, /"databaseCount":3/);
   assert.match(result.stdout, /"name":"snap-1"/);
   assert.match(result.stdout, /backup_dir_size:/);

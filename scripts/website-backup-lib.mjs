@@ -704,3 +704,159 @@ export async function restoreWebsite(backupDir, target, currentPrivacy) {
   await checkDatabases(target);
   return { directory: target, release: metadata.release, durationMs: Date.now() - started };
 }
+
+async function sqliteFileFootprintBytes(dbPath) {
+  let total = 0;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const info = await lstat(`${dbPath}${suffix}`).catch(() => undefined);
+    if (info && info.isFile() && Number.isFinite(info.size)) {
+      total += info.size;
+    }
+  }
+  return total;
+}
+
+/**
+ * 离线安全瘦身 usage-audit.sqlite（仅允许在停服维护窗口执行，自动持有 service lock）：
+ * 1. 保留 usage_requests 全部计费明细（校验行数与 payload 总字节零损失）及每条请求最新的 event_id 幂等去重锚点；
+ * 2. 清理历史流式中间态产生的冗余 usage_events 行并清空锚点冗余 payload；
+ * 3. 在 SQLITE_TMPDIR（默认设为 dataDir，避开容器 871 MB /tmp tmpfs）下启用 auto_vacuum = INCREMENTAL 并执行离线 VACUUM；
+ * 4. 执行 PRAGMA integrity_check 校验完整性。
+ */
+export async function compactUsageAudit(dataDir, options = {}) {
+  const source = resolve(dataDir);
+  const dbPath = join(source, "usage-audit.sqlite");
+  const lock = await acquireServiceLock(source, { instanceId: randomUUID(), pid: process.pid, runtimeVersion: "compact-usage-audit" });
+  const started = Date.now();
+  const prevSqliteTmpDir = process.env.SQLITE_TMPDIR;
+  let changedTmpDir = false;
+  try {
+    const info = await lstat(dbPath).catch(error => {
+      if (error?.code === "ENOENT") throw new Error(`usage-audit.sqlite not found at ${dbPath}`);
+      throw error;
+    });
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error(`Refusing to compact non-regular file or symlink: ${dbPath}`);
+    }
+
+    const beforeBytes = await sqliteFileFootprintBytes(dbPath);
+
+    // Ensure SQLite temporary files land on persistent disk (dataDir) rather than small /tmp tmpfs.
+    if (!process.env.SQLITE_TMPDIR) {
+      process.env.SQLITE_TMPDIR = source;
+      changedTmpDir = true;
+    }
+    const effectiveTmpDir = process.env.SQLITE_TMPDIR;
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      const tables = new Set(
+        db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name),
+      );
+      if (!tables.has("usage_requests") || !tables.has("usage_events")) {
+        throw new Error("Target database does not contain usage_requests and usage_events tables");
+      }
+
+      const reqBefore = db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(payload)), 0) AS payloadBytes, COUNT(DISTINCT event_id) AS distinctEvents FROM usage_requests",
+      ).get();
+      const evBefore = db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(payload)), 0) AS payloadBytes FROM usage_events",
+      ).get();
+
+      const statfsFn = options.statfsImpl ?? statfs;
+      const fsInfo = await statfsFn(source);
+      const blockSize = Number(fsInfo.bsize ?? fsInfo.frsize ?? 4096);
+      const availBlocks = Number(fsInfo.bavail ?? fsInfo.bfree ?? 0);
+      const availableBytes = Number.isFinite(blockSize) && Number.isFinite(availBlocks)
+        ? Math.max(0, Math.floor(blockSize * availBlocks))
+        : 0;
+      const minFreeBytes = parseNonNegativeInt(
+        options.minFreeBytes ?? process.env.CLEW_COMPACT_MIN_FREE_BYTES,
+        64 * 1024 * 1024,
+      );
+      const requiredBytes = Math.max(minFreeBytes, Number(reqBefore.payloadBytes) * 4);
+      if (availableBytes < requiredBytes) {
+        const err = new Error(
+          `Insufficient disk space in ${source} for offline compaction: available ${formatMiB(availableBytes)} < required ${formatMiB(requiredBytes)}`,
+        );
+        err.code = "COMPACT_INSUFFICIENT_SPACE";
+        throw err;
+      }
+
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec(`
+          CREATE TEMP TABLE _clew_keep_usage_events AS
+            SELECT event_id, request_id FROM usage_requests;
+          DELETE FROM usage_events;
+          INSERT OR IGNORE INTO usage_events(event_id, request_id, payload)
+            SELECT event_id, request_id, '' FROM _clew_keep_usage_events;
+          DROP TABLE _clew_keep_usage_events;
+        `);
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw error;
+      }
+
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      db.exec("VACUUM;");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+      const integrityRows = db.prepare("PRAGMA integrity_check").all();
+      const integrityOk = integrityRows.length === 1 && integrityRows[0]?.integrity_check === "ok";
+      if (!integrityOk) {
+        throw new Error(`PRAGMA integrity_check failed after compaction: ${JSON.stringify(integrityRows)}`);
+      }
+
+      const reqAfter = db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(payload)), 0) AS payloadBytes FROM usage_requests",
+      ).get();
+      if (reqAfter.count !== reqBefore.count || reqAfter.payloadBytes !== reqBefore.payloadBytes) {
+        throw new Error(
+          `usage_requests verification mismatch: before=(${reqBefore.count}, ${reqBefore.payloadBytes}) after=(${reqAfter.count}, ${reqAfter.payloadBytes})`,
+        );
+      }
+      const evAfter = db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(payload)), 0) AS payloadBytes FROM usage_events",
+      ).get();
+      if (evAfter.count !== reqBefore.distinctEvents || evAfter.payloadBytes !== 0) {
+        throw new Error(
+          `usage_events anchor verification mismatch: expected (${reqBefore.distinctEvents}, 0), got (${evAfter.count}, ${evAfter.payloadBytes})`,
+        );
+      }
+      const autoVacuum = db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? 0;
+
+      db.close();
+      const afterBytes = await sqliteFileFootprintBytes(dbPath);
+      return {
+        path: dbPath,
+        beforeBytes,
+        afterBytes,
+        reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+        usageRequestsBefore: Number(reqBefore.count),
+        usageRequestsAfter: Number(reqAfter.count),
+        usageEventsBefore: Number(evBefore.count),
+        usageEventsAfter: Number(evAfter.count),
+        usageEventsPayloadBytesBefore: Number(evBefore.payloadBytes),
+        usageEventsPayloadBytesAfter: Number(evAfter.payloadBytes),
+        autoVacuum: Number(autoVacuum),
+        integrityCheck: "ok",
+        sqliteTmpDir: effectiveTmpDir,
+        durationMs: Math.max(0, Date.now() - started),
+      };
+    } catch (error) {
+      try { db.close(); } catch { /* ignore */ }
+      throw error;
+    }
+  } finally {
+    if (changedTmpDir) {
+      if (prevSqliteTmpDir === undefined) delete process.env.SQLITE_TMPDIR;
+      else process.env.SQLITE_TMPDIR = prevSqliteTmpDir;
+    }
+    await lock.release();
+  }
+}

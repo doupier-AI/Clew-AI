@@ -485,7 +485,9 @@ export class UsageAudit {
   constructor(path: string) {
     const file = resolve(path); mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    // PRAGMA auto_vacuum = INCREMENTAL 必须在首次建表前设置才能在新库生效（遵守 L3-a，严禁在线清理阻塞锁库）。
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-2000; PRAGMA mmap_size=0;
       CREATE TABLE IF NOT EXISTS usage_events(event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS usage_requests(request_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, instance_id TEXT NOT NULL, environment TEXT NOT NULL, user_id TEXT NOT NULL, task_id TEXT, model TEXT NOT NULL, test_run_id TEXT, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS usage_task ON usage_requests(task_id,model);
@@ -553,7 +555,8 @@ export class UsageAudit {
     const idx = extractIndexedUsageColumns(data);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const inserted = this.db.prepare("INSERT OR IGNORE INTO usage_events VALUES (?,?,?)").run(event.id, event.request_id, event.payload);
+      // usage_events 仅作 event_id 幂等去重锚点，不再冗余复制整份 JSON payload（空串兼容既有 NOT NULL 列）。
+      const inserted = this.db.prepare("INSERT OR IGNORE INTO usage_events(event_id, request_id, payload) VALUES (?,?,?)").run(event.id, event.request_id, "");
       if (inserted.changes) this.db.prepare(`
         INSERT INTO usage_requests(
           request_id, event_id, instance_id, environment, user_id, task_id, model, test_run_id, payload,
