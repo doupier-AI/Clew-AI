@@ -302,7 +302,9 @@ export function WebsiteConversationsAdmin() {
           <tbody>
             {items.length === 0 ? (
               <tr>
-                <td colSpan={7}>{loading ? "正在加载问答审计记录…" : "暂无符合条件的问答记录。"}</td>
+                <td colSpan={7}>
+                  {loading ? "正在加载问答审计记录…" : "暂无符合条件的问答记录（仅收录审计功能上线后的新建问答，历史对话保留在用户独立库中）。"}
+                </td>
               </tr>
             ) : (
               items.map((item) => {

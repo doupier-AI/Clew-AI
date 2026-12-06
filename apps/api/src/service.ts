@@ -318,6 +318,7 @@ export class CaptureService {
       provider: this.options.researchProvider ?? this.researchProviderFor(this.modelGateway),
       nodeContext: this.nodeContext,
       isPlatformConnection: (connectionId) => this.store.getProviderProfile(connectionId)?.managedBy === "platform",
+      isModelIntentCurrent: (model) => this.isFrozenModelIntentCurrent(model),
       autoRunTasks: !this.options.deferBackgroundRecovery && this.options.autoRunResearchTasks !== false,
       autoRunSubmittedTasks: (this.options.autoRunSubmittedResearchTasks ?? this.options.autoRunResearchTasks) !== false,
       permanentlyDelete: (sessionId) => this.researchImports.permanentlyDeleteSession(sessionId),
@@ -1682,6 +1683,19 @@ export class CaptureService {
       apiMode: definition.apiMode,
       baseUrlFingerprint: fingerprintBaseUrl(profile.baseUrl),
     };
+  }
+
+  /** 冻结模型路由是否仍与已保存连接一致（与 gatewayForExecutionIntent 的版本校验同口径，但不解析网关）。 */
+  private isFrozenModelIntentCurrent(intent: ResearchExecutionIntent["model"]): boolean {
+    if (intent.configurationSource === "injected_provider" || !intent.providerProfileId) return true;
+    const stored = this.store.getProviderProfile(intent.providerProfileId);
+    return Boolean(
+      stored?.enabled
+      && stored.credentialConfigured
+      && stored.providerId === intent.provider
+      && stored.configurationVersion === intent.configurationVersion
+      && (!intent.baseUrlFingerprint || fingerprintBaseUrl(stored.baseUrl) === intent.baseUrlFingerprint),
+    );
   }
 
   /** Resolve only the frozen route. A changed/deleted route is an explicit task failure. */

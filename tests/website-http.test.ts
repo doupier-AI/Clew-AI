@@ -18,7 +18,8 @@ import {
   resolveClientIp,
   websiteConfig,
 } from "../apps/api/dist/website/config.js";
-import { money } from "../apps/api/dist/website/billing.js";
+import { WebsiteBilling, money } from "../apps/api/dist/website/billing.js";
+import { UsageAudit } from "../apps/api/dist/website/usage-audit.js";
 import { solveTrialPow, type TrialChallengeResponse } from "../apps/api/dist/website/anti-abuse.js";
 import { listenOnFetchSafePort } from "./test-http-server.js";
 import { researchBodyVersionId } from "@clew/capture-contracts";
@@ -2365,4 +2366,145 @@ test("manual admin quota adjustment (audited, idempotent & charged-floor guarded
   const bonusGuest2 = await h.guest();
   await h.bind(bonusGuest2.cookie, bonusEmail);
   assert.equal(h.billing.view(bonusGuest2.user.id).grantedCny, 0, "re-binding the same email after deletion must never re-grant bonus");
+});
+
+test("failed platform task retries cleanly after platform API key rotation, admin connection test works, usage testOnly filters server-side, and users list exposes short device/fingerprint tags", async t => {
+  const seenKeys: string[] = [];
+  let failUpstream = true;
+  const fakeRotatedKey = ["synthetic", "rotated", "platform", "key"].join("-");
+  const h = await websiteHarness({
+    physicalProvider: profile => ({
+      name: profile.providerId,
+      defaultModel: profile.model,
+      async complete(request) {
+        seenKeys.push(`${profile.id}:${request.model}`);
+        if (failUpstream) throw new Error("upstream 401 unauthorized with Bearer secret-leak-token-999");
+        return { content: "ok", model: request.model, usage: { inputTokens: 8, outputTokens: 4 } };
+      },
+      async *completeStream(request) {
+        seenKeys.push(`${profile.id}:${request.model}`);
+        if (failUpstream) throw new Error("upstream 401 unauthorized");
+        yield { type: "delta", text: "旋转平台 Key 后重新生成成功" };
+        yield { type: "done", model: request.model, finishReason: "stop", usage: { inputTokens: 10, outputTokens: 12 } };
+      },
+    }),
+  }, config => {
+    config.platform = { apiKey: "synthetic-initial-platform-key", model: "deepseek-flash", prices: { input: 2, cachedInput: 0.04, output: 8, search: 0.005 } };
+  });
+  t.after(() => h.dispose());
+
+  h.billing.configure({ enabled: true, trialCny: 2.5, totalBudgetCny: 100 });
+  const admin = await h.login("admin@example.com");
+  const guest = await h.guest();
+
+  // 1) Admin accounts list exposes irreversible 6-char deviceTag and fingerprintTag
+  const usersRes = await h.request("/v1/admin/accounts?limit=20", admin.cookie);
+  assert.equal(usersRes.status, 200);
+  const usersBody = await usersRes.json() as { accounts: Array<{ userId: string; deviceTag?: string | null; fingerprintTag?: string | null }> };
+  const guestRow = usersBody.accounts.find(a => a.userId === guest.user.id);
+  assert.ok(guestRow);
+  assert.match(guestRow.deviceTag ?? "", /^[0-9a-f]{6}$/);
+  assert.match(guestRow.fingerprintTag ?? "", /^[0-9a-f]{6}$/);
+
+  // 2) Platform connection test endpoint enforces 403 for non-admin, sanitizes failure error, and succeeds once key works
+  const forbiddenTest = await h.request("/v1/admin/model-connections/test", guest.cookie, "POST", {
+    id: "website-platform",
+    providerId: "deepseek",
+    model: "deepseek-flash",
+  });
+  assert.equal(forbiddenTest.status, 403);
+
+  const failedConnTest = await h.request("/v1/admin/model-connections/test", admin.cookie, "POST", {
+    id: "website-platform",
+    providerId: "deepseek",
+    model: "deepseek-flash",
+  });
+  assert.equal(failedConnTest.status, 200);
+  const failedConnBody = await failedConnTest.json() as { ok: boolean; error?: string };
+  assert.equal(failedConnBody.ok, false);
+  assert.equal(failedConnBody.error?.includes("secret-leak-token-999"), false, "admin connection test must sanitize upstream secrets");
+
+  // 3) User sends a turn with initial (broken) platform key -> fails
+  const runtime = await h.runtimes.get(guest.user.id);
+  const firstTurnRes = await h.request("/v1/research-sessions/first-turn", guest.cookie, "POST", {
+    content: "平台 Key 过期时提问",
+    webSearchMode: "off",
+  }, { "Idempotency-Key": randomUUID() });
+  assert.equal(firstTurnRes.status, 201, await firstTurnRes.clone().text());
+  const firstTurn = await firstTurnRes.json() as { session: { id: string }; task: { id: string; executionIntent?: { frozenAt: string; model: { configurationVersion: number } } } };
+  const initialVersion = firstTurn.task.executionIntent!.model.configurationVersion;
+  const originalFrozenAt = firstTurn.task.executionIntent!.frozenAt;
+
+  await runtime.service.research.processTask(firstTurn.task.id);
+  assert.equal(runtime.store.getResearchTask(firstTurn.task.id)?.status, "failed");
+
+  // 4) Admin rotates platform API key via /v1/admin/model-connections and tests connection
+  failUpstream = false;
+  const okConnTest = await h.request("/v1/admin/model-connections/test", admin.cookie, "POST", {
+    id: "website-platform",
+    providerId: "deepseek",
+    model: "deepseek-flash",
+    apiKey: fakeRotatedKey,
+  });
+  assert.equal(okConnTest.status, 200);
+  const okConnBody = await okConnTest.json() as { ok: boolean; model?: string };
+  assert.equal(okConnBody.ok, true);
+  assert.equal(okConnBody.model, "deepseek-flash");
+
+  const saveConnRes = await h.request("/v1/admin/model-connections", admin.cookie, "POST", {
+    id: "website-platform",
+    providerId: "deepseek",
+    displayName: "平台免费体验",
+    baseUrl: "https://api.deepseek.com",
+    enabled: true,
+    defaultModel: "deepseek-flash",
+    models: [{ modelId: "deepseek-flash", prices: { input: 2, cachedInput: 0.04, output: 8, search: 0.005, currency: "CNY" } }],
+    apiKey: fakeRotatedKey,
+  });
+  assert.equal(saveConnRes.status, 200, await saveConnRes.clone().text());
+
+  // 5) Retrying the previously failed turn refreshes stale configurationVersion onto the rotated platform connection & succeeds!
+  const retryRes = await h.request(`/v1/research-tasks/${firstTurn.task.id}/retry`, guest.cookie, "POST", {});
+  assert.equal(retryRes.status, 202, await retryRes.clone().text());
+  const retriedTask = await retryRes.json() as { executionIntent?: { frozenAt: string; model: { connectionId?: string; configurationVersion: number } } };
+  assert.equal(retriedTask.executionIntent?.model.connectionId, "website-platform");
+  assert.ok((retriedTask.executionIntent?.model.configurationVersion ?? 0) > initialVersion);
+  assert.equal(retriedTask.executionIntent?.frozenAt, originalFrozenAt, "retry refresh preserves original frozenAt");
+
+  await runtime.service.research.processTask(firstTurn.task.id);
+  const finalTask = runtime.store.getResearchTask(firstTurn.task.id)!;
+  assert.equal(finalTask.status, "completed", JSON.stringify(finalTask.error));
+  assert.equal(runtime.store.getResearchMessage(finalTask.outputMessageId)?.content, "旋转平台 Key 后重新生成成功");
+
+  // 6) Server-side usage filter testOnly=1 returns only rows with test_run_id IS NOT NULL
+  const probeAudit = new UsageAudit(join(h.root, "usage-audit.sqlite"));
+  try {
+    const reqId = randomUUID();
+    probeAudit.collect({
+      id: `evt-${reqId}`,
+      request_id: reqId,
+      payload: JSON.stringify({
+        physicalRequestId: reqId,
+        instanceId: "probe-instance",
+        environment: "development",
+        userId: admin.user.id,
+        requestedModel: "deepseek-flash",
+        purpose: "direct_chat",
+        fundingSource: "platform",
+        status: "completed",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        completedAt: "2026-12-01T00:00:01.000Z",
+        testRunId: "probe-batch-42",
+        revision: 1,
+      }),
+    });
+  } finally {
+    probeAudit.close();
+  }
+  const testOnlyRes = await h.request("/v1/admin/usage?testOnly=1&limit=20", admin.cookie);
+  assert.equal(testOnlyRes.status, 200);
+  const testOnlyBody = await testOnlyRes.json() as { requests: Array<{ testRunId?: string }>; total: number };
+  assert.equal(testOnlyBody.total, 1);
+  assert.equal(testOnlyBody.requests.length, 1);
+  assert.equal(testOnlyBody.requests[0]!.testRunId, "probe-batch-42");
 });

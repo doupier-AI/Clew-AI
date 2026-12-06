@@ -16,6 +16,10 @@ export interface WebsiteAccountListItem extends WebsiteAccount {
   accountType: "guest" | "email";
   hasPersonalProvider: boolean;
   trialGrantDecision?: TrialGrantDecision | null;
+  /** 设备信任码 HMAC 前 6 位（不可逆）：管理员用于比对是否同一浏览器存储。 */
+  deviceTag?: string | null;
+  /** 浏览器指纹 HMAC 前 6 位（不可逆）：管理员用于比对是否同一设备/浏览器。 */
+  fingerprintTag?: string | null;
   wallet?: {
     grantedCny: number;
     spentCny: number;
@@ -166,7 +170,9 @@ export class WebsiteAccounts {
         COALESCE(w.charged, 0) AS chargedMicro,
         COALESCE(c.hold_micro, 0) AS holdMicro,
         COALESCE(c.unknown_count, 0) AS unknownCount,
-        tg.decision AS trialGrantDecision
+        tg.decision AS trialGrantDecision,
+        substr(tg.device_nonce_hmac, 1, 6) AS deviceTag,
+        substr(tg.fingerprint_hmac, 1, 6) AS fingerprintTag
       FROM website_accounts a
       JOIN "user" u ON u.id = a.user_id
       LEFT JOIN website_wallets w ON w.user_id = a.user_id
@@ -191,6 +197,8 @@ export class WebsiteAccounts {
       holdMicro: number;
       unknownCount: number;
       trialGrantDecision: TrialGrantDecision | null;
+      deviceTag: string | null;
+      fingerprintTag: string | null;
     }>;
 
     const hasMore = rows.length > limit;
@@ -210,6 +218,8 @@ export class WebsiteAccounts {
       accountType: row.accountType,
       hasPersonalProvider: row.hasPersonalProvider === 1,
       trialGrantDecision: row.trialGrantDecision ?? null,
+      deviceTag: row.deviceTag ?? null,
+      fingerprintTag: row.fingerprintTag ?? null,
       wallet: {
         grantedCny: row.grantedMicro / 1_000_000,
         spentCny: row.chargedMicro / 1_000_000,

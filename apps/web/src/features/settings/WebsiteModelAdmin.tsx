@@ -59,6 +59,8 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
   const [error, setError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Connection | null>(null);
   const [appliedCatalogMeta, setAppliedCatalogMeta] = useState<Record<number, OfficialPriceEntry>>({});
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function refresh() {
     setConnections(await websiteApi<Connection[]>("/v1/admin/model-connections"));
@@ -78,7 +80,28 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
     setMessage("");
     setError("");
     setAppliedCatalogMeta({});
+    setTestResult(null);
   };
+
+  async function testConnection(target: Connection) {
+    const model = target.defaultModel || target.models.find((item) => item.modelId.trim())?.modelId.trim() || "";
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await websiteApi<{ ok: true; model: string; durationMs?: number } | { ok: false; error: string }>(
+        "/v1/admin/model-connections/test",
+        "POST",
+        { id: target.id, providerId: target.providerId, baseUrl: target.baseUrl, model, apiKey: key || undefined },
+      );
+      setTestResult(result.ok
+        ? { ok: true, text: `连接正常 · ${result.model}${result.durationMs !== undefined ? ` · ${result.durationMs}ms` : ""}` }
+        : { ok: false, text: `连接失败：${result.error}` });
+    } catch (cause) {
+      setTestResult({ ok: false, text: cause instanceof Error ? cause.message : "连接测试失败。" });
+    } finally {
+      setTesting(false);
+    }
+  }
 
   function updatePrice(index: number, name: string, value: unknown) {
     setDraft((current) =>
@@ -297,6 +320,11 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
               </div>
             </div>
           </div>
+          {draft.id === "website-platform" ? (
+            <p className="settings-note">
+              环境变量 CLEW_PLATFORM_API_KEY 只在首次启动时导入一次；之后以这里保存的 Key 为准，单独修改 .env 不会生效。更换 Key 后可先点「测试连接」验证再保存。
+            </p>
+          ) : null}
 
           {draft.models.map((model, index) => {
             const providerCatalog = priceCatalog.filter((entry) => entry.providerId === draft.providerId);
@@ -523,7 +551,20 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
           </div>
 
           <div className="settings-foot">
+            {testResult ? (
+              <StatusBadge tone={testResult.ok ? "success" : "danger"} dot>
+                <span role="status">{testResult.text}</span>
+              </StatusBadge>
+            ) : null}
             <div className="settings-foot__actions">
+              <button
+                type="button"
+                className="clew-ui-btn clew-ui-btn--secondary"
+                disabled={busy || testing}
+                onClick={() => void testConnection(draft)}
+              >
+                {testing ? "测试中…" : "测试连接"}
+              </button>
               <button
                 type="button"
                 className="clew-ui-btn clew-ui-btn--ghost"
@@ -531,6 +572,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                 onClick={() => {
                   setDraft(undefined);
                   setKey("");
+                  setTestResult(null);
                 }}
               >
                 取消

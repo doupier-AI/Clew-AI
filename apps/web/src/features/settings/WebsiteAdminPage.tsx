@@ -252,6 +252,8 @@ interface AdminUserRow {
   accountType?: "guest" | "email";
   hasPersonalProvider?: boolean;
   trialGrantDecision?: string | null;
+  deviceTag?: string | null;
+  fingerprintTag?: string | null;
   wallet?: {
     grantedCny: number;
     spentCny: number;
@@ -1469,6 +1471,15 @@ export function WebsiteAdminPage() {
                               </div>
                             ) : null;
                           })()}
+                          {user.deviceTag || user.fingerprintTag ? (
+                            <div
+                              className="settings-note"
+                              style={{ marginTop: "4px", fontFamily: "var(--font-mono)" }}
+                              title="不可逆 HMAC 前 6 位。设备码相同 = 同一浏览器存储；指纹相同 = 同一设备/浏览器（无痕窗口会换设备码但指纹不变）。"
+                            >
+                              设备 {user.deviceTag ?? "—"} · 指纹 {user.fingerprintTag ?? "—"}
+                            </div>
+                          ) : null}
                         </td>
                         <td>
                           <div>{user.role === "admin" ? "管理员" : "普通用户"}</div>

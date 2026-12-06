@@ -15,6 +15,7 @@ vi.mock("../auth/website-session", () => ({
 
 import { WebsiteAnalyticsAdmin } from "./WebsiteAnalyticsAdmin";
 import { WebsiteConversationsAdmin } from "./WebsiteConversationsAdmin";
+import { WebsiteUsageAdmin } from "./WebsiteUsageAdmin";
 
 afterEach(() => {
   cleanup();
@@ -163,5 +164,21 @@ describe("管理台「运营分析」与「问答审计」组件", () => {
       "/v1/admin/diagnostics/export?userId=user-1234567890&taskId=task-1&generationAttempt=2",
     );
     expect(writeText.mock.calls[0]![0]).toContain('"schemaVersion": 1');
+  });
+
+  it("WebsiteUsageAdmin 将调用用途渲染为下拉项，且切换「仅测试调用」走服务端 testOnly=1 筛选", async () => {
+    mockWebsiteApi.mockResolvedValue({ requests: [], total: 0, nextCursor: null, hasMore: false });
+    render(<WebsiteUsageAdmin />);
+
+    await waitFor(() => {
+      expect(mockWebsiteApi).toHaveBeenCalledWith("/v1/admin/usage?limit=100");
+    });
+    expect(screen.getByRole("combobox", { name: "调用用途" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("radio", { name: "仅测试调用" }));
+    await waitFor(() => {
+      expect(mockWebsiteApi).toHaveBeenCalledWith("/v1/admin/usage?testOnly=1&limit=100");
+    });
+    expect(screen.getByText(/测试调用仅由带「测试批次号」运行的真实模型验收探针脚本产生/)).toBeTruthy();
   });
 });

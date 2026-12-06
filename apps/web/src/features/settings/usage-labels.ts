@@ -24,7 +24,10 @@ export const CALL_PURPOSE_LABELS: Record<KnownCallPurpose, string> = {
   learning_memory_selection: "记忆检索",
   query_reformulation: "检索改写",
   external_search: "外部检索",
+  "deepseek-search": "网页搜索",
+  "deepseek-fetch": "网页抓取",
   document_parsing: "文档解析",
+  import_chapter_parsing: "导入章节解析",
   connection_test: "连通测试",
 };
 

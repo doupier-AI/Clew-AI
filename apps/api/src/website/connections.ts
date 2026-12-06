@@ -24,7 +24,11 @@ export class WebsiteConnections {
   private readonly codec;
   constructor(private readonly db: DatabaseSync, secrets: WebsiteSecrets, legacy: WebsiteConfig["platform"]) {
     this.codec = secrets.credentials("platform");
-    if (legacy && !this.stored("website-platform")) {
+    const existingPlatform = legacy ? this.stored("website-platform") : undefined;
+    if (legacy && existingPlatform && this.codec.open(existingPlatform.encryptedKey, "provider:website-platform") !== legacy.apiKey) {
+      console.warn("[clew] CLEW_PLATFORM_API_KEY 与已保存的「平台免费体验」连接 Key 不一致：环境变量只在首次启动时导入一次，当前仍使用已保存的 Key。请在管理台「平台模型与定价」中更新。");
+    }
+    if (legacy && !existingPlatform) {
       const connection: StoredConnection = { id: "website-platform", providerId: "deepseek", displayName: "平台免费体验",
         baseUrl: "https://api.deepseek.com", enabled: true, defaultModel: legacy.model, models: [{ modelId: legacy.model, prices: legacy.prices }],
         credentialConfigured: true, revision: createHash("sha256").update(JSON.stringify(legacy)).digest("hex"), createdAt: new Date().toISOString(),
@@ -44,6 +48,11 @@ export class WebsiteConnections {
   key(id: string): string | undefined {
     const record = this.stored(id);
     return record?.enabled ? this.codec.open(record.encryptedKey, `provider:${id}`) : undefined;
+  }
+  /** 管理员连通测试专用：无论是否开放都读取已保存的平台 Key，绝不下发给前端。 */
+  storedKey(id: string): string | undefined {
+    const record = this.stored(id);
+    return record ? this.codec.open(record.encryptedKey, `provider:${id}`) : undefined;
   }
   prices(id: string, model: string): WebsitePrices | undefined { return this.get(id)?.models.find(item => item.modelId === model)?.prices; }
   async save(input: Omit<PlatformConnection, "revision" | "createdAt" | "credentialConfigured" | "id"> & { id?: string; apiKey?: string }): Promise<PlatformConnection> {

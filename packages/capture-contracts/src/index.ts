@@ -1452,7 +1452,10 @@ export const KNOWN_CALL_PURPOSES = [
   "learning_memory_selection",
   "query_reformulation",
   "external_search",
+  "deepseek-search",
+  "deepseek-fetch",
   "document_parsing",
+  "import_chapter_parsing",
   "connection_test",
 ] as const;
 

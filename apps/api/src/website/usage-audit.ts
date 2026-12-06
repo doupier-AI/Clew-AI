@@ -13,6 +13,8 @@ export interface UsageAuditFilters {
   status?: string;
   purpose?: string;
   fundingSource?: string;
+  /** "1" 时仅返回带测试批次的调用（真实模型验收探针等，不扣用户额度）。 */
+  testOnly?: string;
 }
 
 export interface IndexedUsageColumns {
@@ -164,6 +166,7 @@ export function buildUsageWhereClause(filters: UsageAuditFilters): { whereSql: s
       params.push(val);
     }
   }
+  if (filters.testOnly === "1") clauses.push("test_run_id IS NOT NULL");
   if (filters.from) {
     const normalizedFrom = /^\d{4}-\d{2}-\d{2}$/.test(filters.from) ? `${filters.from}T00:00:00.000Z` : filters.from;
     clauses.push("created_at >= ?");

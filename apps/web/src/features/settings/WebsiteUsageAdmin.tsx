@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { KNOWN_CALL_PURPOSES } from "@clew/capture-contracts";
 import { websiteApi } from "../auth/website-session";
 import { SegmentedControl, Select, StatusBadge } from "../../components/ui";
-import { formatCallPurpose, getCallStatusMeta } from "./usage-labels";
+import { CALL_PURPOSE_LABELS, formatCallPurpose, getCallStatusMeta } from "./usage-labels";
 
 export interface UnknownBillingCall {
   id: string;
@@ -75,8 +76,12 @@ const FILTER_FIELDS = {
   userId: "账号 ID",
   model: "模型 ID",
   taskId: "任务 ID",
-  testRunId: "测试批次",
 } as const;
+
+const PURPOSE_FILTER_OPTIONS = [
+  { value: "", label: "全部用途" },
+  ...KNOWN_CALL_PURPOSES.map((purpose) => ({ value: purpose, label: CALL_PURPOSE_LABELS[purpose] })),
+];
 
 const STATUS_FILTER_OPTIONS = [
   { value: "", label: "全部状态" },
@@ -205,7 +210,10 @@ export function WebsiteUsageAdmin({
     if (options.append) setLoadingMore(true);
     try {
       const activeFilters = options.filtersOverride ?? filters;
-      const query = new URLSearchParams(Object.entries(activeFilters).filter(([, value]) => value));
+      const query = new URLSearchParams(
+        Object.entries(activeFilters).filter(([key, value]) => value && (key !== "testRunId" || viewMode === "test")),
+      );
+      if (viewMode === "test") query.set("testOnly", "1");
       query.set("limit", "100");
       if (options.cursor) query.set("cursor", options.cursor);
       const page = await websiteApi<{
@@ -281,13 +289,13 @@ export function WebsiteUsageAdmin({
     void refresh({ filtersOverride: next });
   }
 
+  const testMode = viewMode === "test";
   useEffect(() => {
     void refresh();
-  }, []);
+  }, [testMode]);
 
   const displayedRows = useMemo(() => {
     if (viewMode === "pending") return rows.filter((row) => row.status === "unknown");
-    if (viewMode === "test") return rows.filter((row) => Boolean(row.testRunId));
     return rows;
   }, [rows, viewMode]);
 
@@ -463,6 +471,11 @@ export function WebsiteUsageAdmin({
         ) : null}
 
         {/* 筛选栏 */}
+        {testMode ? (
+          <p className="settings-note">
+            测试调用仅由带「测试批次号」运行的真实模型验收探针脚本产生，不扣用户额度、不计入成本看板；日常对话与管理台操作不会出现在此视图。
+          </p>
+        ) : null}
         <form
           className="admin-form-grid"
           onSubmit={(event) => {
@@ -480,6 +493,16 @@ export function WebsiteUsageAdmin({
               />
             </label>
           ))}
+          {testMode ? (
+            <label className="admin-field">
+              <span className="admin-field__label">测试批次</span>
+              <input
+                className="settings-input settings-input--mono"
+                value={filters.testRunId ?? ""}
+                onChange={(event) => setFilters({ ...filters, testRunId: event.target.value })}
+              />
+            </label>
+          ) : null}
           <label className="admin-field">
             <span className="admin-field__label">起始日期</span>
             <input
@@ -507,15 +530,15 @@ export function WebsiteUsageAdmin({
               onChange={(next) => setFilters({ ...filters, status: next })}
             />
           </div>
-          <label className="admin-field">
-            <span className="admin-field__label">调用用途 (purpose)</span>
-            <input
-              className="settings-input settings-input--mono"
-              placeholder="如 research_chat"
+          <div className="admin-field">
+            <span className="admin-field__label">调用用途</span>
+            <Select
+              ariaLabel="调用用途"
               value={filters.purpose ?? ""}
-              onChange={(event) => setFilters({ ...filters, purpose: event.target.value })}
+              options={PURPOSE_FILTER_OPTIONS}
+              onChange={(next) => setFilters({ ...filters, purpose: next })}
             />
-          </label>
+          </div>
           <div className="admin-field">
             <span className="admin-field__label">资金来源</span>
             <Select

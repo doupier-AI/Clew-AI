@@ -29,7 +29,7 @@ import { createStaticWebHandler, parseOnboardingMediaBaseUrl } from "../static-w
 import type { ResearchGenerationProvider } from "../research.js";
 import { WebsiteBilling, money, type WebsiteBillingConfig } from "./billing.js";
 import type { ModelProvider } from "@clew/model-gateway";
-import { DEFAULT_PROVIDER_REGISTRY, resolveThinkingCapability, CodexProtocolError } from "@clew/model-gateway";
+import { DEFAULT_PROVIDER_REGISTRY, resolveThinkingCapability, CodexProtocolError, sanitizeSensitiveText } from "@clew/model-gateway";
 import type { ProviderProfile } from "@clew/capture-contracts";
 import { WebsiteDeletions } from "./deletions.js";
 import { waitForIdle } from "../drain.js";
@@ -531,6 +531,28 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           });
           return;
         }
+        if (url.pathname === "/v1/admin/model-connections/test" && request.method === "POST") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const body = await readBody(request);
+          const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
+          const model = typeof body.model === "string" ? body.model.trim() : "";
+          const connectionId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : undefined;
+          if (!providerId || !model) throw new WebsiteError(400, "invalid_request", "请选择供应商并填写模型 ID 后再测试。");
+          let definition;
+          try { definition = DEFAULT_PROVIDER_REGISTRY.get(providerId); }
+          catch { throw new WebsiteError(400, "invalid_request", "请选择已支持的供应商类型。"); }
+          if (definition.authMode === "chatgpt_oauth") throw new WebsiteError(400, "invalid_request", "订阅授权属于个人账号，不能作为平台通道测试。");
+          const existing = connectionId ? connections.get(connectionId) : undefined;
+          if (connectionId && !existing) throw new WebsiteError(404, "not_found", "平台连接不存在。");
+          if (existing && existing.providerId !== providerId) throw new WebsiteError(400, "invalid_request", "已有连接不能更换供应商类型。");
+          const typedKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+          const apiKey = typedKey || (connectionId ? connections.storedKey(connectionId) : undefined);
+          if (!apiKey) throw new WebsiteError(400, "invalid_key", "请填写平台 API Key 后再测试。");
+          const baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : existing?.baseUrl;
+          const runtime = await runtimes.get(account.userId);
+          const result = await runtime.manage(() => runtime.service.testProviderProfileInput({ providerId, model, apiKey, ...(baseUrl ? { baseUrl } : {}) }));
+          return json(response, 200, result.ok ? result : { ok: false, error: sanitizeSensitiveText(result.error) });
+        }
         if (url.pathname === "/v1/admin/model-connections") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           if (request.method === "GET") return json(response, 200, connections.list());
@@ -555,7 +577,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         }
         if (url.pathname === "/v1/admin/usage" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          const filterKeys = ["instanceId", "userId", "taskId", "model", "testRunId", "from", "to", "status", "purpose", "fundingSource"] as const;
+          const filterKeys = ["instanceId", "userId", "taskId", "model", "testRunId", "from", "to", "status", "purpose", "fundingSource", "testOnly"] as const;
           const filters = Object.fromEntries(
             filterKeys.flatMap((key) => {
               const val = url.searchParams.get(key)?.trim();

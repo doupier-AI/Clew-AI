@@ -147,6 +147,8 @@ export interface ResearchServiceOptions {
   provider?: ResearchGenerationProvider;
   /** 判断指定连接 ID 是否属于网站平台托管额度连接（managedBy === "platform"）。 */
   isPlatformConnection?: (connectionId: string) => boolean;
+  /** 冻结的模型路由当前是否仍可执行（连接存在、已启用且配置版本未变）；未提供时视为可执行。 */
+  isModelIntentCurrent?: (model: ResearchExecutionIntent["model"]) => boolean;
   autoRunTasks?: boolean;
   autoRunSubmittedTasks?: boolean;
   /** 任务入队（提交成功、持久化完成）后的非阻塞附加动作（例如会话自动标题，与生成并行）。 */
@@ -847,9 +849,12 @@ export class ResearchSessionService {
     const reroutedIntent = current.error?.code === "quota_exhausted"
       ? await this.resolveQuotaRecoveryRetryIntent(current)
       : undefined;
-    const intent = reroutedIntent ?? current.executionIntent ?? await this.resolveLegacyRetryIntent(current);
+    const refreshedIntent = !reroutedIntent && current.executionIntent
+      ? await this.refreshStaleFrozenModelIntent(current, current.executionIntent)
+      : undefined;
+    const intent = reroutedIntent ?? refreshedIntent ?? current.executionIntent ?? await this.resolveLegacyRetryIntent(current);
     const task = await this.store.retryResearchTask(current, intent.model.provider, intent.model.model, DIRECT_CHAT_PROMPT_VERSION);
-    if (reroutedIntent || !current.executionIntent) await this.store.saveResearchTaskExecutionIntent(task.id, intent);
+    if (reroutedIntent || refreshedIntent || !current.executionIntent) await this.store.saveResearchTaskExecutionIntent(task.id, intent);
     if ((this.options.autoRunSubmittedTasks ?? this.options.autoRunTasks) !== false) this.scheduleTask(task.id);
     return this.getTask(task.id);
   }
@@ -951,6 +956,38 @@ export class ResearchSessionService {
       omitVisualization: true,
     });
     return this.mergeFrozenIntentFieldsOnRecovery(resolved, task.executionIntent);
+  }
+
+  /**
+   * 失败重试默认沿用冻结路线；但若冻结的模型连接已轮换凭据/更新配置（configurationVersion 递增），
+   * 旧版本已永久失效，继续沿用只会立即报 model_route_unavailable。
+   * 此时就地刷新到同一连接、同一模型的最新版本；仅当该连接已被移除或停用且非订阅授权切换时才回退节点当前选择，
+   * 并严格保留原冻结时刻、个性化与可视化等快照字段。
+   */
+  private async refreshStaleFrozenModelIntent(
+    task: ResearchTaskRecord,
+    frozen: ResearchExecutionIntent,
+  ): Promise<ResearchExecutionIntent | undefined> {
+    if (frozen.taskMode !== "chat" || !this.options.isModelIntentCurrent || this.options.isModelIntentCurrent(frozen.model)) {
+      return undefined;
+    }
+    if (frozen.model.provider === "openai-chatgpt-plan" || frozen.model.provider === "openai-codex-subscription") {
+      return undefined;
+    }
+    const connectionId = frozen.model.connectionId ?? frozen.model.providerProfileId;
+    const sameRoute: ComposerPreferences = {
+      webSearchMode: frozen.webSearch.mode,
+      thinkingEnabled: frozen.thinking.applied,
+      ...(frozen.thinking.control ? { thinking: frozen.thinking.control.value } : {}),
+      ...(connectionId ? { modelSelection: { connectionId, modelId: frozen.model.model } } : {}),
+    };
+    let resolved: ResearchExecutionIntent;
+    try {
+      resolved = await this.resolveDirectChatIntentWithThinkingFallback(sameRoute, { omitPersonalization: true, omitVisualization: true });
+    } catch {
+      resolved = await this.resolveExecutionIntentForNewAttempt(task);
+    }
+    return this.mergeFrozenIntentFieldsOnRecovery(resolved, frozen);
   }
 
   private async resolveExecutionIntentForNewAttempt(task: ResearchTaskRecord): Promise<ResearchExecutionIntent> {
