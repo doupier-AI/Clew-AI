@@ -33,6 +33,7 @@ sanitize_logs() {
 
 data_path=${CLEW_DATA_PATH:-$(read_env_path CLEW_DATA_PATH /srv/clew/data)}
 backup_path=${CLEW_BACKUP_PATH:-$(read_env_path CLEW_BACKUP_PATH /srv/clew/backups)}
+backup_log_path=${CLEW_BACKUP_LOG_PATH:-/var/log/clew-backup.log}
 
 echo "=== Clew System & Resource Summary ==="
 date -u
@@ -72,6 +73,33 @@ if [[ -f "$backup_path/last-success.json" ]]; then
   echo ""
 else
   echo "backups/last-success.json: missing"
+fi
+if [[ -d "$backup_path" ]]; then
+  backup_total_size=$(du -sh "$backup_path" 2>/dev/null | awk '{print $1}' || echo "unknown")
+  backup_dirs=()
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] && backup_dirs+=("$entry")
+  done < <(find "$backup_path" -mindepth 1 -maxdepth 1 -type d ! -type l -printf '%f\n' 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z-[0-9a-fA-F-]{36}$' | sort || true)
+  backup_count=${#backup_dirs[@]}
+  echo "backup_dir_size: ${backup_total_size:-unknown} ($backup_path)"
+  echo "backup_dir_count: $backup_count"
+  if [[ "$backup_count" -gt 0 ]]; then
+    oldest_name=${backup_dirs[0]}
+    newest_name=${backup_dirs[$((backup_count - 1))]}
+    echo "backup_oldest: ${oldest_name:0:24} ($oldest_name)"
+    echo "backup_newest: ${newest_name:0:24} ($newest_name)"
+  else
+    echo "backup_oldest: none"
+    echo "backup_newest: none"
+  fi
+else
+  echo "backup_dir: missing ($backup_path)"
+fi
+if [[ -f "$backup_log_path" ]]; then
+  log_size=$(du -h "$backup_log_path" 2>/dev/null | awk '{print $1}' || echo "unknown")
+  echo "backup_log_size: ${log_size:-unknown} ($backup_log_path)"
+else
+  echo "backup_log_size: missing ($backup_log_path)"
 fi
 
 echo ""

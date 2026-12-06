@@ -119,6 +119,13 @@ test("diagnose.sh is strictly read-only, summarizes system & backup state, and r
   await mkdir(backupDir);
   await writeFile(join(dataDir, "backup-status.json"), JSON.stringify({ mode: "online", ok: true, databaseCount: 3 }));
   await writeFile(join(backupDir, "last-success.json"), JSON.stringify({ name: "snap-1", mode: "online" }));
+  const oldSnap = "2026-12-01T00-17-00-000Z-11111111-1111-4111-8111-111111111111";
+  const newSnap = "2026-12-05T18-17-00-000Z-22222222-2222-4222-8222-222222222222";
+  await mkdir(join(backupDir, oldSnap));
+  await mkdir(join(backupDir, newSnap));
+  await mkdir(join(backupDir, "manual-non-backup-dir"));
+  const backupLogFile = join(root, "clew-backup.log");
+  await writeFile(backupLogFile, "sample backup log line\n");
   await writeFile(join(root, ".env.production"), `CLEW_DATA_PATH=${toPosixPath(dataDir)}\nCLEW_BACKUP_PATH=${toPosixPath(backupDir)}\nCLEW_WEBSITE_SECRET=super-secret-never-print\n`);
 
   const bin = join(root, "bin");
@@ -148,12 +155,17 @@ fi
   const result = spawnSync(bash, ["--noprofile", "--norc", "-c", 'export PATH="$CLEW_TEST_BIN:$PATH"; bash deploy/diagnose.sh'], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, CLEW_TEST_BIN: toPosixPath(bin) },
+    env: { ...process.env, CLEW_TEST_BIN: toPosixPath(bin), CLEW_BACKUP_LOG_PATH: toPosixPath(backupLogFile) },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /OOMKilled=false/);
   assert.match(result.stdout, /"databaseCount":3/);
   assert.match(result.stdout, /"name":"snap-1"/);
+  assert.match(result.stdout, /backup_dir_size:/);
+  assert.match(result.stdout, /backup_dir_count: 2/);
+  assert.match(result.stdout, /backup_oldest: 2026-12-01T00-17-00-000Z/);
+  assert.match(result.stdout, /backup_newest: 2026-12-05T18-17-00-000Z/);
+  assert.match(result.stdout, /backup_log_size:/);
   assert.match(result.stdout, /Killed process 999/);
   assert.match(result.stdout, /Authorization: \[REDACTED\]/);
   assert.match(result.stdout, /Bearer \[REDACTED\]/);

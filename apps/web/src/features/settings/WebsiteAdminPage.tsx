@@ -111,6 +111,12 @@ interface SystemHealthSnapshot {
     release: string;
     databaseCount: number;
     ageHours: number | null;
+    sizeBytes?: number;
+    skipped?: boolean;
+    errorCode?: string;
+    error?: string;
+    availableBytes?: number;
+    requiredBytes?: number;
   } | null;
   billing: {
     enabled: boolean;
@@ -1028,7 +1034,7 @@ export function WebsiteAdminPage() {
                         <span className="admin-kpi-card__value">
                           {systemHealth.backup
                             ? (!systemHealth.backup.ok
-                              ? "失败"
+                              ? (systemHealth.backup.skipped ? "已跳过（告警）" : "失败")
                               : systemHealth.backup.ageHours !== null
                                 ? `${systemHealth.backup.ageHours} 小时前`
                                 : "时间异常")
@@ -1036,7 +1042,9 @@ export function WebsiteAdminPage() {
                         </span>
                         <span className="admin-kpi-card__sub">
                           {systemHealth.backup
-                            ? `${systemHealth.backup.mode} · ${systemHealth.backup.databaseCount} 库 · ${systemHealth.backup.durationMs}ms`
+                            ? (!systemHealth.backup.ok && systemHealth.backup.error
+                              ? `${systemHealth.backup.mode} · ${systemHealth.backup.error}`
+                              : `${systemHealth.backup.mode} · ${systemHealth.backup.databaseCount} 库 · ${systemHealth.backup.durationMs}ms`)
                             : "等待宿主机首次写入 backup-status.json"}
                         </span>
                       </div>

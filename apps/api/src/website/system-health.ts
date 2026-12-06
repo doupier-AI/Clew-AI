@@ -29,6 +29,14 @@ export interface BackupStatusSummary {
   release: string;
   databaseCount: number;
   ageHours: number | null;
+  sizeBytes?: number;
+  skipped?: boolean;
+  errorCode?: string;
+  error?: string;
+  availableBytes?: number;
+  requiredBytes?: number;
+  lastSuccessName?: string;
+  lastSuccessAt?: string;
 }
 
 export interface SystemHealthSnapshot {
@@ -177,6 +185,14 @@ export class WebsiteHealthMonitor {
         release: typeof parsed.release === "string" ? sanitizeHealthText(parsed.release, 64) : "unknown",
         databaseCount: typeof parsed.databaseCount === "number" && Number.isFinite(parsed.databaseCount) ? Math.max(0, Math.round(parsed.databaseCount)) : 0,
         ageHours,
+        ...(typeof parsed.sizeBytes === "number" && Number.isFinite(parsed.sizeBytes) && parsed.sizeBytes >= 0 ? { sizeBytes: Math.round(parsed.sizeBytes) } : {}),
+        ...(parsed.skipped === true ? { skipped: true } : {}),
+        ...(typeof parsed.errorCode === "string" && parsed.errorCode ? { errorCode: sanitizeHealthText(parsed.errorCode, 48) } : {}),
+        ...(typeof parsed.error === "string" && parsed.error ? { error: sanitizeHealthText(parsed.error, 200) } : {}),
+        ...(typeof parsed.availableBytes === "number" && Number.isFinite(parsed.availableBytes) && parsed.availableBytes >= 0 ? { availableBytes: Math.round(parsed.availableBytes) } : {}),
+        ...(typeof parsed.requiredBytes === "number" && Number.isFinite(parsed.requiredBytes) && parsed.requiredBytes >= 0 ? { requiredBytes: Math.round(parsed.requiredBytes) } : {}),
+        ...(typeof parsed.lastSuccessName === "string" && parsed.lastSuccessName ? { lastSuccessName: sanitizeHealthText(parsed.lastSuccessName, 80) } : {}),
+        ...(typeof parsed.lastSuccessAt === "string" && parsed.lastSuccessAt ? { lastSuccessAt: sanitizeHealthText(parsed.lastSuccessAt, 40) } : {}),
       };
     } catch {
       return null;
