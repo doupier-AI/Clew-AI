@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 11;
+export const WEBSITE_SCHEMA_VERSION = 12;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -169,6 +169,38 @@ export function migrateWebsite(database: DatabaseSync): void {
         INSERT INTO website_migrations VALUES (11,datetime('now'));
       `);
     }
+    if (version < 12) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS website_invites (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          code_hmac TEXT NOT NULL UNIQUE,
+          code_prefix TEXT NOT NULL,
+          grant_micro_cny INTEGER NOT NULL CHECK(grant_micro_cny >= 0),
+          max_uses INTEGER NOT NULL CHECK(max_uses >= 1),
+          used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0),
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+          expires_at TEXT,
+          created_by_user_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS website_invites_created_idx ON website_invites(created_at DESC);
+        CREATE TABLE IF NOT EXISTS website_invite_claims (
+          id TEXT PRIMARY KEY,
+          invite_id TEXT NOT NULL REFERENCES website_invites(id),
+          user_id TEXT NOT NULL REFERENCES website_accounts(user_id),
+          device_nonce_hmac TEXT,
+          granted_micro_cny INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(invite_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS website_invite_claims_invite_idx ON website_invite_claims(invite_id, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS website_invite_claims_device_uidx
+          ON website_invite_claims(invite_id, device_nonce_hmac) WHERE device_nonce_hmac IS NOT NULL;
+        INSERT INTO website_migrations VALUES (12,datetime('now'));
+      `);
+    }
     database.exec("COMMIT");
-  } catch (error) { database.exec("ROLLBACK"); throw error; }
+  } catch (error) { try { database.exec("ROLLBACK"); } catch { /* preserve original error */ } throw error; }
 }

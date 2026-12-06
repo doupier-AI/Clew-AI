@@ -117,12 +117,36 @@ function createReserveTracker(billing: WebsiteBilling, userId: string, initialRe
   };
 }
 
-function shouldFlushReserve(tracker: StreamReserveTracker, estimatedTotal: number, nowMs: number): boolean {
+function refreshReserveTracker(
+  tracker: StreamReserveTracker,
+  billing: WebsiteBilling,
+  userId: string,
+  estimatedTotal: number,
+  nowMs: number,
+): void {
+  tracker.lastReserved = estimatedTotal;
+  tracker.lastCheckAtMs = nowMs;
+  const remaining = Math.max(0, Math.min(money(billing.view(userId).availableCny), billing.globalAvailable()));
+  tracker.knownCeiling = estimatedTotal + remaining;
+  tracker.stepMicroCny = Math.max(1, Math.min(RESERVE_STEP_MAX_MICRO_CNY, Math.floor(remaining / 4)));
+}
+
+function shouldFlushReserve(
+  tracker: StreamReserveTracker,
+  estimatedTotal: number,
+  nowMs: number,
+  allowPersonalOverrun = false,
+): boolean {
   if (estimatedTotal <= tracker.lastReserved) return false;
+  if (nowMs - tracker.lastCheckAtMs >= RESERVE_CHECK_INTERVAL_MS) return true;
+  if (allowPersonalOverrun && estimatedTotal > tracker.knownCeiling) {
+    // 宽松模式允许单次任务在个人余额归零后继续，避免超额后每个 chunk 都触发 BEGIN IMMEDIATE；
+    // 全站预算保护继续由上方 500ms 间隔兜底。
+    return false;
+  }
   return (
     estimatedTotal > tracker.knownCeiling
     || estimatedTotal - tracker.lastReserved >= tracker.stepMicroCny
-    || nowMs - tracker.lastCheckAtMs >= RESERVE_CHECK_INTERVAL_MS
   );
 }
 
@@ -230,19 +254,26 @@ export class WebsiteMeter {
             meter.billing.updatePhysical(record, amount, supplierAmount, estimatedTotal);
             if (record.status === "started" && !record.usageFinal && entry?.price && entry.reserveTracker) {
               const nowMs = Date.now();
-              if (shouldFlushReserve(entry.reserveTracker, estimatedTotal, nowMs)) {
-                meter.billing.reservePhysical(record, estimatedTotal, entry.plan?.allowPersonalOverrun ?? false);
-                entry.reserveTracker.lastReserved = estimatedTotal;
-                entry.reserveTracker.lastCheckAtMs = nowMs;
+              const allowPersonalOverrun = entry.plan?.allowPersonalOverrun ?? false;
+              if (shouldFlushReserve(entry.reserveTracker, estimatedTotal, nowMs, allowPersonalOverrun)) {
+                meter.billing.reservePhysical(record, estimatedTotal, allowPersonalOverrun);
+                refreshReserveTracker(entry.reserveTracker, meter.billing, meter.userId, estimatedTotal, nowMs);
               }
             }
           },
         });
         const controller = new AbortController();
         const signal = AbortSignal.any([lifetime, controller.signal, ...(effectiveRequest.signal ? [effectiveRequest.signal] : [])]);
+        let completed = false;
+        let failed = false;
+        let streamIterator: AsyncIterator<ModelProviderStreamEvent> | undefined;
         try {
           if (observed.completeStream) {
-            for await (const event of observed.completeStream({ ...effectiveRequest, signal })) {
+            streamIterator = observed.completeStream({ ...effectiveRequest, signal })[Symbol.asyncIterator]();
+            while (true) {
+              const step = await streamIterator.next();
+              if (step.done) break;
+              const event = step.value;
               if (event.type === "done" && precomputedClamp !== undefined && event.finishReason === "length") {
                 yield { ...event, budgetStopped: true };
               } else {
@@ -261,7 +292,20 @@ export class WebsiteMeter {
               ...(precomputedClamp !== undefined && result.finishReason === "length" ? { budgetStopped: true } : {}),
             };
           }
-        } finally { controller.abort(createAbortReason("user_cancel", "meter stream closed")); }
+          completed = true;
+        } catch (error) {
+          failed = true;
+          throw error;
+        } finally {
+          // 显式手动推进异步迭代器，确保消费方提前 break 时先以 user_cancel 中止信号，再关闭底层流（避免 for-await 先 unwind 导致 signal.aborted 为 false）。
+          if (!completed) {
+            if (failed) controller.abort();
+            else controller.abort(createAbortReason("user_cancel", "meter stream closed"));
+          }
+          if (!completed && streamIterator?.return) {
+            try { await streamIterator.return(); } catch { /* ignore cleanup error */ }
+          }
+        }
         return;
       }
 
@@ -298,6 +342,9 @@ export class WebsiteMeter {
       let searches = 0;
       let received = false;
       let dispatched = false;
+      let completed = false;
+      let failed = false;
+      let inMemoryIterator: AsyncIterator<ModelProviderStreamEvent> | undefined;
       const searchIds = new Set<string>();
       try {
         if (signal.aborted) {
@@ -311,7 +358,11 @@ export class WebsiteMeter {
           yield { type: "delta" as const, text: result.content };
           yield { type: "done" as const, model: result.model, usage: result.usage, finishReason: result.finishReason };
         })();
-        for await (const event of events) {
+        inMemoryIterator = events[Symbol.asyncIterator]();
+        while (true) {
+          const step = await inMemoryIterator.next();
+          if (step.done) break;
+          const event = step.value;
           received = true;
           signal.throwIfAborted();
           if (event.type === "delta" || event.type === "reasoning") outputEstimate += estimatePromptTokenUnits(event.text);
@@ -332,16 +383,17 @@ export class WebsiteMeter {
               const outputCost = priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0;
               const estimatedTotal = inputCost + outputCost;
               const nowMs = Date.now();
-              if (shouldFlushReserve(inMemoryReserveTracker, estimatedTotal, nowMs)) {
+              if (shouldFlushReserve(inMemoryReserveTracker, estimatedTotal, nowMs, plan.allowPersonalOverrun)) {
                 meter.billing.reserve(id, estimatedTotal, plan.allowPersonalOverrun);
-                inMemoryReserveTracker.lastReserved = estimatedTotal;
-                inMemoryReserveTracker.lastCheckAtMs = nowMs;
+                refreshReserveTracker(inMemoryReserveTracker, meter.billing, meter.userId, estimatedTotal, nowMs);
               }
             }
             yield event;
           }
         }
+        completed = true;
       } catch (error) {
+        failed = true;
         const abortReason = extractAbortReason(error) ?? extractAbortReason(signal.reason) ?? extractAbortReason(effectiveInMemoryRequest.signal?.reason);
         if (error instanceof ModelProviderHttpError && error.code === "budget_stopped") {
           const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
@@ -358,7 +410,13 @@ export class WebsiteMeter {
         }
         throw error;
       } finally {
-        controller.abort(createAbortReason("user_cancel", "meter stream closed"));
+        if (!completed) {
+          if (failed) controller.abort();
+          else controller.abort(createAbortReason("user_cancel", "meter stream closed"));
+        }
+        if (!completed && inMemoryIterator?.return) {
+          try { await inMemoryIterator.return(); } catch { /* ignore cleanup error */ }
+        }
         meter.billing.settle(id, actual, undefined, undefined, settleEstimated ? { estimated: true } : undefined);
       }
     }

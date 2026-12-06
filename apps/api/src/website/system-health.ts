@@ -64,6 +64,11 @@ export interface SystemHealthSnapshot {
     usedPercent: number;
   } | null;
   backup: BackupStatusSummary | null;
+  proxyHealth: {
+    trustedProxiesConfigured: boolean;
+    untrustedForwardedCount: number;
+    lastUntrustedForwardedAt?: string;
+  };
   billing: {
     enabled: boolean;
     configured: boolean;
@@ -87,6 +92,7 @@ export interface SystemHealthSnapshot {
     runtimes: SystemHealthSnapshot["runtimes"];
     disk: SystemHealthSnapshot["disk"];
     backup: BackupStatusSummary | null;
+    proxyHealth: SystemHealthSnapshot["proxyHealth"];
     billing: SystemHealthSnapshot["billing"];
     eventStats: SystemHealthSnapshot["eventStats"];
     recentEvents: SystemHealthEvent[];
@@ -94,9 +100,21 @@ export interface SystemHealthSnapshot {
 }
 
 const MAX_HEALTH_EVENTS = 500;
+const UNTRUSTED_PROXY_EVENT_COOLDOWN_MS = 5 * 60_000;
 
 export function sanitizeHealthText(input: unknown, maxLength = 200): string {
-  return sanitizeSensitiveText(input, maxLength);
+  const raw = typeof input === "string"
+    ? input
+    : input instanceof Error
+      ? input.message
+      : input === undefined || input === null
+        ? ""
+        : String(input);
+  const pathRedacted = raw.replace(
+    /(?:[\\/][A-Za-z0-9._-]+)*[\\/]users[\\/][0-9a-f-]{8,}(?:[\\/][^\s,;)]*)?/gi,
+    "/users/[REDACTED]",
+  );
+  return sanitizeSensitiveText(pathRedacted, maxLength);
 }
 
 function sanitizeRoute(raw: string | undefined): string | undefined {
@@ -114,6 +132,9 @@ export class WebsiteHealthMonitor {
   private readonly events: SystemHealthEvent[] = [];
   private nextId = 1;
   private totalEvents = 0;
+  private untrustedForwardedCount = 0;
+  private lastUntrustedForwardedAt?: string;
+  private lastUntrustedProxyEventMs = 0;
   private readonly byCategory: Record<HealthEventCategory, number> = {
     lifecycle: 0,
     http_5xx: 0,
@@ -123,6 +144,21 @@ export class WebsiteHealthMonitor {
   };
 
   constructor(private readonly dataRoot: string) {}
+
+  recordUntrustedProxyHeader(route?: string): void {
+    const nowMs = Date.now();
+    this.untrustedForwardedCount += 1;
+    this.lastUntrustedForwardedAt = new Date(nowMs).toISOString();
+    if (nowMs - this.lastUntrustedProxyEventMs >= UNTRUSTED_PROXY_EVENT_COOLDOWN_MS) {
+      this.lastUntrustedProxyEventMs = nowMs;
+      this.recordEvent({
+        category: "lifecycle",
+        code: "untrusted_forwarded_header",
+        message: "检测到含 X-Forwarded-For 的请求未命中 CLEW_TRUSTED_PROXIES 白名单，已忽略其代理头。请核对反代网段配置。",
+        route,
+      });
+    }
+  }
 
   recordEvent(input: {
     category: HealthEventCategory;
@@ -203,6 +239,7 @@ export class WebsiteHealthMonitor {
     activeRuntimes: number;
     maxRuntimes: number;
     billing: SystemHealthSnapshot["billing"];
+    trustedProxiesConfigured?: boolean;
   }): Promise<SystemHealthSnapshot> {
     const now = new Date();
     const generatedAt = now.toISOString();
@@ -237,6 +274,11 @@ export class WebsiteHealthMonitor {
       byCategory: { ...this.byCategory },
     };
     const recentEvents = this.events.slice(-50).reverse();
+    const proxyHealth: SystemHealthSnapshot["proxyHealth"] = {
+      trustedProxiesConfigured: deps.trustedProxiesConfigured === true,
+      untrustedForwardedCount: this.untrustedForwardedCount,
+      ...(this.lastUntrustedForwardedAt ? { lastUntrustedForwardedAt: this.lastUntrustedForwardedAt } : {}),
+    };
     const checkupBundle: SystemHealthSnapshot["checkupBundle"] = {
       schemaVersion: 1,
       generatedAt,
@@ -245,6 +287,7 @@ export class WebsiteHealthMonitor {
       runtimes,
       disk,
       backup,
+      proxyHealth,
       billing: deps.billing,
       eventStats,
       recentEvents: this.events.slice(-20).reverse(),
@@ -256,6 +299,7 @@ export class WebsiteHealthMonitor {
       runtimes,
       disk,
       backup,
+      proxyHealth,
       billing: deps.billing,
       eventStats,
       recentEvents,

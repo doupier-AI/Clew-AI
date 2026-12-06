@@ -25,4 +25,4 @@ Clew 面向线上多租户托管场景设计，核心安全设计原则包括：
 - 生产环境务必生成独立的 ≥32 字节强随机 `CLEW_WEBSITE_SECRET` 并离线备份，切勿复用开发密钥；
 - 生产 `.env.production` 仅对运维账号可读（`chmod 600`），严禁提交至 Git 仓库或打包进容器镜像；
 - 前置 Caddy、Nginx、CDN 或 SLB 时，务必正确配置 `CLEW_TRUSTED_PROXIES`（及 Caddy `trusted_proxies`），避免认证限流失效或被伪造请求头绕过；
-- 定期执行离线备份（`deploy/backup.sh`）并将备份快照、`privacy/` 删除日志与主密钥分开保存。
+- 定期执行在线热备（`deploy/backup.sh`）并将备份快照、`privacy/` 删除日志与主密钥分开保存。

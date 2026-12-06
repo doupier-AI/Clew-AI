@@ -35,12 +35,62 @@ const VALID_FUNDING_SET = new Set<string>(TELEMETRY_FUNDING_SOURCES);
 const VALID_EVENT_SET = new Set<string>(TELEMETRY_EVENT_TYPES);
 const VALID_STATUS_SET = new Set<string>(TELEMETRY_TURN_STATUSES);
 
+const PEM_BEGIN_PREFIX = "-----BEGIN ";
+const PEM_END_PREFIX = "-----END ";
+
+function scrubPemPrivateKeys(raw: string): string {
+  if (!raw.includes(PEM_BEGIN_PREFIX)) return raw;
+  let out = "";
+  let pos = 0;
+  while (pos < raw.length) {
+    const start = raw.indexOf(PEM_BEGIN_PREFIX, pos);
+    if (start === -1) {
+      out += raw.slice(pos);
+      break;
+    }
+    const headerEnd = raw.indexOf("-----", start + PEM_BEGIN_PREFIX.length);
+    if (headerEnd === -1) {
+      out += raw.slice(pos);
+      break;
+    }
+    const label = raw.slice(start + PEM_BEGIN_PREFIX.length, headerEnd);
+    if (label.endsWith("PRIVATE KEY") && /^[A-Z0-9 ]+$/.test(label)) {
+      out += raw.slice(pos, start);
+      out += "[REDACTED_PRIVATE_KEY]";
+      let search = headerEnd + 5;
+      let closedAt = -1;
+      while (search < raw.length) {
+        const endStart = raw.indexOf(PEM_END_PREFIX, search);
+        if (endStart === -1) break;
+        const endHeaderEnd = raw.indexOf("-----", endStart + PEM_END_PREFIX.length);
+        if (endHeaderEnd === -1) break;
+        const endLabel = raw.slice(endStart + PEM_END_PREFIX.length, endHeaderEnd);
+        if (endLabel.endsWith("PRIVATE KEY") && /^[A-Z0-9 ]+$/.test(endLabel)) {
+          closedAt = endHeaderEnd + 5;
+          break;
+        }
+        search = endStart + PEM_END_PREFIX.length;
+      }
+      if (closedAt === -1) {
+        pos = raw.length;
+        break;
+      }
+      pos = closedAt;
+    } else {
+      out += raw.slice(pos, start + PEM_BEGIN_PREFIX.length);
+      pos = start + PEM_BEGIN_PREFIX.length;
+    }
+  }
+  return out;
+}
+
 const EXTRA_SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\b([A-Z0-9_]*(?:SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|PASSWORD|PASSWD|SMTP_PASS|AUTH_TOKEN|API_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN)\s*[:=]\s*["']?)[^\s,;'"}\]]+/gi, "$1[REDACTED]"],
   [/\b((?:clew-[a-z0-9-]+|better-auth)\.session_token\s*=\s*)[^\s;,'"`]+/gi, "$1[REDACTED]"],
   [/\b(?:pk|sk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED_KEY]"],
   [/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, "[REDACTED_KEY]"],
   [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_KEY]"],
+  [/(?<![A-Za-z0-9_-])clw_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g, "[REDACTED_INVITE]"],
 ];
 
 const SENSITIVE_OBJECT_KEY_RE = /^(?:.*(?:api[_-]?key|secret|cookie|authorization|password|passwd|credential|private[_-]?key)|(?:access|refresh|session|auth|id|csrf|bearer|oauth|mineru)[_-]?token|token)$/i;
@@ -71,7 +121,7 @@ export function formatMaskedAccountLabel(
 }
 
 function scrubExtraSecrets(raw: string): string {
-  let out = raw;
+  let out = scrubPemPrivateKeys(raw);
   for (const [pattern, replacement] of EXTRA_SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
@@ -83,7 +133,15 @@ export function maskInlineEmails(text: string): string {
 }
 
 export function sanitizeAuditText(input: unknown, maxLength = 500, options: { maskEmails?: boolean } = {}): string {
-  const base = sanitizeSensitiveText(input, Math.max(maxLength, 16));
+  const raw = typeof input === "string"
+    ? input
+    : input instanceof Error
+      ? input.message
+      : input === undefined || input === null
+        ? ""
+        : String(input);
+  const preScrubbed = scrubExtraSecrets(raw);
+  const base = sanitizeSensitiveText(preScrubbed, Math.max(maxLength, 16));
   const scrubbed = scrubExtraSecrets(base);
   const finalText = options.maskEmails ? maskInlineEmails(scrubbed) : scrubbed;
   if (finalText.length <= maxLength) return finalText;
@@ -384,6 +442,7 @@ export class WebsiteTelemetry {
   private readonly dailyActiveSeen = new Set<string>();
   private flushTimer?: ReturnType<typeof setInterval>;
   private pruneTimer?: ReturnType<typeof setInterval>;
+  private startupPruneTimer?: ReturnType<typeof setTimeout>;
   private immediateFlushHandle?: ReturnType<typeof setImmediate>;
   private closed = false;
   private droppedCount = 0;
@@ -427,6 +486,18 @@ export class WebsiteTelemetry {
       }
     }, pruneIntervalMs);
     this.pruneTimer.unref?.();
+
+    const startupPruneDelayMs = Math.min(60_000, pruneIntervalMs);
+    this.startupPruneTimer = setTimeout(() => {
+      this.startupPruneTimer = undefined;
+      if (this.closed) return;
+      try {
+        this.pruneExpired();
+      } catch (error) {
+        this.onError?.(error);
+      }
+    }, startupPruneDelayMs);
+    this.startupPruneTimer.unref?.();
   }
 
   private initSchema(): void {
@@ -807,25 +878,58 @@ export class WebsiteTelemetry {
     }
   }
 
-  pruneExpired(now: Date = new Date()): { deletedTurns: number; deletedEvents: number } {
-    if (this.closed) return { deletedTurns: 0, deletedEvents: 0 };
+  pruneExpired(now: Date = new Date()): { deletedTurns: number; deletedEvents: number; reclaimedPages: number } {
+    if (this.closed) return { deletedTurns: 0, deletedEvents: 0, reclaimedPages: 0 };
     const cutoffIso = new Date(now.getTime() - this.retentionDays * 86_400_000).toISOString();
+    const DELETE_BATCH_LIMIT = 1_000;
+    const MAX_BATCHES_PER_TICK = 10;
     let deletedTurns = 0;
     let deletedEvents = 0;
-    this.db.exec("BEGIN IMMEDIATE");
+
+    for (let batch = 0; batch < MAX_BATCHES_PER_TICK; batch += 1) {
+      let batchTurns = 0;
+      let batchEvents = 0;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        batchTurns = Number(
+          this.db.prepare(
+            "DELETE FROM telemetry_turns WHERE id IN (SELECT id FROM telemetry_turns WHERE submitted_at < ? LIMIT ?)",
+          ).run(cutoffIso, DELETE_BATCH_LIMIT).changes,
+        );
+        batchEvents = Number(
+          this.db.prepare(
+            "DELETE FROM telemetry_events WHERE id IN (SELECT id FROM telemetry_events WHERE occurred_at < ? LIMIT ?)",
+          ).run(cutoffIso, DELETE_BATCH_LIMIT).changes,
+        );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        try { this.db.exec("ROLLBACK"); } catch { /* preserve original error */ }
+        throw error;
+      }
+      deletedTurns += batchTurns;
+      deletedEvents += batchEvents;
+      if (batchTurns < DELETE_BATCH_LIMIT && batchEvents < DELETE_BATCH_LIMIT) break;
+    }
+
+    // 独立于本次是否刚删过期行：每次巡检检测 freelist_count，存在空页即做非阻塞增量回收（每次最多 4000 页 ≈ 16 MiB），
+    // 确保账号注销或调短保留期腾出的空页持续归还操作系统，严禁在线全库压缩。
+    const beforeFree = (this.db.prepare("PRAGMA freelist_count;").get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0;
+    let reclaimedPages = 0;
+    if (beforeFree > 0) {
+      const targetPages = Math.min(beforeFree, 4_000);
+      this.db.exec(`PRAGMA incremental_vacuum(${targetPages});`);
+      const afterFree = (this.db.prepare("PRAGMA freelist_count;").get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0;
+      reclaimedPages = Math.max(0, beforeFree - afterFree);
+    }
+    return { deletedTurns, deletedEvents, reclaimedPages };
+  }
+
+  private safeForceFlush(): void {
     try {
-      deletedTurns = Number(this.db.prepare("DELETE FROM telemetry_turns WHERE submitted_at < ?").run(cutoffIso).changes);
-      deletedEvents = Number(this.db.prepare("DELETE FROM telemetry_events WHERE occurred_at < ?").run(cutoffIso).changes);
-      this.db.exec("COMMIT");
+      this.flush({ force: true });
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw error;
+      this.onError?.(error);
     }
-    if (deletedTurns > 0 || deletedEvents > 0) {
-      // 仅使用非阻塞增量回收，严禁在线全库压缩。
-      this.db.exec("PRAGMA incremental_vacuum(200);");
-    }
-    return { deletedTurns, deletedEvents };
   }
 
   getTurnByTask(
@@ -833,7 +937,7 @@ export class WebsiteTelemetry {
     taskId: string,
     generationAttempt?: number,
   ): Omit<AdminConversationItem, "accountLabel" | "accountType"> | null {
-    this.flush({ force: true });
+    this.safeForceFlush();
     const row = (generationAttempt !== undefined
       ? this.db.prepare(`
           SELECT
@@ -910,7 +1014,7 @@ export class WebsiteTelemetry {
   }
 
   listConversations(accountsDb: DatabaseSync, options: ConversationListFilters = {}): AdminConversationsPage {
-    this.flush({ force: true });
+    this.safeForceFlush();
     const limit = options.limit ?? 30;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 100 之间。");
@@ -1083,7 +1187,7 @@ export class WebsiteTelemetry {
   }
 
   analytics(accountsDb: DatabaseSync, options: { days: 7 | 30; now?: Date }): AdminAnalyticsReport {
-    this.flush({ force: true });
+    this.safeForceFlush();
     const now = options.now ?? new Date();
     const toIso = now.toISOString();
     const todayUtc = toIso.slice(0, 10);
@@ -1391,6 +1495,10 @@ export class WebsiteTelemetry {
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = undefined;
+    }
+    if (this.startupPruneTimer) {
+      clearTimeout(this.startupPruneTimer);
+      this.startupPruneTimer = undefined;
     }
     if (this.immediateFlushHandle) {
       clearImmediate(this.immediateFlushHandle);

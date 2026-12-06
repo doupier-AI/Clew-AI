@@ -2,8 +2,8 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type F
 import { SiteFooter } from "../../components/SiteFooter";
 import { Button } from "../../components/ui";
 import { LocalSessionBoundary } from "./LocalSession";
-import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT } from "./website-session";
-import { prepareAnonymousSignInPayload } from "./anti-abuse-client";
+import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT, WEBSITE_USAGE_EVENT } from "./website-session";
+import { getOrCreateDeviceNonce, prepareAnonymousSignInPayload } from "./anti-abuse-client";
 
 export interface WebsiteUser { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: "user" | "admin" }
 export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string; emailBindBonusCny?: number }
@@ -52,17 +52,79 @@ function normalizeOptionalString(value: unknown): string | undefined {
 
 const CHANNEL = "clew.website.session-change";
 const OWNER = "clew.website.current-owner";
+const PENDING_INVITE_STORAGE_KEY = "clew:website-pending-invite";
+export const WEBSITE_INVITE_NOTICE_KEY = "clew:website-invite-notice";
+
+/**
+ * 捕获 URL 中的 `?invite=<口令>` 并立即从地址栏抹除（防截屏或复制 URL 泄露口令）。
+ */
+function captureAndStripUrlInviteCode(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const url = new URL(window.location.href);
+    const raw = url.searchParams.get("invite")?.trim();
+    if (raw) {
+      url.searchParams.delete("invite");
+      const clean = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState(window.history.state, "", clean || "/");
+      try { sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, raw); } catch { /* ignore */ }
+      return raw;
+    }
+  } catch {
+    // 忽略非常规测试 URL
+  }
+  try {
+    const stored = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY)?.trim();
+    return stored || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function clearPendingInviteCode(): void {
+  try { sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY); } catch { /* ignore */ }
+}
+
+interface InviteNoticePayload {
+  status: string;
+  text: string;
+}
+
+function buildInviteNotice(result: { status?: unknown; grantedCny?: unknown; inviteLabel?: unknown; reason?: unknown } | undefined): InviteNoticePayload | undefined {
+  if (!result || typeof result.status !== "string") return undefined;
+  let text = "";
+  if (result.status === "redeemed" && typeof result.grantedCny === "number" && result.grantedCny > 0) {
+    const amountText = result.grantedCny.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+    text = `专属邀请链接已生效：已获赠 ¥${amountText} 体验额度，可直接开始体验。`;
+  } else if (result.status !== "redeemed" && typeof result.reason === "string" && result.reason.trim()) {
+    text = result.reason.trim();
+  }
+  return text ? { status: result.status, text } : undefined;
+}
+
+function storeInviteNoticeForUser(userId: string, notice: InviteNoticePayload | undefined): void {
+  if (!notice) return;
+  try {
+    sessionStorage.setItem(WEBSITE_INVITE_NOTICE_KEY, JSON.stringify({ userId, status: notice.status, text: notice.text }));
+  } catch {
+    // ignore
+  }
+}
+
+function isNonRetryableClientError(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 429;
+}
 
 type ConnectResult =
   | { kind: "legacy"; runtime: SiteRuntime }
-  | { kind: "ready"; user: WebsiteUser; runtime: SiteRuntime }
-  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime };
+  | { kind: "ready"; user: WebsiteUser; runtime: SiteRuntime; inviteNotice?: InviteNoticePayload }
+  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime; inviteError?: string };
 
 type BoundaryState =
   | { kind: "loading" }
   | { kind: "legacy"; runtime: SiteRuntime }
   | { kind: "ready"; runtime: SiteRuntime }
-  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime }
+  | { kind: "auth_required"; emailAvailable: boolean; runtime: SiteRuntime; inviteError?: string }
   | { kind: "error"; message: string };
 
 let connecting: Promise<ConnectResult> | undefined;
@@ -101,33 +163,68 @@ function connectWebsite(): Promise<ConnectResult> {
     };
     if (mode.authentication === "local") return { kind: "legacy", runtime };
     if (mode.authentication !== "guest") throw new Error("服务身份配置无法识别。");
+    const pendingInviteCode = captureAndStripUrlInviteCode();
+    let inviteNotice: InviteNoticePayload | undefined;
     let me = await fetch("/v1/me", { credentials: "same-origin" });
     if (me.status === 401) {
-      if (mode.guestAccessEnabled === false) {
+      if (mode.guestAccessEnabled === false && !pendingInviteCode) {
         return { kind: "auth_required", emailAvailable: Boolean(mode.emailAvailable), runtime };
       }
       const antiAbusePayload = await prepareAnonymousSignInPayload({
         antiAbuseEnabled: mode.trialAntiAbuseEnabled === true,
         challengeRequired: mode.trialChallengeRequired === true,
         fingerprintEnabled: mode.trialFingerprintEnabled === true,
+        inviteCode: pendingInviteCode,
       });
       const started = await fetch("/v1/auth/sign-in/anonymous", { method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(antiAbusePayload) });
+      if (pendingInviteCode && (started.ok || isNonRetryableClientError(started.status))) {
+        clearPendingInviteCode();
+      }
       if (!started.ok) {
         if (started.status === 403) {
-          const payload = await started.json().catch(() => undefined) as { error?: { code?: string } } | undefined;
+          const payload = await started.json().catch(() => undefined) as { error?: { code?: string; message?: string } } | undefined;
           if (payload?.error?.code === "guest_access_disabled") {
-            return { kind: "auth_required", emailAvailable: Boolean(mode.emailAvailable), runtime };
+            return {
+              kind: "auth_required",
+              emailAvailable: Boolean(mode.emailAvailable),
+              runtime,
+              ...(pendingInviteCode && payload.error.message ? { inviteError: payload.error.message } : {}),
+            };
           }
         }
         throw new Error("暂时无法开始体验，请重试。");
       }
+      const startedBody = await started.json().catch(() => undefined) as { invite?: Record<string, unknown> } | undefined;
+      if (startedBody?.invite) inviteNotice = buildInviteNotice(startedBody.invite);
       me = await fetch("/v1/me", { credentials: "same-origin" });
       if (me.status === 401) throw new Error("无法保存访客身份，请允许本站使用 Cookie 后重试。");
+    } else if (me.ok && pendingInviteCode) {
+      try {
+        const deviceNonce = await getOrCreateDeviceNonce().catch(() => undefined);
+        const redeemRes = await fetch("/v1/invites/redeem", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: pendingInviteCode, ...(deviceNonce ? { deviceNonce } : {}) }),
+        });
+        if (redeemRes.ok) {
+          clearPendingInviteCode();
+          const redeemBody = await redeemRes.json().catch(() => undefined) as Record<string, unknown> | undefined;
+          inviteNotice = buildInviteNotice(redeemBody);
+          window.dispatchEvent(new Event(WEBSITE_USAGE_EVENT));
+        } else if (isNonRetryableClientError(redeemRes.status)) {
+          clearPendingInviteCode();
+          const payload = await redeemRes.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
+          inviteNotice = { status: "error", text: payload?.error?.message?.trim() || "邀请链接未能生效，请确认链接是否有效。" };
+        }
+      } catch {
+        // 网络/临时故障保留 pendingInviteCode，且不阻断已登录用户进入
+      }
     }
     if (me.status === 403) throw new Error("当前身份已停用，无法访问这些记录。");
     if (!me.ok) throw new Error("暂时无法读取身份信息。");
-    return { kind: "ready", user: await me.json() as WebsiteUser, runtime };
+    return { kind: "ready", user: await me.json() as WebsiteUser, runtime, ...(inviteNotice ? { inviteNotice } : {}) };
   }
   connecting = (async () => navigator.locks ? await navigator.locks.request("clew.website.identity", connect) : await connect())()
     .finally(() => { connecting = undefined; });
@@ -150,11 +247,13 @@ async function postWebsiteAuth(path: string, body: Record<string, unknown>): Pro
 function ClosedGuestAccessGate({
   emailAvailable,
   runtime,
+  inviteError,
   onAuthenticated,
   onRetry,
 }: {
   emailAvailable: boolean;
   runtime: SiteRuntime;
+  inviteError?: string;
   onAuthenticated: () => void;
   onRetry: () => void;
 }) {
@@ -171,6 +270,7 @@ function ClosedGuestAccessGate({
           <p className="status-view__eyebrow">CLEW</p>
           <h1 className="page__title">当前暂未开放访问</h1>
           <p className="page__lead">当前暂未开放访客体验，且尚未配置邮箱登录服务，请稍后再试。</p>
+          {inviteError ? <p className="form-error" role="alert">{inviteError}</p> : null}
           <div className="status-view__actions">
             <Button variant="primary" onClick={onRetry}>重试</Button>
           </div>
@@ -211,6 +311,7 @@ function ClosedGuestAccessGate({
         <p className="status-view__eyebrow">CLEW</p>
         <h1 className="page__title">账号登录</h1>
         <p className="page__lead">当前暂未开放访客体验，仅支持已绑定邮箱账号登录。</p>
+        {inviteError ? <p className="form-error" role="alert">{inviteError}</p> : null}
         <form onSubmit={(event) => void submit(event)}>
           <label htmlFor="website-closed-guest-email">
             邮箱
@@ -285,6 +386,7 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
   function leave() {
     tabOwnerRef.current = null;
     try { localStorage.removeItem(OWNER); } catch { /* ignore */ }
+    clearPendingInviteCode();
     clearWebsiteDrafts();
     refresh();
   }
@@ -316,7 +418,12 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         clearWebsiteDrafts();
         setWebsiteOwner(undefined);
         setUser(undefined);
-        setState({ kind: "auth_required", emailAvailable: account.emailAvailable, runtime: account.runtime });
+        setState({
+          kind: "auth_required",
+          emailAvailable: account.emailAvailable,
+          runtime: account.runtime,
+          ...(account.inviteError ? { inviteError: account.inviteError } : {}),
+        });
         return;
       }
       let previousStorageOwner: string | null = null;
@@ -326,6 +433,10 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         || (tabOwnerRef.current !== null && tabOwnerRef.current !== account.user.id)
       ) {
         clearWebsiteDrafts();
+      }
+      // 必须在 clearWebsiteDrafts() 之后再按当前 userId 落盘邀请提示，确保首次进站不被立即清空且绝不跨账号串显。
+      if (account.inviteNotice) {
+        storeInviteNoticeForUser(account.user.id, account.inviteNotice);
       }
       tabOwnerRef.current = account.user.id;
       try { localStorage.setItem(OWNER, account.user.id); } catch { /* ignore */ }
@@ -370,6 +481,7 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
       <ClosedGuestAccessGate
         emailAvailable={state.emailAvailable}
         runtime={state.runtime}
+        inviteError={state.inviteError}
         onAuthenticated={refresh}
         onRetry={refresh}
       />

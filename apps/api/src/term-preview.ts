@@ -174,7 +174,11 @@ export class ResearchTermPreviewService {
     }
     const now = selection.createdAt;
     const mode = resolveExplanationMode(this.options.weakMarkerPreferences?.());
-    const nodePreferences = node.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
+    const savedNodePreferences = node.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
+    const replacedSelection = this.options.research.fallbackDeletedPlatformSelection(savedNodePreferences.modelSelection);
+    const nodePreferences = replacedSelection && replacedSelection !== savedNodePreferences.modelSelection
+      ? { ...savedNodePreferences, modelSelection: replacedSelection }
+      : savedNodePreferences;
     const executionIntent = await this.resolveModeExecutionIntent(nodePreferences, mode);
     const preview: ResearchTermPreviewRecord = {
       executionIntent,
@@ -258,7 +262,11 @@ export class ResearchTermPreviewService {
     const recovered = current.expansionError?.code === "quota_exhausted"
       ? await this.options.research.resolveQuotaRecoveryPreferences(current.nodeId)
       : undefined;
-    const nodePreferences = recovered ?? node?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
+    const savedNodePreferences = recovered ?? node?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
+    const replacedSelection = this.options.research.fallbackDeletedPlatformSelection(savedNodePreferences.modelSelection);
+    const nodePreferences = replacedSelection && replacedSelection !== savedNodePreferences.modelSelection
+      ? { ...savedNodePreferences, modelSelection: replacedSelection }
+      : savedNodePreferences;
     const executionIntent = await this.resolveModeExecutionIntent(nodePreferences, "detailed");
     let queued: ResearchTermPreviewRecord;
     try {
@@ -323,6 +331,14 @@ export class ResearchTermPreviewService {
         });
         reroutedIntent = this.options.research.mergeFrozenIntentFieldsOnRecovery(resolved, current.executionIntent);
       }
+    }
+    if (!reroutedIntent && current.executionIntent) {
+      reroutedIntent = await this.options.research.refreshStaleModelIntent(current.executionIntent, (prefs) =>
+        this.resolveModeExecutionIntent(prefs, current.mode ?? "compact", {
+          omitPersonalization: true,
+          omitVisualization: true,
+        }),
+      );
     }
     const retried = await this.store.resetResearchTermPreview(
       current,
@@ -503,7 +519,11 @@ export class ResearchTermPreviewService {
       this.active -= 1;
       const terminal = this.store.getResearchTermPreview(id);
       if (terminal && (terminal.status === "completed" || terminal.status === "failed")) {
-        await Promise.resolve(this.options.onPreviewTerminal?.(terminal)).catch(() => undefined);
+        try {
+          await this.options.onPreviewTerminal?.(terminal);
+        } catch {
+          // 观测回调失败不得影响预览终态或释放逻辑。
+        }
       }
     }
   }

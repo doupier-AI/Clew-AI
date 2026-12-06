@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { access, mkdir, rm, lstat } from "node:fs/promises";
+import { access, mkdir, rm, lstat, stat } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -265,6 +265,15 @@ export class WebsiteRuntimes {
   hasRuntime(userId: string): boolean {
     return this.runtimes.has(userId) || this.loaded.has(userId);
   }
+  getLoaded(userId: string): WebsiteUserRuntime | undefined {
+    return this.loaded.get(userId);
+  }
+  get networkFetch(): typeof fetch {
+    return this.network.fetch;
+  }
+  syncPersonalProviderStatus(userId: string, store: SqliteStore): void {
+    this.syncHasPersonalProvider(userId, store);
+  }
   activeRuntimeCount(): number {
     return this.loaded.size;
   }
@@ -294,7 +303,7 @@ export class WebsiteRuntimes {
         void pending.catch(() => { if (this.runtimes.get(userId) === pending) this.runtimes.delete(userId); });
       }
       const runtime = await pending;
-      await this.syncConnections(runtime);
+      await runtime.manage(() => this.syncConnections(runtime));
       runtime.touch();
       if (this.loaded.size > this.maxActiveRuntimes) {
         await this.evictIdle(userId);
@@ -389,7 +398,9 @@ export class WebsiteRuntimes {
       await service.restoreModelGateway();
       this.syncHasPersonalProvider(account.userId, store);
       this.accounts.requireActive(account.userId);
-      if (this.closing) throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+      if (this.closing || this.closingUsers.has(account.userId)) {
+        throw new WebsiteError(503, "maintenance", "服务正在维护，请稍后重试。");
+      }
       service.resumeBackgroundTasks();
       this.loaded.set(account.userId, runtime);
       runtime.touch();
@@ -426,9 +437,13 @@ export class WebsiteRuntimes {
       await store.saveSetting("ai_consent", "true"); await store.saveSetting("ai_configured", "true"); changedAny = true;
     }
     // Remove deleted platform connections cleanly from user runtime stores.
+    const translationRouteBefore = runtime.store.listModelPurposeRoutes().find((route) => route.purpose === "translation");
     for (const existing of runtime.store.listProviderProfiles()) {
       if (existing.managedBy === "platform" && !activeIds.has(existing.id)) {
         await runtime.store.deleteProviderProfile(existing.id);
+        if (translationRouteBefore?.profileId === existing.id) {
+          await runtime.store.saveSetting("translation_route_initialized", "");
+        }
         changedAny = true;
       }
     }
@@ -699,7 +714,8 @@ export class WebsiteRuntimes {
       if (!(await access(dbPath).then(() => true, () => false))) continue;
       let db: DatabaseSync | undefined;
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true });
+        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+        db.exec("PRAGMA cache_size = -1000; PRAGMA mmap_size = 0;");
         const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_profiles'").get();
         if (!table) continue;
         const rows = db.prepare("SELECT record_json FROM provider_profiles").all() as Array<{ record_json: string }>;
@@ -734,8 +750,11 @@ export class WebsiteRuntimes {
   async hasPendingRecoveryWork(account: WebsiteAccount): Promise<boolean> {
     const dbPath = defaultDataPaths(this.directory(account)).database;
     if (!(await access(dbPath).then(() => true, () => false))) return false;
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const walStat = await stat(`${dbPath}-wal`).catch(() => undefined);
+    let db: DatabaseSync | undefined;
     try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+      db.exec("PRAGMA cache_size = -1000; PRAGMA mmap_size = 0;");
       const tables = new Set(
         (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
           .map((row) => row.name),
@@ -754,8 +773,28 @@ export class WebsiteRuntimes {
         if (tables.has(table) && db.prepare(sql).get() !== undefined) return true;
       }
       return false;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const errcode = (error as { errcode?: number })?.errcode;
+      const needsWalRecovery =
+        (walStat !== undefined && walStat.size > 0)
+        || /readonly|recovery/i.test(msg)
+        || (typeof errcode === "number" && (errcode & 0xff) === 8);
+      if (needsWalRecovery) {
+        // 非正常退出后存在未 checkpoint 的 WAL：转为读写打开以完成 WAL 恢复与待续任务扫描。
+        return true;
+      }
+      console.warn("Skipping startup recovery scan for account", {
+        userId: account.userId,
+        code: (error as { code?: string })?.code ?? "unknown",
+      });
+      return false;
     } finally {
-      db.close();
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors after corrupt or locked handle.
+      }
     }
   }
   async recoverPendingAccounts(options: { concurrency?: number } = {}): Promise<number> {
@@ -776,8 +815,16 @@ export class WebsiteRuntimes {
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (!this.closing && cursor < pendingAccounts.length) {
         const account = pendingAccounts[cursor++]!;
-        await this.get(account.userId);
-        recovered += 1;
+        try {
+          await this.get(account.userId);
+          recovered += 1;
+        } catch (error) {
+          if (this.closing) break;
+          console.warn("Skipping failed startup recovery for account", {
+            userId: account.userId,
+            code: (error as { code?: string })?.code ?? "unknown",
+          });
+        }
       }
     }));
     return recovered;
@@ -789,16 +836,28 @@ export class WebsiteRuntimes {
     }
     const dbPath = defaultDataPaths(this.directory(account)).database;
     if (!(await access(dbPath).then(() => true, () => false))) return false;
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    let db: DatabaseSync | undefined;
     try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+      db.exec("PRAGMA cache_size = -1000; PRAGMA mmap_size = 0;");
       const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_sessions' LIMIT 1").get();
       if (!hasTable) return false;
       const hit = db.prepare(
         "SELECT 1 FROM research_sessions WHERE json_extract(record_json, '$.trashedAt') IS NOT NULL AND json_extract(record_json, '$.trashedAt') <= ? LIMIT 1",
       ).get(cutoffIso);
       return hit !== undefined;
+    } catch (error) {
+      console.warn("Skipping expired trash scan for account", {
+        userId: account.userId,
+        code: (error as { code?: string })?.code ?? "unknown",
+      });
+      return false;
     } finally {
-      db.close();
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
     }
   }
   async evictIdle(protectUserId?: string): Promise<number> {
@@ -852,15 +911,18 @@ export class WebsiteRuntimes {
     const pending = this.runtimes.get(userId);
     const loadedRuntime = this.loaded.get(userId);
     if (!pending && !loadedRuntime) {
-      await existingClose;
+      await existingClose?.catch(() => undefined);
       return;
     }
     this.runtimes.delete(userId);
     this.loaded.delete(userId);
     const closeTask = (async () => {
       if (existingClose) await existingClose.catch(() => undefined);
-      const runtime = loadedRuntime ?? await pending!;
-      await runtime.close(reason);
+      const runtime = loadedRuntime ?? await pending!.catch(() => undefined);
+      if (runtime) {
+        if (this.loaded.get(userId) === runtime) this.loaded.delete(userId);
+        await runtime.close(reason);
+      }
     })().finally(() => {
       if (this.closingUsers.get(userId) === closeTask) this.closingUsers.delete(userId);
     });
@@ -881,7 +943,8 @@ export class WebsiteRuntimes {
       this.evictionTimer = undefined;
     }
     await this.activeEviction?.catch(() => undefined);
-    for (const id of [...this.runtimes.keys()]) await this.closeUser(id, "server_shutdown");
+    const ids = new Set([...this.runtimes.keys(), ...this.loaded.keys()]);
+    await Promise.allSettled([...ids].map((id) => this.closeUser(id, "server_shutdown")));
     await Promise.allSettled([...this.closingUsers.values()]);
     await this.network.close();
   }

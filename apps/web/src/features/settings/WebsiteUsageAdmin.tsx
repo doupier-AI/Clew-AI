@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { KNOWN_CALL_PURPOSES } from "@clew/capture-contracts";
 import { websiteApi } from "../auth/website-session";
 import { SegmentedControl, Select, StatusBadge } from "../../components/ui";
@@ -202,18 +202,27 @@ export function WebsiteUsageAdmin({
   const [usageEvidence, setUsageEvidence] = useState<Record<string, string>>({});
   const [eventIds, setEventIds] = useState<Record<string, string>>({});
 
+  const refreshSeqRef = useRef(0);
+
   useEffect(() => {
     setViewMode(initialViewMode);
   }, [initialViewMode]);
 
-  async function refresh(options: { append?: boolean; cursor?: string | null; filtersOverride?: Record<string, string> } = {}) {
-    if (options.append) setLoadingMore(true);
+  async function refresh(options: { append?: boolean; cursor?: string | null; filtersOverride?: Record<string, string>; viewModeOverride?: "all" | "pending" | "test" } = {}) {
+    const seq = ++refreshSeqRef.current;
+    const effectiveMode = options.viewModeOverride ?? viewMode;
+    setLoadingMore(Boolean(options.append));
+    if (!options.append) {
+      setNextCursor(null);
+      setHasMore(false);
+    }
     try {
       const activeFilters = options.filtersOverride ?? filters;
       const query = new URLSearchParams(
-        Object.entries(activeFilters).filter(([key, value]) => value && (key !== "testRunId" || viewMode === "test")),
+        Object.entries(activeFilters).filter(([key, value]) => value && (key !== "testRunId" || effectiveMode === "test")),
       );
-      if (viewMode === "test") query.set("testOnly", "1");
+      if (effectiveMode === "test") query.set("testOnly", "1");
+      if (effectiveMode === "pending") query.set("status", "unknown");
       query.set("limit", "100");
       if (options.cursor) query.set("cursor", options.cursor);
       const page = await websiteApi<{
@@ -222,6 +231,7 @@ export function WebsiteUsageAdmin({
         nextCursor?: string | null;
         hasMore?: boolean;
       }>(`/v1/admin/usage?${query}`);
+      if (seq !== refreshSeqRef.current) return;
       setRows((prev) => {
         if (!options.append) return page.requests;
         const seen = new Set(prev.map((item) => item.physicalRequestId));
@@ -232,9 +242,10 @@ export function WebsiteUsageAdmin({
       setHasMore(Boolean(page.hasMore));
       setError("");
     } catch (cause) {
+      if (seq !== refreshSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : "费用读取失败。");
     } finally {
-      if (options.append) setLoadingMore(false);
+      if (seq === refreshSeqRef.current) setLoadingMore(false);
     }
   }
 
@@ -250,8 +261,13 @@ export function WebsiteUsageAdmin({
     setError("");
     setMessage("");
     try {
-      const selectedCurrency = currencies[callId] ?? unknownCalls.find((c) => c.id === callId)?.currency ?? "CNY";
-      const selectedRate = exchangeRates[callId] ?? "";
+      const targetCall = unknownCalls.find((c) => c.id === callId);
+      const originalCurrency = targetCall?.currency ?? "CNY";
+      const selectedCurrency = currencies[callId] ?? originalCurrency;
+      const defaultRate = selectedCurrency === originalCurrency && targetCall?.cnyPerUnit !== undefined
+        ? String(targetCall.cnyPerUnit)
+        : "";
+      const selectedRate = exchangeRates[callId] ?? defaultRate;
       const hasAmount = Boolean(actual[callId]?.trim());
       await websiteApi("/v1/admin/billing/reconcile", "POST", {
         callId,
@@ -291,8 +307,8 @@ export function WebsiteUsageAdmin({
 
   const testMode = viewMode === "test";
   useEffect(() => {
-    void refresh();
-  }, [testMode]);
+    void refresh({ viewModeOverride: viewMode });
+  }, [viewMode]);
 
   const displayedRows = useMemo(() => {
     if (viewMode === "pending") return rows.filter((row) => row.status === "unknown");
@@ -335,8 +351,12 @@ export function WebsiteUsageAdmin({
           ) : (
             <div className="settings-stack">
               {unknownCalls.map((call) => {
-                const selectedCurrency = currencies[call.id] ?? call.currency ?? "CNY";
-                const selectedRate = exchangeRates[call.id] ?? (call.cnyPerUnit !== undefined ? String(call.cnyPerUnit) : "");
+                const originalCurrency = call.currency ?? "CNY";
+                const selectedCurrency = currencies[call.id] ?? originalCurrency;
+                const defaultRate = selectedCurrency === originalCurrency && call.cnyPerUnit !== undefined
+                  ? String(call.cnyPerUnit)
+                  : "";
+                const selectedRate = exchangeRates[call.id] ?? defaultRate;
                 const extraCurrency = call.currency?.trim();
                 const currencyOptions = [
                   { value: "CNY", label: "CNY（人民币）" },
@@ -525,7 +545,8 @@ export function WebsiteUsageAdmin({
             <span className="admin-field__label">终态筛选</span>
             <Select
               ariaLabel="终态筛选"
-              value={filters.status ?? ""}
+              disabled={viewMode === "pending"}
+              value={viewMode === "pending" ? "unknown" : (filters.status ?? "")}
               options={STATUS_FILTER_OPTIONS}
               onChange={(next) => setFilters({ ...filters, status: next })}
             />
@@ -674,8 +695,8 @@ export function WebsiteUsageAdmin({
         <div className="settings-row__inline" style={{ justifyContent: "space-between", marginTop: "12px" }}>
           <span className="settings-note">
             {total !== undefined
-              ? `共 ${total} 条调用记录 · 已加载 ${rows.length} 条`
-              : `已加载 ${rows.length} 条`}
+              ? `共 ${total} 条调用记录 · 已加载 ${displayedRows.length} 条`
+              : `已加载 ${displayedRows.length} 条`}
           </span>
           {hasMore && nextCursor ? (
             <button

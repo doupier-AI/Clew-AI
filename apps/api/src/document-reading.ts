@@ -80,6 +80,7 @@ export interface DocumentReadingServiceOptions {
   markerPreferences?: () => ResearchDocumentMarkerTaskRecord["markerPreferences"];
   personalization?: () => PersonalizationPreferences;
   translationRoute?: () => Promise<{ model: DocumentTranslationModel; thinking?: ThinkingExecution }>;
+  translationRouteForSelection?: (selection: ModelSelection) => Promise<{ model: DocumentTranslationModel; thinking?: ThinkingExecution }>;
   onExplanationGrown?: (task: ResearchTaskRecord) => Promise<void>;
   /** 文档划词解释进入终态（completed / failed / stopped）后的只读观测回调。 */
   onExplanationTerminal?: (explanation: ResearchDocumentExplanationRecord) => void | Promise<void>;
@@ -268,16 +269,35 @@ export class DocumentReadingService {
     let continuingRoute: { model: DocumentTranslationModel; thinking?: ThinkingExecution } | undefined = continuing
       ? { model: continuing.model, thinking: continuing.thinking }
       : undefined;
-    if (continuing && (continuing.error?.code === "quota_exhausted" || continuing.error?.code === "length_limit") && this.options.translationRoute) {
-      const candidate = await this.options.translationRoute().catch(() => undefined);
+    if (continuing && this.options.translationRoute) {
       const originalWasPlatform = this.research.isPlatformConnection(continuing.model.connectionId);
-      const candidateIsPlatform = this.research.isPlatformConnection(candidate?.model.connectionId);
-      if (continuing.error.code === "quota_exhausted") {
-        if (candidate?.model.connectionId && !candidateIsPlatform) {
+      const needsQuotaOrLengthReroute = continuing.error?.code === "quota_exhausted" || continuing.error?.code === "length_limit";
+      const needsStaleRefresh = !needsQuotaOrLengthReroute && !this.research.isModelIntentCurrent(continuing.model);
+      if (needsQuotaOrLengthReroute || needsStaleRefresh) {
+        const candidate = await this.options.translationRoute().catch(() => undefined);
+        const candidateIsPlatform = this.research.isPlatformConnection(candidate?.model.connectionId);
+        if (continuing.error?.code === "quota_exhausted") {
+          if (candidate?.model.connectionId && !candidateIsPlatform) {
+            continuingRoute = candidate;
+          }
+        } else if (needsQuotaOrLengthReroute) {
+          if (candidate && (originalWasPlatform || !candidateIsPlatform)) {
+            continuingRoute = candidate;
+          }
+        } else if (candidate && originalWasPlatform === candidateIsPlatform) {
           continuingRoute = candidate;
+        } else if (originalWasPlatform && this.options.translationRouteForSelection) {
+          const replacement = this.research.findEnabledPlatformSelection({
+            provider: continuing.model.provider,
+            model: continuing.model.model,
+          });
+          if (replacement) {
+            const fallback = await this.options.translationRouteForSelection(replacement).catch(() => undefined);
+            if (fallback && this.research.isPlatformConnection(fallback.model.connectionId)) {
+              continuingRoute = fallback;
+            }
+          }
         }
-      } else if (candidate && (originalWasPlatform || !candidateIsPlatform)) {
-        continuingRoute = candidate;
       }
     }
     const route = continuingRoute
@@ -317,10 +337,30 @@ export class DocumentReadingService {
     if (task.generation !== document.translationGeneration) throw new ResearchConflictError("Translation task was superseded");
     if (task.status !== "failed" || !task.retryable) throw new ResearchConflictError("Translation task is not retryable");
     let rerouted: { model: DocumentTranslationModel; thinking?: ThinkingExecution } | undefined;
-    if (task.error?.code === "quota_exhausted" && this.options.translationRoute) {
-      const candidate = await this.options.translationRoute().catch(() => undefined);
-      if (candidate?.model.connectionId && !this.research.isPlatformConnection(candidate.model.connectionId)) {
-        rerouted = candidate;
+    if (this.options.translationRoute) {
+      if (task.error?.code === "quota_exhausted") {
+        const candidate = await this.options.translationRoute().catch(() => undefined);
+        if (candidate?.model.connectionId && !this.research.isPlatformConnection(candidate.model.connectionId)) {
+          rerouted = candidate;
+        }
+      } else if (!this.research.isModelIntentCurrent(task.model)) {
+        const candidate = await this.options.translationRoute().catch(() => undefined);
+        const originalWasPlatform = this.research.isPlatformConnection(task.model.connectionId);
+        const candidateIsPlatform = this.research.isPlatformConnection(candidate?.model.connectionId);
+        if (candidate && originalWasPlatform === candidateIsPlatform) {
+          rerouted = candidate;
+        } else if (originalWasPlatform && this.options.translationRouteForSelection) {
+          const replacement = this.research.findEnabledPlatformSelection({
+            provider: task.model.provider,
+            model: task.model.model,
+          });
+          if (replacement) {
+            const fallback = await this.options.translationRouteForSelection(replacement).catch(() => undefined);
+            if (fallback && this.research.isPlatformConnection(fallback.model.connectionId)) {
+              rerouted = fallback;
+            }
+          }
+        }
       }
     }
     const queued = {
@@ -390,7 +430,11 @@ export class DocumentReadingService {
     const existing = this.store.findResearchDocumentExplanation(document.id, markerKey);
     if (existing) return existing;
     const mode = resolveExplanationMode(this.options.markerPreferences?.());
-    const rootPreferences = normalizeComposerPreferences(this.store.getResearchNode(document.rootNodeId)?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES);
+    const savedRootPreferences = normalizeComposerPreferences(this.store.getResearchNode(document.rootNodeId)?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES);
+    const replacedSelection = this.research.fallbackDeletedPlatformSelection(savedRootPreferences.modelSelection);
+    const rootPreferences = replacedSelection && replacedSelection !== savedRootPreferences.modelSelection
+      ? { ...savedRootPreferences, modelSelection: replacedSelection }
+      : savedRootPreferences;
     const intent = await this.resolveExplanationExecutionIntent(rootPreferences, mode);
     const now = new Date().toISOString();
     const record: ResearchDocumentExplanationRecord = {
@@ -481,9 +525,13 @@ export class DocumentReadingService {
     const recovered = current.expansionError?.code === "quota_exhausted"
       ? await this.research.resolveQuotaRecoveryPreferences(document.rootNodeId)
       : undefined;
-    const rootPreferences = normalizeComposerPreferences(
+    const savedRootPreferences = normalizeComposerPreferences(
       recovered ?? this.store.getResearchNode(document.rootNodeId)?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES,
     );
+    const replacedSelection = this.research.fallbackDeletedPlatformSelection(savedRootPreferences.modelSelection);
+    const rootPreferences = replacedSelection && replacedSelection !== savedRootPreferences.modelSelection
+      ? { ...savedRootPreferences, modelSelection: replacedSelection }
+      : savedRootPreferences;
     const intent = await this.resolveExplanationExecutionIntent(rootPreferences, "detailed");
     const now = new Date().toISOString();
     const queued: ResearchDocumentExplanationRecord = {
@@ -523,6 +571,15 @@ export class DocumentReadingService {
         );
         reroutedIntent = this.research.mergeFrozenIntentFieldsOnRecovery(resolved, record.executionIntent);
       }
+    }
+    if (!reroutedIntent && record.executionIntent) {
+      reroutedIntent = await this.research.refreshStaleModelIntent(record.executionIntent, (prefs) =>
+        this.resolveExplanationExecutionIntent(
+          normalizeComposerPreferences(prefs),
+          record.mode ?? "compact",
+          { omitPersonalization: true, omitVisualization: true },
+        ),
+      );
     }
     const now = new Date().toISOString();
     const queued: ResearchDocumentExplanationRecord = {
@@ -1257,7 +1314,11 @@ export class DocumentReadingService {
             const savePromise = this.store.saveResearchDocumentExplanation(next);
             this.pushExplanationEvent(id, { type: "completed", explanation: next, createdAt: now });
             await savePromise;
-            await Promise.resolve(this.options.onExplanationTerminal?.(next)).catch(() => undefined);
+            try {
+              await this.options.onExplanationTerminal?.(next);
+            } catch {
+              // 观测回调失败不得覆写已完成解释终态。
+            }
           },
         },
         controller.signal,
@@ -1296,7 +1357,11 @@ export class DocumentReadingService {
       this.pushExplanationEvent(id, { type: "failed", explanation: settled, createdAt: now });
       await savePromise;
       if (settled.status === "failed") {
-        await Promise.resolve(this.options.onExplanationTerminal?.(settled)).catch(() => undefined);
+        try {
+          await this.options.onExplanationTerminal?.(settled);
+        } catch {
+          // 观测回调失败不得影响失败终态保存。
+        }
       }
     } finally {
       this.controllers.delete(id);

@@ -65,7 +65,7 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY, email TEXT, emailVerified INTEGER DEFAULT 0, isAnonymous INTEGER DEFAULT 1);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 11);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 12);
 
     // Verify Schema v11 unique & composite indexes exist.
     const challengeIndexes = (db.prepare("PRAGMA index_list(website_trial_challenges)").all() as Array<{ name: string }>).map(r => r.name);
@@ -145,6 +145,24 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
         table: "website_physical_requests",
         sql: "SELECT user_id FROM website_physical_requests WHERE test_run_id IS NULL AND record_kind IS NULL AND created_at >= ? AND created_at <= ? AND funding_source = 'platform'",
         params: ["2026-12-01T00:00:00.000Z", "2026-12-04T23:59:59.999Z"],
+      },
+      {
+        name: "website_invites lookup by code_hmac",
+        table: "website_invites",
+        sql: "SELECT id FROM website_invites WHERE code_hmac = ?",
+        params: ["invite-hmac"],
+      },
+      {
+        name: "website_invite_claims lookup by (invite_id, user_id)",
+        table: "website_invite_claims",
+        sql: "SELECT 1 AS hit FROM website_invite_claims WHERE invite_id = ? AND user_id = ? LIMIT 1",
+        params: ["inv-1", "user-1"],
+      },
+      {
+        name: "website_invite_claims lookup by (invite_id, device_nonce_hmac)",
+        table: "website_invite_claims",
+        sql: "SELECT 1 AS hit FROM website_invite_claims WHERE invite_id = ? AND device_nonce_hmac = ? LIMIT 1",
+        params: ["inv-1", "dev-hmac"],
       },
     ];
 

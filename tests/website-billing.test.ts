@@ -248,7 +248,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 11);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 12);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +260,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -369,7 +369,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
       `);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
       const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(accountCols.includes("has_personal_provider"));
       const replayedBilling = new WebsiteBilling(db, accounts);
@@ -393,7 +393,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
       const v9Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v9Tables.has("website_trial_grants"));
       assert.ok(v9Tables.has("website_trial_challenges"));
@@ -407,7 +407,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
       const v10Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v10Tables.has("website_wallet_adjustments"));
       assert.ok(v10Tables.has("website_email_bonus_claims"));
@@ -422,7 +422,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       db.prepare("INSERT INTO website_email_bonus_claims VALUES ('hmac-2', 'alice', 1000000, '2026-12-02T00:00:00.000Z')").run();
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 11);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
       assert.equal(
         (db.prepare("SELECT COUNT(*) AS n FROM website_email_bonus_claims WHERE user_id = 'alice'").get() as { n: number }).n,
         1,
@@ -430,6 +430,9 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       );
       const v11ChallengeIdx = (db.prepare("PRAGMA index_list(website_trial_challenges)").all() as Array<{ name: string }>).map(r => r.name);
       assert.ok(v11ChallengeIdx.includes("website_trial_challenges_ip_pending_idx"));
+      const v12Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
+      assert.ok(v12Tables.has("website_invites"));
+      assert.ok(v12Tables.has("website_invite_claims"));
 
       db.prepare('INSERT INTO "user" VALUES (?,?)').run("lazy-check", "lazy@example.com");
       accounts.ensure({ id: "lazy-check", email: "lazy@example.com", emailVerified: true });

@@ -1,9 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type {
+  WebsiteInviteCreateResult,
+  WebsiteInviteRecord,
+  WebsiteInviteRedeemResult,
+  WebsiteInviteRedeemStatus,
+} from "@clew/capture-contracts";
 import { ModelProviderHttpError, resolveModelBudgetLimits, sanitizeSensitiveText, type ProviderUsage, type PhysicalRequestRecord } from "@clew/model-gateway";
 import { WebsiteAccounts, WebsiteError, type WebsiteAccount } from "./accounts.js";
+import type { WebsiteSecrets } from "./crypto.js";
 import {
   defaultAntiAbuseConfig,
+  hmacClientIp,
+  hmacClientSubnet,
+  hmacDeviceNonce,
+  hmacFingerprint,
+  hmacInviteCode,
   normalizeAntiAbuseConfig,
   trialGrantDecisionReason,
   validateAntiAbuseConfigInput,
@@ -62,6 +74,7 @@ export interface GuestProvisionResult {
   grantedCny: number;
   decision: TrialGrantDecision;
   reason?: string;
+  inviteResult?: WebsiteInviteRedeemResult;
 }
 
 export interface AdmissionPlan {
@@ -224,11 +237,20 @@ export class WebsiteBilling {
     clientIp?: string;
     antiAbuseInput: AnonymousSignInAntiAbuseInput;
     verifierResult: AntiAbuseChallengeResult;
+    inviteCode?: string;
+    secrets?: WebsiteSecrets;
     now?: Date;
   }): GuestProvisionResult {
     const now = input.now ?? new Date();
     const nowIso = now.toISOString();
     return this.transaction(() => {
+      const cfg = this.config();
+      const trimmedInvite = typeof input.inviteCode === "string" ? input.inviteCode.trim() : "";
+      const existingAccount = this.accounts.get(input.user.id);
+      if (!existingAccount && !cfg.guestAccessEnabled && !(trimmedInvite && input.secrets)) {
+        throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+      }
+
       const account = this.accounts.ensure(input.user);
       this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(account.userId);
 
@@ -246,7 +268,79 @@ export class WebsiteBilling {
         };
       }
 
-      const cfg = this.config();
+      let inviteResult: WebsiteInviteRedeemResult | undefined;
+      if (trimmedInvite && input.secrets) {
+        const redeemed = this.redeemInviteInTransaction({
+          userId: account.userId,
+          inviteCode: trimmedInvite,
+          deviceNonce: input.antiAbuseInput.deviceNonce,
+          secrets: input.secrets,
+          now,
+          isProvisioning: true,
+        });
+        inviteResult = redeemed.result;
+        if (redeemed.result.status === "redeemed" && redeemed.grantedMicroCny > 0) {
+          input.antiAbuse.recordGrantInTransaction(
+            account.userId,
+            {
+              decision: "invite_granted",
+              granted: true,
+              powDifficulty: 0,
+              deviceNonceHmac: hmacDeviceNonce(input.secrets, input.antiAbuseInput.deviceNonce),
+              fingerprintHmac: hmacFingerprint(input.secrets, input.antiAbuseInput.fingerprint),
+              ipHmac: hmacClientIp(input.secrets, input.clientIp),
+              subnetHmac: hmacClientSubnet(input.secrets, input.clientIp),
+            },
+            redeemed.grantedMicroCny,
+            nowIso,
+          );
+          return {
+            account,
+            grantedMicroCny: redeemed.grantedMicroCny,
+            grantedCny: redeemed.grantedMicroCny / MONEY_SCALE,
+            decision: "invite_granted",
+            inviteResult,
+          };
+        }
+        if (!existingAccount && !cfg.guestAccessEnabled) {
+          // 关闭公网访客入口且专属邀请未核销（含并发抢占最后名额失败）时整体回滚，不留任何孤儿账号/钱包且绝不泄漏公网 trialCny。
+          throw new WebsiteError(
+            403,
+            "guest_access_disabled",
+            redeemed.result.reason ?? "当前暂未开放访客体验，请使用邮箱登录。",
+          );
+        }
+        if (redeemed.result.status === "already_claimed") {
+          // 同一设备重复重放同一邀请口令时，绝不静默降级领取公网 trialCny。
+          input.antiAbuse.recordGrantInTransaction(
+            account.userId,
+            {
+              decision: "already_claimed",
+              granted: false,
+              powDifficulty: 0,
+              deviceNonceHmac: hmacDeviceNonce(input.secrets, input.antiAbuseInput.deviceNonce),
+              fingerprintHmac: hmacFingerprint(input.secrets, input.antiAbuseInput.fingerprint),
+              ipHmac: hmacClientIp(input.secrets, input.clientIp),
+              subnetHmac: hmacClientSubnet(input.secrets, input.clientIp),
+            },
+            0,
+            nowIso,
+          );
+          return {
+            account,
+            grantedMicroCny: 0,
+            grantedCny: 0,
+            decision: "already_claimed",
+            ...(redeemed.result.reason ? { reason: redeemed.result.reason } : {}),
+            inviteResult,
+          };
+        }
+      }
+
+      if (!cfg.guestAccessEnabled) {
+        throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+      }
+
       const evaluation = input.antiAbuse.evaluateInTransaction({
         clientIp: input.clientIp,
         antiAbuseInput: input.antiAbuseInput,
@@ -284,8 +378,375 @@ export class WebsiteBilling {
         grantedCny: grantedMicroCny / MONEY_SCALE,
         decision,
         ...(reason ? { reason } : {}),
+        ...(inviteResult ? { inviteResult } : {}),
       };
     });
+  }
+
+  private mapInviteRow(row: {
+    id: string;
+    label: string;
+    code_prefix: string;
+    grant_micro_cny: number;
+    max_uses: number;
+    used_count: number;
+    enabled: number;
+    expires_at: string | null;
+    created_at: string;
+    revoked_at: string | null;
+  }, nowMs: number): WebsiteInviteRecord {
+    const enabled = row.enabled === 1 && !row.revoked_at;
+    const notExpired = !row.expires_at || Date.parse(row.expires_at) > nowMs;
+    const active = enabled && notExpired && row.used_count < row.max_uses;
+    return {
+      id: row.id,
+      label: row.label,
+      codePrefix: row.code_prefix,
+      grantCny: row.grant_micro_cny / MONEY_SCALE,
+      maxUses: row.max_uses,
+      usedCount: row.used_count,
+      enabled,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+      revokedAt: row.revoked_at,
+      active,
+    };
+  }
+
+  createInvite(input: {
+    label: string;
+    grantCny: number;
+    maxUses: number;
+    expiresAt?: string | null;
+    adminUserId: string;
+    origin: string;
+    secrets: WebsiteSecrets;
+    now?: Date;
+  }): WebsiteInviteCreateResult {
+    const label = typeof input.label === "string" ? input.label.trim() : "";
+    if (!label || label.length > 80) {
+      throw new WebsiteError(400, "invalid_request", "请填写 1 到 80 字的邀请链接备注。");
+    }
+    if (typeof input.grantCny !== "number" || !Number.isFinite(input.grantCny)) {
+      throw new WebsiteError(400, "invalid_amount", "单人赠送额度必须为有效数字。");
+    }
+    const grantMicroCny = money(input.grantCny);
+    if (grantMicroCny <= 0 || input.grantCny > 10_000) {
+      throw new WebsiteError(400, "invalid_amount", "单人赠送额度必须大于 0 且不超过 10000 元。");
+    }
+    if (typeof input.maxUses !== "number" || !Number.isInteger(input.maxUses) || input.maxUses < 1 || input.maxUses > 10_000) {
+      throw new WebsiteError(400, "invalid_request", "最多使用人数必须为 1 到 10000 的整数。");
+    }
+    const now = input.now ?? new Date();
+    let expiresAt: string | null = null;
+    if (input.expiresAt !== undefined && input.expiresAt !== null && String(input.expiresAt).trim() !== "") {
+      const parsed = Date.parse(String(input.expiresAt).trim());
+      if (!Number.isFinite(parsed) || parsed <= now.getTime()) {
+        throw new WebsiteError(400, "invalid_request", "过期时间必须晚于当前时间。");
+      }
+      expiresAt = new Date(parsed).toISOString();
+    }
+    const id = randomUUID();
+    const code = `clw_${randomBytes(18).toString("base64url")}`;
+    const codeHmac = hmacInviteCode(input.secrets, code);
+    if (!codeHmac) throw new WebsiteError(500, "internal_error", "无法生成邀请口令。");
+    const codePrefix = code.slice(0, 10);
+    const createdAt = now.toISOString();
+    this.database.prepare(`
+      INSERT INTO website_invites(
+        id, label, code_hmac, code_prefix, grant_micro_cny, max_uses, used_count, enabled, expires_at, created_by_user_id, created_at, revoked_at
+      ) VALUES (?,?,?,?,?,?,0,1,?,?,?,NULL)
+    `).run(id, label, codeHmac, codePrefix, grantMicroCny, input.maxUses, expiresAt, input.adminUserId, createdAt);
+    const invite: WebsiteInviteRecord = {
+      id,
+      label,
+      codePrefix,
+      grantCny: grantMicroCny / MONEY_SCALE,
+      maxUses: input.maxUses,
+      usedCount: 0,
+      enabled: true,
+      expiresAt,
+      createdAt,
+      revokedAt: null,
+      active: true,
+    };
+    const baseOrigin = input.origin.replace(/\/+$/, "");
+    return {
+      invite,
+      code,
+      shareUrl: `${baseOrigin}/?invite=${encodeURIComponent(code)}`,
+    };
+  }
+
+  listInvites(now: Date = new Date()): WebsiteInviteRecord[] {
+    const rows = this.database.prepare(`
+      SELECT id, label, code_prefix, grant_micro_cny, max_uses, used_count, enabled, expires_at, created_at, revoked_at
+      FROM website_invites
+      ORDER BY created_at DESC
+      LIMIT 200
+    `).all() as Array<{
+      id: string;
+      label: string;
+      code_prefix: string;
+      grant_micro_cny: number;
+      max_uses: number;
+      used_count: number;
+      enabled: number;
+      expires_at: string | null;
+      created_at: string;
+      revoked_at: string | null;
+    }>;
+    const nowMs = now.getTime();
+    return rows.map((row) => this.mapInviteRow(row, nowMs));
+  }
+
+  setInviteEnabled(id: string, enabled: boolean, now: Date = new Date()): WebsiteInviteRecord {
+    const trimmedId = id.trim();
+    if (!trimmedId) throw new WebsiteError(400, "invalid_request", "缺少邀请链接 ID。");
+    const revokedAt = enabled ? null : now.toISOString();
+    const res = this.database.prepare(
+      "UPDATE website_invites SET enabled = ?, revoked_at = ? WHERE id = ?",
+    ).run(enabled ? 1 : 0, revokedAt, trimmedId);
+    if (res.changes === 0) throw new WebsiteError(404, "not_found", "邀请链接不存在。");
+    const row = this.database.prepare(`
+      SELECT id, label, code_prefix, grant_micro_cny, max_uses, used_count, enabled, expires_at, created_at, revoked_at
+      FROM website_invites WHERE id = ?
+    `).get(trimmedId) as {
+      id: string;
+      label: string;
+      code_prefix: string;
+      grant_micro_cny: number;
+      max_uses: number;
+      used_count: number;
+      enabled: number;
+      expires_at: string | null;
+      created_at: string;
+      revoked_at: string | null;
+    };
+    return this.mapInviteRow(row, now.getTime());
+  }
+
+  inspectInviteForGuestGate(
+    inviteCode: string | undefined,
+    secrets: WebsiteSecrets,
+    deviceNonce?: string,
+    now: Date = new Date(),
+  ): { active: boolean; status?: WebsiteInviteRedeemStatus; reason?: string } {
+    if (!inviteCode || !inviteCode.trim()) return { active: false };
+    const codeHmac = hmacInviteCode(secrets, inviteCode);
+    if (!codeHmac) {
+      return { active: false, status: "invalid", reason: "邀请链接无效或格式不正确。" };
+    }
+    const row = this.database.prepare(
+      "SELECT id, enabled, revoked_at, expires_at, used_count, max_uses FROM website_invites WHERE code_hmac = ?",
+    ).get(codeHmac) as {
+      id: string;
+      enabled: number;
+      revoked_at: string | null;
+      expires_at: string | null;
+      used_count: number;
+      max_uses: number;
+    } | undefined;
+    if (!row) {
+      return { active: false, status: "invalid", reason: "邀请链接无效或不存在。" };
+    }
+    const cfg = this.config();
+    if (!cfg.enabled || this.globalAvailable() <= 0) {
+      return { active: false, status: "billing_disabled", reason: "平台免费额度当前未开放或预算已耗尽，邀请链接暂不可用。" };
+    }
+    const deviceNonceHmac = hmacDeviceNonce(secrets, deviceNonce);
+    if (deviceNonceHmac) {
+      const existingByDevice = this.database.prepare(
+        "SELECT 1 FROM website_invite_claims WHERE invite_id = ? AND device_nonce_hmac = ? LIMIT 1",
+      ).get(row.id, deviceNonceHmac);
+      if (existingByDevice) {
+        return { active: false, status: "already_claimed", reason: "当前设备已领取过该邀请链接额度。" };
+      }
+    }
+    if (row.enabled !== 1 || row.revoked_at) {
+      return { active: false, status: "disabled", reason: "该邀请链接已停用。" };
+    }
+    if (row.expires_at && Date.parse(row.expires_at) <= now.getTime()) {
+      return { active: false, status: "expired", reason: "该邀请链接已过期。" };
+    }
+    if (row.used_count >= row.max_uses) {
+      return { active: false, status: "exhausted", reason: "该邀请链接名额已领完。" };
+    }
+    return { active: true };
+  }
+
+  isInviteActive(
+    inviteCode: string | undefined,
+    secrets: WebsiteSecrets,
+    now: Date = new Date(),
+    deviceNonce?: string,
+  ): boolean {
+    return this.inspectInviteForGuestGate(inviteCode, secrets, deviceNonce, now).active;
+  }
+
+  redeemInvite(input: {
+    userId: string;
+    inviteCode: string;
+    deviceNonce?: string;
+    secrets: WebsiteSecrets;
+    now?: Date;
+  }): WebsiteInviteRedeemResult {
+    const now = input.now ?? new Date();
+    // 事务前轻量只读前置校验：无效/不存在的口令直接返回，避免暴力枚举触发 SQLite BEGIN IMMEDIATE 写锁。
+    const codeHmac = hmacInviteCode(input.secrets, input.inviteCode);
+    if (!codeHmac) {
+      return { status: "invalid", grantedCny: 0, reason: "邀请链接无效或格式不正确。" };
+    }
+    const exists = this.database.prepare(
+      "SELECT 1 FROM website_invites WHERE code_hmac = ? LIMIT 1",
+    ).get(codeHmac);
+    if (!exists) {
+      return { status: "invalid", grantedCny: 0, reason: "邀请链接无效或不存在。" };
+    }
+    return this.transaction(() => {
+      this.accounts.requireActive(input.userId);
+      return this.redeemInviteInTransaction({
+        userId: input.userId,
+        inviteCode: input.inviteCode,
+        deviceNonce: input.deviceNonce,
+        secrets: input.secrets,
+        now,
+        isProvisioning: false,
+      }).result;
+    });
+  }
+
+  private redeemInviteInTransaction(input: {
+    userId: string;
+    inviteCode: string;
+    deviceNonce?: string;
+    secrets: WebsiteSecrets;
+    now: Date;
+    isProvisioning: boolean;
+  }): { result: WebsiteInviteRedeemResult; grantedMicroCny: number } {
+    const codeHmac = hmacInviteCode(input.secrets, input.inviteCode);
+    if (!codeHmac) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "invalid", grantedCny: 0, reason: "邀请链接无效或格式不正确。" },
+      };
+    }
+    const invite = this.database.prepare(`
+      SELECT id, label, grant_micro_cny, max_uses, used_count, enabled, expires_at, revoked_at
+      FROM website_invites
+      WHERE code_hmac = ?
+    `).get(codeHmac) as {
+      id: string;
+      label: string;
+      grant_micro_cny: number;
+      max_uses: number;
+      used_count: number;
+      enabled: number;
+      expires_at: string | null;
+      revoked_at: string | null;
+    } | undefined;
+    if (!invite) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "invalid", grantedCny: 0, reason: "邀请链接无效或不存在。" },
+      };
+    }
+    const cfg = this.config();
+    if (!cfg.enabled || this.globalAvailable() <= 0) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "billing_disabled", grantedCny: 0, inviteLabel: invite.label, reason: "平台免费额度当前未开放或预算已耗尽，邀请额度暂未入账。" },
+      };
+    }
+    const existingByUser = this.database.prepare(
+      "SELECT 1 FROM website_invite_claims WHERE invite_id = ? AND user_id = ? LIMIT 1",
+    ).get(invite.id, input.userId);
+    if (existingByUser) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "already_claimed", grantedCny: 0, inviteLabel: invite.label, reason: "当前账号已领取过该邀请链接额度。" },
+      };
+    }
+    const deviceNonceHmac = hmacDeviceNonce(input.secrets, input.deviceNonce);
+    if (deviceNonceHmac) {
+      const existingByDevice = this.database.prepare(
+        "SELECT 1 FROM website_invite_claims WHERE invite_id = ? AND device_nonce_hmac = ? LIMIT 1",
+      ).get(invite.id, deviceNonceHmac);
+      if (existingByDevice) {
+        return {
+          grantedMicroCny: 0,
+          result: { status: "already_claimed", grantedCny: 0, inviteLabel: invite.label, reason: "当前设备已领取过该邀请链接额度。" },
+        };
+      }
+    }
+    if (invite.enabled !== 1 || invite.revoked_at) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "disabled", grantedCny: 0, inviteLabel: invite.label, reason: "该邀请链接已停用。" },
+      };
+    }
+    if (invite.expires_at && Date.parse(invite.expires_at) <= input.now.getTime()) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "expired", grantedCny: 0, inviteLabel: invite.label, reason: "该邀请链接已过期。" },
+      };
+    }
+    if (invite.used_count >= invite.max_uses) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "exhausted", grantedCny: 0, inviteLabel: invite.label, reason: "该邀请链接名额已领完。" },
+      };
+    }
+
+    const nowIso = input.now.toISOString();
+    const updated = this.database.prepare(
+      "UPDATE website_invites SET used_count = used_count + 1 WHERE id = ? AND enabled = 1 AND revoked_at IS NULL AND used_count < max_uses",
+    ).run(invite.id);
+    if (updated.changes !== 1) {
+      return {
+        grantedMicroCny: 0,
+        result: { status: "exhausted", grantedCny: 0, inviteLabel: invite.label, reason: "该邀请链接名额已领完。" },
+      };
+    }
+
+    this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(input.userId);
+    const walletRow = this.database.prepare("SELECT granted FROM website_wallets WHERE user_id = ?").get(input.userId) as { granted: number };
+    const beforeGranted = walletRow.granted;
+    const afterGranted = beforeGranted + invite.grant_micro_cny;
+    if (!Number.isSafeInteger(afterGranted)) {
+      throw new WebsiteError(400, "invalid_amount", "调额后总赠送额度超出安全范围。");
+    }
+    this.database.prepare("UPDATE website_wallets SET granted = granted + ? WHERE user_id = ?").run(invite.grant_micro_cny, input.userId);
+    if (input.isProvisioning) {
+      this.accounts.claimTrial(input.userId);
+    }
+    const claimId = randomUUID();
+    this.database.prepare(`
+      INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, granted_micro_cny, created_at)
+      VALUES (?,?,?,?,?,?)
+    `).run(claimId, invite.id, input.userId, deviceNonceHmac, invite.grant_micro_cny, nowIso);
+    this.database.prepare(`
+      INSERT INTO website_wallet_adjustments(id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(
+      `invite:${claimId}`,
+      input.userId,
+      "system:invite",
+      invite.grant_micro_cny,
+      beforeGranted,
+      afterGranted,
+      `专属邀请链接：${invite.label}`.slice(0, 200),
+      nowIso,
+    );
+    const grantedCny = invite.grant_micro_cny / MONEY_SCALE;
+    return {
+      grantedMicroCny: invite.grant_micro_cny,
+      result: {
+        status: "redeemed",
+        grantedCny,
+        inviteLabel: invite.label,
+      },
+    };
   }
   /**
    * 管理员单账号手动调额（带幂等 eventId、越界保护与完整审计记录）：
@@ -1220,6 +1681,6 @@ export class WebsiteBilling {
   private transaction<T>(run: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try { const result = run(); this.database.exec("COMMIT"); return result; }
-    catch (error) { this.database.exec("ROLLBACK"); throw error; }
+    catch (error) { try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ } throw error; }
   }
 }

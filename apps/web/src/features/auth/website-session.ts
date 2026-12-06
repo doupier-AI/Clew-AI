@@ -86,6 +86,7 @@ function shouldClearWebsiteStorageKey(key: string): boolean {
     || key.startsWith("clew.web.doc-display-mode:")
     || key === "clew:website-usage-notice-dismissed"
     || key === "clew:website-email-bind-bonus-notice"
+    || key === "clew:website-invite-notice"
     || key === "clew:session-collapsed"
     || key === "clew.webSearchActiveMode"
   );

@@ -255,6 +255,10 @@ const apiProxy = {
 
 export default defineConfig({
   plugins: [react(), pdfjsStaticAssetsPlugin(), localOnboardingMediaPlugin()],
+  define: {
+    // 彻底关闭 @fingerprintjs/fingerprintjs 内置的海外 npm-monitoring 统计上报并在构建期消除该 URL。
+    "window.__fpjs_d_m": "true",
+  },
   build: {
     // CSP 只允许同源字体；禁止 Vite 把小型 KaTeX 字体转成 data: URL。
     assetsInlineLimit: 0,

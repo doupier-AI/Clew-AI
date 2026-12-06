@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { useSiteRuntime, useWebsiteAccount } from "../auth/WebsiteSession";
+import { useSiteRuntime, useWebsiteAccount, WEBSITE_INVITE_NOTICE_KEY } from "../auth/WebsiteSession";
 import { websiteApi, WEBSITE_USAGE_EVENT } from "../auth/website-session";
 import { IconButton, PageHeader, SegmentedControl, StatusBadge } from "../../components/ui";
 import { PrivacyNoticeModal } from "../../components/PrivacyNoticeModal";
@@ -49,11 +49,33 @@ const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractio
 const USAGE_NOTICE_DISMISSED_KEY = "clew:website-usage-notice-dismissed";
 const USAGE_FOCUS_TTL_MS = 15_000;
 
+function readInviteNotice(userId: string | undefined): { status: string; text: string } | null {
+  if (!userId) return null;
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(WEBSITE_INVITE_NOTICE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { userId?: unknown; status?: unknown; text?: unknown };
+    if (
+      parsed.userId === userId
+      && typeof parsed.status === "string"
+      && typeof parsed.text === "string"
+      && parsed.text.trim()
+    ) {
+      return { status: parsed.status, text: parsed.text.trim() };
+    }
+  } catch {
+    // 忽略不可用的 sessionStorage
+  }
+  return null;
+}
+
 export function WebsiteUsageNotice() {
   const account = useWebsiteAccount();
   const location = useLocation();
   const [usage, setUsage] = useState<Usage>();
   const [provider, setProvider] = useState<Provider>();
+  const [inviteNotice, setInviteNotice] = useState<{ status: string; text: string } | null>(() => readInviteNotice(account?.user.id));
   const providerRef = useRef<Provider | undefined>(provider);
   providerRef.current = provider;
   const lastFetchedAtRef = useRef(0);
@@ -64,6 +86,14 @@ export function WebsiteUsageNotice() {
       return false;
     }
   });
+
+  useEffect(() => {
+    if (!account) return;
+    setInviteNotice(readInviteNotice(account.user.id));
+    const syncInvite = () => setInviteNotice(readInviteNotice(account.user.id));
+    window.addEventListener(WEBSITE_USAGE_EVENT, syncInvite);
+    return () => window.removeEventListener(WEBSITE_USAGE_EVENT, syncInvite);
+  }, [account?.user.id]);
 
   useEffect(() => {
     if (!account || dismissed) return;
@@ -97,7 +127,25 @@ export function WebsiteUsageNotice() {
     };
   }, [account?.user.id, dismissed]);
 
-  if (!account || !usage || provider?.source === "personal" || dismissed) return null;
+  if (!account) return null;
+  if (inviteNotice) {
+    return (
+      <div className="website-usage" role="status">
+        <span className="website-usage__dot" aria-hidden="true" />
+        <span className="website-usage__text">{inviteNotice.text}</span>
+        <IconButton
+          icon="close"
+          size="sm"
+          aria-label="关闭邀请提示"
+          onClick={() => {
+            setInviteNotice(null);
+            try { sessionStorage.removeItem(WEBSITE_INVITE_NOTICE_KEY); } catch { /* ignore */ }
+          }}
+        />
+      </div>
+    );
+  }
+  if (!usage || provider?.source === "personal" || dismissed) return null;
   const unavailable = !usage.platformAvailable || usage.availableCny <= 0;
   if (!unavailable) return null;
 

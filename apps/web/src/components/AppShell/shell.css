@@ -1599,6 +1599,18 @@ textarea {
     overflow: visible;
   }
 
+  /* 会话卡片流与文档阅读工作台在移动端仍保持视口锁定，保障内部滚动容器、阅读进度记录与吸顶标签正常工作。 */
+  .app-shell--direct-chat .app-body:has(> .app-main > .folder-deck-viewport),
+  .app-shell--direct-chat .app-body:has(> .app-main > .doc-deck-viewport) {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .app-shell--direct-chat .app-main:has(> .folder-deck-viewport),
+  .app-shell--direct-chat .app-main:has(> .doc-deck-viewport) {
+    overflow: hidden;
+  }
+
   .website-usage {
     position: static;
     top: auto;

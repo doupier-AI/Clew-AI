@@ -147,6 +147,10 @@ export interface ResearchServiceOptions {
   provider?: ResearchGenerationProvider;
   /** 判断指定连接 ID 是否属于网站平台托管额度连接（managedBy === "platform"）。 */
   isPlatformConnection?: (connectionId: string) => boolean;
+  /** 判断指定连接 ID 当前是否仍存在于配置库中（用于识别已删平台连接）。 */
+  hasProviderProfile?: (connectionId: string) => boolean;
+  /** 查找当前可用的平台连接模型选择（用于已删平台连接同资金源回落，严禁跨到个人连接）。 */
+  findEnabledPlatformSelection?: (preferred?: { provider?: string; model?: string }) => ModelSelection | undefined;
   /** 冻结的模型路由当前是否仍可执行（连接存在、已启用且配置版本未变）；未提供时视为可执行。 */
   isModelIntentCurrent?: (model: ResearchExecutionIntent["model"]) => boolean;
   autoRunTasks?: boolean;
@@ -235,6 +239,24 @@ export class ResearchSessionService {
     return Boolean(connectionId && this.options.isPlatformConnection?.(connectionId) === true);
   }
 
+  isModelIntentCurrent(model: Omit<ResearchExecutionIntent["model"], "purpose"> & { purpose?: import("@clew/capture-contracts").ModelPurpose }): boolean {
+    if (!this.options.isModelIntentCurrent) return true;
+    const purpose = model.purpose === "auxiliary" ? "auxiliary" : "chat";
+    return this.options.isModelIntentCurrent({ ...model, purpose });
+  }
+
+  fallbackDeletedPlatformSelection(selection: ModelSelection | undefined): ModelSelection | undefined {
+    if (!selection || !this.isPlatformConnection(selection.connectionId)) return selection;
+    if (this.options.hasProviderProfile && !this.options.hasProviderProfile(selection.connectionId)) {
+      return this.options.findEnabledPlatformSelection?.({ model: selection.modelId }) ?? selection;
+    }
+    return selection;
+  }
+
+  findEnabledPlatformSelection(preferred?: { provider?: string; model?: string }): ModelSelection | undefined {
+    return this.options.findEnabledPlatformSelection?.(preferred);
+  }
+
   /**
    * 当节点上的任务因平台免费额度不足（quota_exhausted / quotaStopped）而中止，用户配置个人 API Key 后
    * 重试、重新生成或继续提问时，把仍停留在平台连接上的选择平滑迁移到已配置的个人连接：
@@ -304,8 +326,14 @@ export class ResearchSessionService {
     previous?: ResearchExecutionIntent,
   ): ResearchExecutionIntent {
     if (!previous) return resolved;
+    const {
+      personalization: _dropPersonalization,
+      memoryKnowledge: _dropMemoryKnowledge,
+      visualization: _dropVisualization,
+      ...base
+    } = resolved;
     return {
-      ...resolved,
+      ...base,
       frozenAt: previous.frozenAt,
       ...(previous.personalization !== undefined
         ? { personalization: structuredClone(previous.personalization) }
@@ -317,6 +345,59 @@ export class ResearchSessionService {
         ? { visualization: structuredClone(previous.visualization) }
         : {}),
     };
+  }
+
+  /**
+   * 当冻结的模型连接在 Key 轮换/重配后失效（configurationVersion 递增或平台连接删建替换）时，
+   * 仅在同一资金源边界内刷新到最新版本（平台绝不静默跨到用户付费个人 Key，个人也不静默跨到平台），
+   * 并严格保留原冻结时刻、联网模式、个性化、记忆与可视化快照。
+   */
+  async refreshStaleModelIntent(
+    frozen: ResearchExecutionIntent,
+    resolveIntent: (preferences: ComposerPreferences) => Promise<ResearchExecutionIntent>,
+  ): Promise<ResearchExecutionIntent | undefined> {
+    if (this.isModelIntentCurrent(frozen.model)) {
+      return undefined;
+    }
+    if (frozen.model.provider === "openai-chatgpt-plan" || frozen.model.provider === "openai-codex-subscription") {
+      return undefined;
+    }
+    const connectionId = frozen.model.connectionId ?? frozen.model.providerProfileId;
+    const wasPlatform = this.isPlatformConnection(connectionId);
+    const buildPrefs = (selection: ModelSelection | undefined): ComposerPreferences => ({
+      webSearchMode: frozen.webSearch.mode,
+      thinkingEnabled: frozen.thinking.applied,
+      ...(frozen.thinking.control ? { thinking: frozen.thinking.control.value } : {}),
+      ...(selection ? { modelSelection: selection } : {}),
+    });
+
+    const tryResolveSameFunding = async (selection: ModelSelection | undefined): Promise<ResearchExecutionIntent | undefined> => {
+      try {
+        const candidate = await resolveIntent(buildPrefs(selection));
+        const candidateConnId = candidate.model.connectionId ?? candidate.model.providerProfileId;
+        if (this.isPlatformConnection(candidateConnId) !== wasPlatform) {
+          return undefined;
+        }
+        return this.mergeFrozenIntentFieldsOnRecovery(candidate, frozen);
+      } catch {
+        return undefined;
+      }
+    };
+
+    if (connectionId) {
+      const sameRoute = await tryResolveSameFunding({ connectionId, modelId: frozen.model.model });
+      if (sameRoute) return sameRoute;
+    }
+    if (wasPlatform) {
+      const replacement = this.options.findEnabledPlatformSelection?.({
+        provider: frozen.model.provider,
+        model: frozen.model.model,
+      });
+      if (replacement) {
+        return tryResolveSameFunding(replacement);
+      }
+    }
+    return undefined;
   }
 
   async resolveTaskRoute(deepResearch: boolean, requestedThinking: boolean, selection?: ModelSelection): Promise<{ provider?: string; model?: string; thinkingEnabled: boolean; thinkingCapability?: ThinkingCapability; nativeWebSearchSupported?: boolean; webSearchRoute?: Exclude<import("@clew/capture-contracts").WebSearchExecutionRoute, "disabled">; tavilyFallbackAvailable?: boolean; searchProvider?: import("@clew/capture-contracts").WebSearchProviderId; fallbackProvider?: import("@clew/capture-contracts").WebSearchProviderId; externalConnectionVersions?: ResearchExecutionIntent["webSearch"]["externalConnectionVersions"]; modelIntent?: ResearchExecutionIntent["model"] }> {
@@ -636,6 +717,12 @@ export class ResearchSessionService {
     const now = new Date().toISOString();
     if (options.knowledgeBaseIds?.length) throw new ResearchValidationError("知识库功能已移除，请重新发送问题。");
     let preferences = normalizeComposerPreferences(options, node.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES);
+    if (!options.modelSelection && preferences.modelSelection) {
+      const replaced = this.fallbackDeletedPlatformSelection(preferences.modelSelection);
+      if (replaced && replaced !== preferences.modelSelection) {
+        preferences = { ...preferences, modelSelection: replaced };
+      }
+    }
     if (preferences.modelSelection && this.isPlatformConnection(preferences.modelSelection.connectionId)) {
       const latestTask = this.store.listResearchTasksByNode(node.id).at(-1);
       const exhaustedConnectionId = latestTask && (latestTask.error?.code === "quota_exhausted" || latestTask.completionMetadata?.quotaStopped === true)
@@ -881,7 +968,13 @@ export class ResearchSessionService {
     const current = this.requireStoredTask(id);
     assertResearchTaskAvailable(current);
     if (current.status !== "paused") throw new ResearchValidationError("Research task is not paused");
+    const refreshedIntent = current.executionIntent
+      ? await this.refreshStaleFrozenModelIntent(current, current.executionIntent)
+      : undefined;
     const task = await this.store.restartPausedResearchTask(id);
+    if (refreshedIntent) {
+      await this.store.saveResearchTaskExecutionIntent(task.id, refreshedIntent);
+    }
     if ((this.options.autoRunSubmittedTasks ?? this.options.autoRunTasks) !== false) this.scheduleTask(task.id);
     return this.getTask(task.id);
   }
@@ -965,29 +1058,13 @@ export class ResearchSessionService {
    * 并严格保留原冻结时刻、个性化与可视化等快照字段。
    */
   private async refreshStaleFrozenModelIntent(
-    task: ResearchTaskRecord,
+    _task: ResearchTaskRecord,
     frozen: ResearchExecutionIntent,
   ): Promise<ResearchExecutionIntent | undefined> {
-    if (frozen.taskMode !== "chat" || !this.options.isModelIntentCurrent || this.options.isModelIntentCurrent(frozen.model)) {
-      return undefined;
-    }
-    if (frozen.model.provider === "openai-chatgpt-plan" || frozen.model.provider === "openai-codex-subscription") {
-      return undefined;
-    }
-    const connectionId = frozen.model.connectionId ?? frozen.model.providerProfileId;
-    const sameRoute: ComposerPreferences = {
-      webSearchMode: frozen.webSearch.mode,
-      thinkingEnabled: frozen.thinking.applied,
-      ...(frozen.thinking.control ? { thinking: frozen.thinking.control.value } : {}),
-      ...(connectionId ? { modelSelection: { connectionId, modelId: frozen.model.model } } : {}),
-    };
-    let resolved: ResearchExecutionIntent;
-    try {
-      resolved = await this.resolveDirectChatIntentWithThinkingFallback(sameRoute, { omitPersonalization: true, omitVisualization: true });
-    } catch {
-      resolved = await this.resolveExecutionIntentForNewAttempt(task);
-    }
-    return this.mergeFrozenIntentFieldsOnRecovery(resolved, frozen);
+    if (frozen.taskMode !== "chat") return undefined;
+    return this.refreshStaleModelIntent(frozen, (prefs) =>
+      this.resolveDirectChatIntentWithThinkingFallback(prefs, { omitPersonalization: true, omitVisualization: true }),
+    );
   }
 
   private async resolveExecutionIntentForNewAttempt(task: ResearchTaskRecord): Promise<ResearchExecutionIntent> {
@@ -997,8 +1074,12 @@ export class ResearchSessionService {
       if (recovered) return this.resolveDirectChatIntentWithThinkingFallback(recovered);
     }
     const node = this.store.getResearchNode(nodeId);
-    const current = node?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
-    return this.resolveDirectChatExecutionIntent(current);
+    const saved = node?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;
+    const replacedSelection = this.fallbackDeletedPlatformSelection(saved.modelSelection);
+    const current = replacedSelection && replacedSelection !== saved.modelSelection
+      ? { ...saved, modelSelection: replacedSelection }
+      : saved;
+    return this.resolveDirectChatIntentWithThinkingFallback(current);
   }
 
   private async resolveLegacyRetryIntent(task: ResearchTaskRecord): Promise<ResearchExecutionIntent> {

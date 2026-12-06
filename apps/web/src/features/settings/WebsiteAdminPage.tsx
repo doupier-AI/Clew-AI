@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
+import type { WebsiteInviteCreateResult, WebsiteInviteRecord } from "@clew/capture-contracts";
 import { useWebsiteAccount } from "../auth/WebsiteSession";
 import { websiteApi } from "../auth/website-session";
 import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
@@ -118,6 +119,11 @@ interface SystemHealthSnapshot {
     availableBytes?: number;
     requiredBytes?: number;
   } | null;
+  proxyHealth?: {
+    trustedProxiesConfigured: boolean;
+    untrustedForwardedCount: number;
+    lastUntrustedForwardedAt?: string;
+  };
   billing: {
     enabled: boolean;
     configured: boolean;
@@ -158,13 +164,13 @@ interface AntiAbuseConfig {
 
 const DEFAULT_ADMIN_ANTI_ABUSE: AntiAbuseConfig = {
   enabled: true,
-  requirePow: true,
-  powBaseDifficulty: 12,
-  powMaxDifficulty: 17,
+  requirePow: false,
+  powBaseDifficulty: 10,
+  powMaxDifficulty: 14,
   dedupeDeviceNonce: true,
   dedupeFingerprint: true,
-  maxGrantsPerIp: 3,
-  maxGrantsPerSubnet: 12,
+  maxGrantsPerIp: 0,
+  maxGrantsPerSubnet: 0,
   windowHours: 24,
 };
 
@@ -360,6 +366,14 @@ export function WebsiteAdminPage() {
   const [costSource, setCostSource] = useState<"platform" | "personal" | "all">("platform");
   const [costMetrics, setCostMetrics] = useState<CostMetricsReport>();
   const [systemHealth, setSystemHealth] = useState<SystemHealthSnapshot>();
+  const [invites, setInvites] = useState<WebsiteInviteRecord[]>([]);
+  const [inviteLabel, setInviteLabel] = useState("");
+  const [inviteGrantCny, setInviteGrantCny] = useState("2");
+  const [inviteMaxUses, setInviteMaxUses] = useState("30");
+  const [inviteExpireDays, setInviteExpireDays] = useState("30");
+  const [createdInvite, setCreatedInvite] = useState<WebsiteInviteCreateResult | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteFeedback, setInviteFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   // Tab 3: 从概览 KPI 快捷跳转至「待核对」筛选
   const [usageInitialMode, setUsageInitialMode] = useState<"all" | "pending">("all");
   // Tab 4: 账号搜索与筛选 + 游标分页
@@ -411,7 +425,7 @@ export function WebsiteAdminPage() {
     if (accountTypeFilter !== "all") params.set("accountType", accountTypeFilter);
     if (debouncedAccountQuery) params.set("query", debouncedAccountQuery);
     if (options.cursor) params.set("cursor", options.cursor);
-    if (options.append) setAccountsLoadingMore(true);
+    setAccountsLoadingMore(Boolean(options.append));
     try {
       const page = await websiteApi<{
         accounts: AdminUserRow[];
@@ -433,7 +447,7 @@ export function WebsiteAdminPage() {
       if (accountsSeqRef.current !== seq) return;
       setError(cause instanceof Error ? cause.message : "读取账号列表失败。");
     } finally {
-      if (options.append && accountsSeqRef.current === seq) {
+      if (accountsSeqRef.current === seq) {
         setAccountsLoadingMore(false);
       }
     }
@@ -470,11 +484,21 @@ export function WebsiteAdminPage() {
     }
   }, [isAdmin]);
 
+  const refreshInvites = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await websiteApi<{ invites: WebsiteInviteRecord[] }>("/v1/admin/invites");
+      setInvites(res.invites);
+    } catch {
+      // 忽略首次读取邀请列表时的非关键异常
+    }
+  }, [isAdmin]);
+
   const refresh = useCallback(async () => {
     if (!isAdmin) return;
     setError("");
-    await Promise.all([refreshBilling(), refreshCostMetrics(), refreshSystemHealth(), loadAccounts({ append: false })]);
-  }, [isAdmin, refreshBilling, refreshCostMetrics, refreshSystemHealth, loadAccounts]);
+    await Promise.all([refreshBilling(), refreshCostMetrics(), refreshSystemHealth(), refreshInvites(), loadAccounts({ append: false })]);
+  }, [isAdmin, refreshBilling, refreshCostMetrics, refreshSystemHealth, refreshInvites, loadAccounts]);
 
   useEffect(() => {
     if (isAdmin) void refreshBilling();
@@ -487,6 +511,10 @@ export function WebsiteAdminPage() {
   useEffect(() => {
     if (isAdmin) void refreshSystemHealth();
   }, [isAdmin, refreshSystemHealth]);
+
+  useEffect(() => {
+    if (isAdmin) void refreshInvites();
+  }, [isAdmin, refreshInvites]);
 
   useEffect(() => {
     if (isAdmin) void loadAccounts({ append: false });
@@ -1058,6 +1086,12 @@ export function WebsiteAdminPage() {
                       <span>环形缓冲：{systemHealth.eventStats.bufferSize} / {systemHealth.eventStats.maxBufferSize}</span>
                     </div>
 
+                    {systemHealth.proxyHealth && systemHealth.proxyHealth.untrustedForwardedCount > 0 ? (
+                      <div className="settings-banner settings-banner--error" role="alert">
+                        检测到 {systemHealth.proxyHealth.untrustedForwardedCount} 次含 X-Forwarded-For 的请求未命中 CLEW_TRUSTED_PROXIES 白名单（最近 {formatDateShort(systemHealth.proxyHealth.lastUntrustedForwardedAt)}）。请核对生产环境反代网段配置，避免所有访客共享同一代理 IP 桶。
+                      </div>
+                    ) : null}
+
                     <details className="admin-advanced-details">
                       <summary>查看最近脱敏事件与体检包 JSON（共 {systemHealth.recentEvents.length} 条）</summary>
                       <pre className="admin-code-block">{JSON.stringify(systemHealth.checkupBundle, null, 2)}</pre>
@@ -1369,6 +1403,239 @@ export function WebsiteAdminPage() {
                     </div>
                   </div>
                 </form>
+              </section>
+
+              {/* 专属邀请链接（免注册/面试官直通通道） */}
+              <section className="settings-card" aria-label="专属邀请链接">
+                <div className="settings-card__head">
+                  <div>
+                    <h2 className="settings-card__title">专属邀请链接（免注册体验通道）</h2>
+                    <p className="settings-card__desc">
+                      适用于简历投递或内测分享：访问者打开专属链接即免注册邮箱、免 PoW、不受单 IP 次数限制直接获得足额体验额度，按单人额度 × 人数上限严格兜底，随时可一键停用。
+                    </p>
+                  </div>
+                </div>
+                <form
+                  className="settings-stack"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void (async () => {
+                      const label = inviteLabel.trim();
+                      if (!label) {
+                        setInviteFeedback({ tone: "error", text: "请填写邀请链接备注（如「2026 简历投递」）。" });
+                        return;
+                      }
+                      let grantCny: number;
+                      let maxUses: number;
+                      let expiresAt: string | null = null;
+                      try {
+                        grantCny = parseDraftNumber(inviteGrantCny, "单人赠送额度", { min: 0.000001, max: 10_000 });
+                        maxUses = parseDraftNumber(inviteMaxUses, "总使用人数上限", { min: 1, max: 10_000, integer: true });
+                        const expireDaysRaw = inviteExpireDays.trim();
+                        if (expireDaysRaw) {
+                          const days = parseDraftNumber(expireDaysRaw, "有效天数", { min: 1, max: 3650, integer: true });
+                          expiresAt = new Date(Date.now() + days * 86_400_000).toISOString();
+                        }
+                      } catch (cause) {
+                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "请检查邀请链接参数。" });
+                        return;
+                      }
+                      setInviteBusy(true);
+                      setInviteFeedback(null);
+                      try {
+                        const created = await websiteApi<WebsiteInviteCreateResult>("/v1/admin/invites", "POST", {
+                          label,
+                          grantCny,
+                          maxUses,
+                          expiresAt,
+                        });
+                        setCreatedInvite(created);
+                        setInviteLabel("");
+                        await refreshInvites();
+                        setInviteFeedback({ tone: "ok", text: "已生成专属邀请链接，请及时复制保存（完整口令仅展示本次）。" });
+                      } catch (cause) {
+                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "生成邀请链接失败。" });
+                      } finally {
+                        setInviteBusy(false);
+                      }
+                    })();
+                  }}
+                >
+                  <div className="admin-form-grid">
+                    <label className="admin-field">
+                      <span className="admin-field__label">用途备注</span>
+                      <input
+                        className="settings-input"
+                        type="text"
+                        maxLength={80}
+                        placeholder="如：2026 简历投递 / 内测分享"
+                        value={inviteLabel}
+                        onChange={(event) => setInviteLabel(event.target.value)}
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">单人赠送额度（元）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="0.01"
+                        step="any"
+                        required
+                        value={inviteGrantCny}
+                        onChange={(event) => setInviteGrantCny(event.target.value)}
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">总使用人数上限</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="1"
+                        max="10000"
+                        step="1"
+                        required
+                        value={inviteMaxUses}
+                        onChange={(event) => setInviteMaxUses(event.target.value)}
+                      />
+                    </label>
+                    <label className="admin-field">
+                      <span className="admin-field__label">有效天数（留空不过期）</span>
+                      <input
+                        className="settings-input"
+                        type="number"
+                        min="1"
+                        max="3650"
+                        step="1"
+                        placeholder="30"
+                        value={inviteExpireDays}
+                        onChange={(event) => setInviteExpireDays(event.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="settings-foot">
+                    <div className="settings-foot__actions">
+                      <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={inviteBusy}>
+                        {inviteBusy ? "生成中…" : "生成专属邀请链接"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {inviteFeedback ? (
+                  <p
+                    className={`settings-banner ${inviteFeedback.tone === "error" ? "settings-banner--error" : "settings-banner--ok"}`}
+                    role={inviteFeedback.tone === "error" ? "alert" : "status"}
+                  >
+                    {inviteFeedback.text}
+                  </p>
+                ) : null}
+
+                {createdInvite ? (
+                  <div className="settings-banner settings-banner--ok" role="status">
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
+                      <strong>新生成的专属邀请链接（完整口令仅展示本次）：</strong>
+                      <div className="settings-row__inline" style={{ flexWrap: "wrap", gap: "8px" }}>
+                        <code style={{ wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>{createdInvite.shareUrl}</code>
+                        <button
+                          type="button"
+                          className="clew-ui-btn clew-ui-btn--secondary"
+                          onClick={() => {
+                            if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+                              setInviteFeedback({ tone: "error", text: "当前环境不支持自动复制，请手动选中上方链接复制。" });
+                              return;
+                            }
+                            try {
+                              void navigator.clipboard.writeText(createdInvite.shareUrl).then(
+                                () => setInviteFeedback({ tone: "ok", text: "已复制专属邀请链接到剪贴板。" }),
+                                () => setInviteFeedback({ tone: "error", text: "无法自动复制，请手动选中上方链接复制。" }),
+                              );
+                            } catch {
+                              setInviteFeedback({ tone: "error", text: "无法自动复制，请手动选中上方链接复制。" });
+                            }
+                          }}
+                        >
+                          复制链接
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="admin-table-wrap">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>备注</th>
+                        <th>口令前缀</th>
+                        <th>单人额度</th>
+                        <th>已领 / 上限</th>
+                        <th>有效期</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {invites.length === 0 ? (
+                        <tr><td colSpan={7}>尚未创建专属邀请链接。</td></tr>
+                      ) : (
+                        invites.map((item) => {
+                          const expired = Boolean(item.expiresAt && Date.parse(item.expiresAt) <= Date.now());
+                          const exhausted = item.usedCount >= item.maxUses;
+                          const statusLabel = !item.enabled
+                            ? "已停用"
+                            : expired
+                              ? "已过期"
+                              : exhausted
+                                ? "已领完"
+                                : "生效中";
+                          const statusTone = item.active ? "success" : !item.enabled ? "danger" : "neutral";
+                          return (
+                            <tr key={item.id}>
+                              <td>{item.label}</td>
+                              <td style={{ fontFamily: "var(--font-mono)" }}>{item.codePrefix}…</td>
+                              <td>¥{amount(item.grantCny)}</td>
+                              <td>{item.usedCount} / {item.maxUses}</td>
+                              <td>{item.expiresAt ? formatDateShort(item.expiresAt) : "永不过期"}</td>
+                              <td><StatusBadge tone={statusTone}>{statusLabel}</StatusBadge></td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="clew-ui-btn clew-ui-btn--secondary"
+                                  disabled={inviteBusy}
+                                  onClick={() => {
+                                    void (async () => {
+                                      setInviteBusy(true);
+                                      setInviteFeedback(null);
+                                      try {
+                                        await websiteApi(`/v1/admin/invites/${encodeURIComponent(item.id)}`, "PATCH", {
+                                          enabled: !item.enabled,
+                                        });
+                                        if (item.enabled && createdInvite?.invite.id === item.id) {
+                                          setCreatedInvite(null);
+                                        }
+                                        await refreshInvites();
+                                        setInviteFeedback({
+                                          tone: "ok",
+                                          text: item.enabled ? `已停用邀请链接「${item.label}」。` : `已重新启用邀请链接「${item.label}」。`,
+                                        });
+                                      } catch (cause) {
+                                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "更新邀请链接状态失败。" });
+                                      } finally {
+                                        setInviteBusy(false);
+                                      }
+                                    })();
+                                  }}
+                                >
+                                  {item.enabled ? "停用" : "重新启用"}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </section>
             </>
           ) : (

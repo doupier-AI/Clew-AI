@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readdir, rm, readFile, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -552,4 +552,57 @@ test("compactUsageAudit losslessly preserves usage_requests and latest event_id 
   } finally {
     audit.close();
   }
+});
+
+test("pre-check aged orphan cleanup unblocks disk-space guard while preserving fresh and nested-active dirs (P2-11)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "clew-backup-orphan-precheck-"));
+  const data = join(root, "data");
+  const backups = join(root, "backups");
+  await mkdir(data, { recursive: true });
+  await mkdir(backups, { recursive: true });
+  const accDb = new DatabaseSync(join(data, "accounts.sqlite"));
+  accDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE ok(id INTEGER PRIMARY KEY); INSERT INTO ok VALUES (1);");
+  accDb.close();
+
+  const oldTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+
+  // 1) Truly aged incomplete orphan directory (>1h old, no backup.json) -> MUST be pruned before disk check.
+  const orphanName = "2026-12-01T00-00-00-000Z-11111111-2222-3333-4444-555555555555";
+  const orphanDir = join(backups, orphanName);
+  await mkdir(orphanDir, { recursive: true });
+  await writeFile(join(orphanDir, "partial.bin"), Buffer.alloc(64 * 1024, 0x41));
+  await utimes(join(orphanDir, "partial.bin"), oldTime, oldTime);
+  await utimes(orphanDir, oldTime, oldTime);
+
+  // 2) Fresh incomplete directory (< orphanGraceMs) -> MUST NOT be deleted.
+  const freshDir = join(backups, "2026-12-06T00-00-00-000Z-22222222-3333-4444-5555-666666666666");
+  await mkdir(freshDir, { recursive: true });
+  await writeFile(join(freshDir, "writing.bin"), Buffer.alloc(1024, 0x42));
+
+  // 3) Directory whose top-level mtime is old (>3h) but depth-2 users/<dataKey>/clew.sqlite was JUST written -> MUST NOT be deleted!
+  const nestedActiveDir = join(backups, "2026-12-06T00-00-01-000Z-33333333-4444-5555-6666-777777777777");
+  const nestedUserDir = join(nestedActiveDir, "users", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  await mkdir(nestedUserDir, { recursive: true });
+  await writeFile(join(nestedUserDir, "clew.sqlite"), Buffer.alloc(1024, 0x43));
+  await utimes(join(nestedActiveDir, "users"), oldTime, oldTime);
+  await utimes(nestedActiveDir, oldTime, oldTime);
+
+  // Simulate filesystem that stays below minFreeBytes ONLY while orphanDir still exists!
+  let statfsCalls = 0;
+  const result = await onlineBackupWebsite(data, backups, "sha-orphan-precheck", {
+    minFreeBytes: 2 * 1024 * 1024 * 1024,
+    statfsImpl: async () => {
+      statfsCalls += 1;
+      const stillExists = await stat(orphanDir).then(() => true, () => false);
+      const availBytes = stillExists ? 512 * 1024 * 1024 : 5 * 1024 * 1024 * 1024;
+      return { bsize: 4096, bavail: Math.floor(availBytes / 4096) };
+    },
+  });
+
+  assert.equal(result.mode, "online");
+  assert.ok(statfsCalls >= 1, "mocked statfsImpl must actually be invoked");
+  assert.equal(await stat(orphanDir).then(() => true, () => false), false, "aged orphan dir must be cleaned BEFORE disk-space check");
+  assert.equal(await stat(freshDir).then(() => true, () => false), true, "fresh incomplete dir within grace period must be preserved");
+  assert.equal(await stat(nestedActiveDir).then(() => true, () => false), true, "dir with fresh depth-2 users/<dataKey>/clew.sqlite write must be preserved");
+  await rm(root, { recursive: true, force: true });
 });

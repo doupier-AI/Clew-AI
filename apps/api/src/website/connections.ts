@@ -66,7 +66,17 @@ export class WebsiteConnections {
     catch { throw new WebsiteError(400, "invalid_request", "请选择已支持的供应商类型。"); }
     if (definition.authMode === "chatgpt_oauth") throw new WebsiteError(400, "invalid_request", "订阅授权属于个人账号，不能放入平台额度池。");
     if (old && old.providerId !== definition.id) throw new WebsiteError(400, "invalid_request", "已有连接不能更换供应商类型。");
-    const baseUrl = definition.id.startsWith("custom") ? await validateExternalProviderBaseUrl(input.baseUrl) : definition.defaultBaseUrl;
+    let baseUrl = definition.defaultBaseUrl;
+    if (definition.id.startsWith("custom")) {
+      try {
+        baseUrl = await validateExternalProviderBaseUrl(input.baseUrl);
+      } catch (error) {
+        throw new WebsiteError(400, "invalid_base_url", error instanceof Error ? error.message : "自定义供应商地址无效。");
+      }
+      if (old && baseUrl !== old.baseUrl && !input.apiKey?.trim()) {
+        throw new WebsiteError(400, "invalid_key", "修改自定义供应商地址时请重新填写平台 API Key。");
+      }
+    }
     if (!input.displayName?.trim() || typeof input.enabled !== "boolean" || !Array.isArray(input.models) || !input.models.length
       || !input.models.some(item => item.modelId === input.defaultModel) || new Set(input.models.map(item => item.modelId)).size !== input.models.length) throw new WebsiteError(400, "invalid_request", "请配置连接名称、默认模型和开放模型。");
     for (const item of input.models) {

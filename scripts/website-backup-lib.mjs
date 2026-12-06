@@ -421,17 +421,73 @@ export async function checkBackupDiskSpace(backupRoot, options = {}) {
   return { ok: true, availableBytes, requiredBytes, minFreeBytes, previousBackupBytes, sizeMultiplier };
 }
 
-async function latestDirectoryActivityMs(dirPath, dirStat) {
+async function latestDirectoryActivityMs(dirPath, dirStat, depth = 0) {
   let latest = dirStat.mtimeMs;
+  if (depth >= 4) return latest;
   const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
-    const childStat = await lstat(join(dirPath, entry.name)).catch(() => undefined);
-    if (childStat && childStat.mtimeMs > latest) {
+    const childPath = join(dirPath, entry.name);
+    const childStat = await lstat(childPath).catch(() => undefined);
+    if (!childStat || childStat.isSymbolicLink()) continue;
+    if (childStat.mtimeMs > latest) {
       latest = childStat.mtimeMs;
+    }
+    if (childStat.isDirectory()) {
+      const nested = await latestDirectoryActivityMs(childPath, childStat, depth + 1);
+      if (nested > latest) latest = nested;
     }
   }
   return latest;
+}
+
+/**
+ * 独立于完整备份的前置孤儿清理：仅清理 backupRoot 下缺失/损坏 backup.json 且超过宽限期的本工具目录，
+ * 绝不触碰任何完整备份，避免半成品目录占满磁盘后在 checkBackupDiskSpace 前死锁。
+ */
+export async function pruneAgedOrphanBackups(backupRoot, options = {}) {
+  backupRoot = resolve(backupRoot);
+  const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const orphanGraceMs = parseNonNegativeInt(
+    options.orphanGraceMs ?? process.env.CLEW_BACKUP_ORPHAN_GRACE_MS,
+    DEFAULT_ORPHAN_GRACE_MS,
+  );
+  const logError = options.onError ?? ((msg) => console.error(msg));
+  let entries;
+  try {
+    entries = await readdir(backupRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return { removedOrphans: [], failedRemovals: [] };
+    throw error;
+  }
+
+  const removedOrphans = [];
+  const failedRemovals = [];
+  for (const item of entries) {
+    if (!item.isDirectory() || item.isSymbolicLink()) continue;
+    if (!isBackupDirectoryName(item.name)) continue;
+
+    const candidate = resolve(backupRoot, item.name);
+    if (!within(backupRoot, candidate)) continue;
+
+    const dirStat = await lstat(candidate).catch(() => undefined);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+
+    const metadata = await readJsonSafe(join(candidate, "backup.json"));
+    const isComplete = metadata && typeof metadata === "object" && metadata.version === 1 && metadata.complete === true;
+    if (isComplete) continue;
+
+    const lastActivityMs = await latestDirectoryActivityMs(candidate, dirStat);
+    if (nowMs - lastActivityMs < orphanGraceMs) continue;
+    try {
+      await rm(candidate, { recursive: true, force: true });
+      removedOrphans.push(item.name);
+    } catch (error) {
+      failedRemovals.push(item.name);
+      logError(`[clew-backup] Failed to prune aged orphan backup ${item.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { removedOrphans, failedRemovals };
 }
 
 export async function pruneOldBackups(backupRoot, currentName, options = {}) {
@@ -535,6 +591,11 @@ export async function backupWebsite(source, backupRoot, release = "development",
   await stat(join(source, "accounts.sqlite"));
 
   const started = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  try {
+    await pruneAgedOrphanBackups(backupRoot, options);
+  } catch (orphanError) {
+    console.error(`[clew-backup] ${new Date().toISOString()} WARN pre-check orphan cleanup failed: ${orphanError instanceof Error ? orphanError.message : String(orphanError)}`);
+  }
   const spaceCheck = await checkBackupDiskSpace(backupRoot, options);
   if (!spaceCheck.ok) {
     const durationMs = Math.max(0, (typeof options.nowMs === "number" ? options.nowMs : Date.now()) - started);
@@ -608,6 +669,11 @@ export async function onlineBackupWebsite(source, backupRoot, release = "develop
   await stat(join(source, "accounts.sqlite"));
 
   const started = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  try {
+    await pruneAgedOrphanBackups(backupRoot, options);
+  } catch (orphanError) {
+    console.error(`[clew-backup] ${new Date().toISOString()} WARN pre-check orphan cleanup failed: ${orphanError instanceof Error ? orphanError.message : String(orphanError)}`);
+  }
   const spaceCheck = await checkBackupDiskSpace(backupRoot, options);
   if (!spaceCheck.ok) {
     const durationMs = Math.max(0, (typeof options.nowMs === "number" ? options.nowMs : Date.now()) - started);

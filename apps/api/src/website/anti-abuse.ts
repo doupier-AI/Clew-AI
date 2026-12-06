@@ -33,13 +33,13 @@ const LEGACY_MAX_POW_DIFFICULTY = 24;
 
 export const DEFAULT_ANTI_ABUSE_CONFIG: WebsiteAntiAbuseConfig = {
   enabled: true,
-  requirePow: true,
-  powBaseDifficulty: 12,
-  powMaxDifficulty: 17,
+  requirePow: false,
+  powBaseDifficulty: 10,
+  powMaxDifficulty: 14,
   dedupeDeviceNonce: true,
   dedupeFingerprint: true,
-  maxGrantsPerIp: 3,
-  maxGrantsPerSubnet: 12,
+  maxGrantsPerIp: 0,
+  maxGrantsPerSubnet: 0,
   windowHours: 24,
 };
 
@@ -80,6 +80,7 @@ export interface TrialPowChallenge {
   nonce: string;
   difficulty: number;
   expiresAt: string;
+  ttlMs: number;
   signature: string;
 }
 
@@ -117,6 +118,8 @@ const CHALLENGE_TTL_MS = 120_000;
 const MAX_PENDING_CHALLENGES_PER_IP = 40;
 const DEFAULT_CHALLENGE_RATE_WINDOW_MS = 60_000;
 const DEFAULT_CHALLENGE_RATE_MAX = 30;
+const DEFAULT_INVITE_RATE_WINDOW_MS = 60_000;
+const DEFAULT_INVITE_RATE_MAX = 20;
 const MAX_CHALLENGE_RATE_BUCKETS = 10_000;
 
 export interface ChallengeRateLimitOptions {
@@ -256,6 +259,11 @@ export function hmacFingerprint(secrets: WebsiteSecrets, raw: unknown): string |
   return token ? hmacWithPurpose(secrets, "anti-abuse:fingerprint", token) : null;
 }
 
+export function hmacInviteCode(secrets: WebsiteSecrets, raw: unknown): string | null {
+  const token = normalizeToken(raw, 8, 128);
+  return token ? hmacWithPurpose(secrets, "anti-abuse:invite", token) : null;
+}
+
 export function hmacClientIp(secrets: WebsiteSecrets, ip: string | undefined): string | null {
   if (!ip) return null;
   return hmacWithPurpose(secrets, "anti-abuse:ip", ip);
@@ -329,41 +337,101 @@ export class WebsiteAntiAbuse {
   private readonly challengeRateWindowMs: number;
   private readonly challengeRateMax: number;
   private readonly challengeRateBuckets = new Map<string, number[]>();
+  private readonly inviteRateWindowMs: number;
+  private readonly inviteRateMax: number;
+  private readonly inviteRateBuckets = new Map<string, number[]>();
   constructor(
     private readonly database: DatabaseSync,
     private readonly secrets: WebsiteSecrets,
     readonly verifier: AntiAbuseChallengeVerifier = NoopAntiAbuseChallengeVerifier,
-    options: { challengeRateLimit?: ChallengeRateLimitOptions } = {},
+    options: {
+      challengeRateLimit?: ChallengeRateLimitOptions;
+      inviteRateLimit?: ChallengeRateLimitOptions;
+    } = {},
   ) {
     this.challengeKey = secrets.derive("anti-abuse:trial-challenge");
     this.challengeRateWindowMs = Math.max(1_000, options.challengeRateLimit?.windowMs ?? DEFAULT_CHALLENGE_RATE_WINDOW_MS);
     this.challengeRateMax = Math.max(1, options.challengeRateLimit?.maxRequests ?? DEFAULT_CHALLENGE_RATE_MAX);
+    this.inviteRateWindowMs = Math.max(1_000, options.inviteRateLimit?.windowMs ?? DEFAULT_INVITE_RATE_WINDOW_MS);
+    this.inviteRateMax = Math.max(1, options.inviteRateLimit?.maxRequests ?? DEFAULT_INVITE_RATE_MAX);
+  }
+
+  private enforceWindowBucket(
+    buckets: Map<string, number[]>,
+    key: string,
+    windowMs: number,
+    maxRequests: number,
+    nowMs: number,
+    code: string,
+    message: string,
+  ): void {
+    const cutoff = nowMs - windowMs;
+    const existing = buckets.get(key);
+    const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (active.length >= maxRequests) {
+      buckets.set(key, active);
+      throw new WebsiteError(429, code, message);
+    }
+    active.push(nowMs);
+    buckets.set(key, active);
+    if (buckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+      for (const [bucketKey, timestamps] of buckets) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
+          buckets.delete(bucketKey);
+        }
+        if (buckets.size <= MAX_CHALLENGE_RATE_BUCKETS) break;
+      }
+      if (buckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
+    }
   }
 
   /**
    * 内存按 IP 滑动窗口限流：在进入 SQLite BEGIN IMMEDIATE 写锁前拦截高频发题洪水。
    */
   private enforceChallengeRateLimit(ipKey: string, nowMs: number): void {
-    const cutoff = nowMs - this.challengeRateWindowMs;
-    const existing = this.challengeRateBuckets.get(ipKey);
-    const active = existing ? existing.filter((ts) => ts > cutoff) : [];
-    if (active.length >= this.challengeRateMax) {
-      this.challengeRateBuckets.set(ipKey, active);
-      throw new WebsiteError(429, "challenge_rate_limited", "安全校验请求过于频繁，请稍后再试。");
+    this.enforceWindowBucket(
+      this.challengeRateBuckets,
+      ipKey,
+      this.challengeRateWindowMs,
+      this.challengeRateMax,
+      nowMs,
+      "challenge_rate_limited",
+      "安全校验请求过于频繁，请稍后再试。",
+    );
+  }
+
+  /**
+   * 邀请口令核销/门禁独立滑动窗口限流（按 IP 与账号分别计数，绝不触碰 SQLite）。
+   */
+  enforceInviteRateLimit(input: { clientIp?: string; userId?: string; now?: Date }): void {
+    const nowMs = (input.now ?? new Date()).getTime();
+    const keys: string[] = [];
+    if (input.clientIp) keys.push(`ip:${hmacClientIp(this.secrets, input.clientIp) ?? input.clientIp}`);
+    if (input.userId) keys.push(`user:${input.userId}`);
+    if (!keys.length) keys.push("unknown");
+    const cutoff = nowMs - this.inviteRateWindowMs;
+    // 先检查全部维度再记账，避免某一维度 429 时提前污染另一维度配额。
+    for (const key of keys) {
+      const existing = this.inviteRateBuckets.get(key);
+      const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+      if (active.length >= this.inviteRateMax) {
+        this.inviteRateBuckets.set(key, active);
+        throw new WebsiteError(429, "invite_rate_limited", "邀请链接验证过于频繁，请稍后再试。");
+      }
     }
-    active.push(nowMs);
-    this.challengeRateBuckets.set(ipKey, active);
-    if (this.challengeRateBuckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
-      for (const [key, timestamps] of this.challengeRateBuckets) {
-        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
-          this.challengeRateBuckets.delete(key);
-        }
-        if (this.challengeRateBuckets.size <= MAX_CHALLENGE_RATE_BUCKETS) break;
-      }
-      if (this.challengeRateBuckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
-        const oldestKey = this.challengeRateBuckets.keys().next().value;
-        if (oldestKey !== undefined) this.challengeRateBuckets.delete(oldestKey);
-      }
+    for (const key of keys) {
+      this.enforceWindowBucket(
+        this.inviteRateBuckets,
+        key,
+        this.inviteRateWindowMs,
+        this.inviteRateMax,
+        nowMs,
+        "invite_rate_limited",
+        "邀请链接验证过于频繁，请稍后再试。",
+      );
     }
   }
 
@@ -453,10 +521,11 @@ export class WebsiteAntiAbuse {
         nonce,
         difficulty,
         expiresAt,
+        ttlMs: CHALLENGE_TTL_MS,
         signature,
       };
     } catch (error) {
-      this.database.exec("ROLLBACK");
+      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
       throw error;
     }
   }

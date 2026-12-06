@@ -35,6 +35,7 @@ import { WebsiteDeletions } from "./deletions.js";
 import { waitForIdle } from "../drain.js";
 import { WebsiteConnections } from "./connections.js";
 import { ChatGptPlanConnectionError } from "../chatgpt-plan-connection.js";
+import { testProviderProfileStateless, ValidationError } from "../service.js";
 import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { listOfficialPriceCatalog } from "./price-catalog.js";
 import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
@@ -96,6 +97,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   challengeVerifier?: AntiAbuseChallengeVerifier;
   antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
   challengeRateLimit?: ChallengeRateLimitOptions;
+  inviteRateLimit?: ChallengeRateLimitOptions;
   telemetryOptions?: WebsiteTelemetryOptions;
 } = {}) {
   for (const entry of config.trustedProxies ?? []) {
@@ -125,6 +127,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     const auth = await createWebsiteAuth(database, config, secrets, options.sendOtp);
     const antiAbuse = new WebsiteAntiAbuse(database, secrets, options.challengeVerifier, {
       challengeRateLimit: options.challengeRateLimit,
+      inviteRateLimit: options.inviteRateLimit,
     });
     const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
       environment: config.production ? "production" : "development", testRunId: options.testRunId, antiAbuseDefaults: options.antiAbuseDefaults });
@@ -218,6 +221,9 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const forwardedFor = headers.get("x-forwarded-for")?.trim();
           const clientIp = resolveClientIp(request.socket.remoteAddress, forwardedFor, config.trustedProxies);
           if (!(matchesTrustedProxy(remoteIp, config.trustedProxies) && forwardedFor)) {
+            if (forwardedFor) {
+              healthMonitor.recordUntrustedProxyHeader(url.pathname);
+            }
             headers.delete("x-forwarded-for");
             if (remoteIp) headers.set("x-clew-client-ip", remoteIp);
           }
@@ -242,10 +248,21 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             if (!starting && request.headers["x-clew-user"] && request.headers["x-clew-user"] !== current.user.id) throw new WebsiteError(401, "account_changed", "身份已切换，请重新打开页面。");
           }
           const input = await readBody(request);
+          const inviteCode = starting && typeof input.inviteCode === "string" && input.inviteCode.trim()
+            ? input.inviteCode.trim()
+            : undefined;
+          const antiAbuseInput = starting ? parseAnonymousAntiAbuseInput(input) : undefined;
           // Bootstrap is idempotent and never accepts a client-selected owner or role.
           if (starting && current) return json(response, 200, { success: true });
           if (starting && !current && !billing.config().guestAccessEnabled) {
-            throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+            if (!inviteCode) {
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+            }
+            antiAbuse.enforceInviteRateLimit({ clientIp });
+            const gate = billing.inspectInviteForGuestGate(inviteCode, secrets, antiAbuseInput?.deviceNonce);
+            if (!gate.active) {
+              throw new WebsiteError(403, "guest_access_disabled", gate.reason ?? "当前暂未开放访客体验，请使用邮箱登录。");
+            }
           }
           const binding = url.pathname.endsWith("/request-email-change") || url.pathname.endsWith("/change-email");
           if (!starting && !url.pathname.endsWith("/sign-out") && !emailAvailable) throw new WebsiteError(503, "email_unavailable", "邮箱服务暂未开放，可以继续以访客身份体验。");
@@ -260,7 +277,6 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           if (typeof input.email === "string") input.email = input.email.trim().toLowerCase();
           if (url.pathname.endsWith("send-verification-otp") && input.type !== "sign-in") throw new WebsiteError(400, "invalid_request", "请使用邮箱登录。");
-          const antiAbuseInput = starting ? parseAnonymousAntiAbuseInput(input) : undefined;
           const verifierResult = starting && antiAbuseInput
             ? await antiAbuse.verifyExternalChallenge({ clientIp, antiAbuseInput })
             : { ok: true };
@@ -274,6 +290,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
                 : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
           }
           let trialGrantResponse: { grantedCny: number; decision: string; reason?: string } | undefined;
+          let inviteRedeemResponse: import("@clew/capture-contracts").WebsiteInviteRedeemResult | undefined;
           if (starting && !current) {
             let createdUser: { id: string; email: string; emailVerified: boolean } | undefined;
             try {
@@ -302,13 +319,28 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
               }
             }
             if (createdUser) {
-              const provisioned = billing.provisionGuestAccount({
-                user: createdUser,
-                antiAbuse,
-                clientIp,
-                antiAbuseInput: antiAbuseInput ?? {},
-                verifierResult,
-              });
+              let provisioned;
+              try {
+                provisioned = billing.provisionGuestAccount({
+                  user: createdUser,
+                  antiAbuse,
+                  clientIp,
+                  antiAbuseInput: antiAbuseInput ?? {},
+                  verifierResult,
+                  inviteCode,
+                  secrets,
+                });
+              } catch (error) {
+                if (error instanceof WebsiteError && error.code === "guest_access_disabled") {
+                  // 关闭公网访客入口且专属邀请在并发/原子事务中未能核销：立即撤销 Better Auth 刚建的临时 user/session，不下发 Cookie。
+                  database.prepare('DELETE FROM "session" WHERE userId = ?').run(createdUser.id);
+                  database.prepare('DELETE FROM "user" WHERE id = ?').run(createdUser.id);
+                }
+                throw error;
+              }
+              if (provisioned.inviteResult) {
+                inviteRedeemResponse = provisioned.inviteResult;
+              }
               if (provisioned.decision !== "disabled_or_zero") {
                 trialGrantResponse = {
                   grantedCny: provisioned.grantedCny,
@@ -316,6 +348,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
                   ...(provisioned.reason ? { reason: provisioned.reason } : {}),
                 };
               }
+            } else if (!billing.config().guestAccessEnabled) {
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
             }
           }
           let emailBindBonusGrantedCny = 0;
@@ -338,8 +372,13 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           if (current && (url.pathname.endsWith("/sign-out") || url.pathname.endsWith("/sign-in/email-otp"))) {
             database.prepare('DELETE FROM "session" WHERE id=?').run(current.session.id);
-            await (await runtimes.get(current.user.id)).service.codexSubscription.invalidateSession(current.session.id);
-            await (await runtimes.get(current.user.id)).service.chatGptPlan.invalidateSession(current.session.id);
+            const loaded = runtimes.getLoaded(current.user.id);
+            if (loaded) {
+              await loaded.manage(async () => {
+                await loaded.service.codexSubscription.invalidateSession(current.session.id);
+                await loaded.service.chatGptPlan.invalidateSession(current.session.id);
+              }).catch(() => undefined);
+            }
             for (const pending of sessionResponses.get(current.session.id) ?? []) pending.destroy();
           }
           // 仅在建号发额、绑定奖励与会话清理全部成功提交后再写出 Set-Cookie 响应头。
@@ -347,6 +386,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           return json(response, 200, {
             success: true,
             ...(trialGrantResponse ? { trialGrant: trialGrantResponse } : {}),
+            ...(inviteRedeemResponse ? { invite: inviteRedeemResponse } : {}),
             ...(emailBindBonusGrantedCny > 0 ? { emailBindBonusCny: emailBindBonusGrantedCny } : {}),
           });
         }
@@ -531,6 +571,61 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           });
           return;
         }
+        if (url.pathname === "/v1/invites/redeem" && request.method === "POST") {
+          const forwardedFor = typeof request.headers["x-forwarded-for"] === "string"
+            ? request.headers["x-forwarded-for"].trim()
+            : undefined;
+          const redeemClientIp = resolveClientIp(request.socket.remoteAddress, forwardedFor, config.trustedProxies);
+          antiAbuse.enforceInviteRateLimit({ clientIp: redeemClientIp, userId: account.userId });
+          const body = await readBody(request);
+          const code = typeof body.code === "string" ? body.code.trim() : "";
+          const deviceNonce = typeof body.deviceNonce === "string" ? body.deviceNonce.trim() : undefined;
+          if (!code) throw new WebsiteError(400, "invalid_request", "缺少邀请口令。");
+          const redeemed = billing.redeemInvite({
+            userId: account.userId,
+            inviteCode: code,
+            deviceNonce,
+            secrets,
+          });
+          return json(response, 200, redeemed);
+        }
+        if (url.pathname === "/v1/admin/invites") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          if (request.method === "GET") {
+            return json(response, 200, { invites: billing.listInvites() });
+          }
+          if (request.method === "POST") {
+            const body = await readBody(request);
+            if (typeof body.grantCny !== "number" || !Number.isFinite(body.grantCny)) {
+              throw new WebsiteError(400, "invalid_amount", "单人赠送额度必须为有效数字。");
+            }
+            if (typeof body.maxUses !== "number" || !Number.isInteger(body.maxUses)) {
+              throw new WebsiteError(400, "invalid_request", "最多使用人数必须为整数。");
+            }
+            const created = billing.createInvite({
+              label: typeof body.label === "string" ? body.label : "",
+              grantCny: body.grantCny,
+              maxUses: body.maxUses,
+              expiresAt: body.expiresAt === undefined || body.expiresAt === null ? null : String(body.expiresAt),
+              adminUserId: account.userId,
+              origin: config.origin,
+              secrets,
+            });
+            return json(response, 201, created);
+          }
+        }
+        const adminInviteMatch = url.pathname.match(/^\/v1\/admin\/invites\/([^/]+)$/);
+        if (adminInviteMatch && request.method === "PATCH") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let inviteId: string;
+          try { inviteId = decodeURIComponent(adminInviteMatch[1]); }
+          catch { throw new WebsiteError(400, "invalid_request", "邀请链接 ID 格式无效。"); }
+          const body = await readBody(request);
+          if (typeof body.enabled !== "boolean") {
+            throw new WebsiteError(400, "invalid_request", "请指定 enabled 布尔值。");
+          }
+          return json(response, 200, { invite: billing.setInviteEnabled(inviteId, body.enabled) });
+        }
         if (url.pathname === "/v1/admin/model-connections/test" && request.method === "POST") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           const body = await readBody(request);
@@ -548,9 +643,30 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const typedKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
           const apiKey = typedKey || (connectionId ? connections.storedKey(connectionId) : undefined);
           if (!apiKey) throw new WebsiteError(400, "invalid_key", "请填写平台 API Key 后再测试。");
-          const baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : existing?.baseUrl;
-          const runtime = await runtimes.get(account.userId);
-          const result = await runtime.manage(() => runtime.service.testProviderProfileInput({ providerId, model, apiKey, ...(baseUrl ? { baseUrl } : {}) }));
+          const typedBaseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+          // 安全红线：复用已保存的平台 Key 时严禁向修改后的自定义地址发送请求，防止已存密钥外发。
+          if (!typedKey && existing && definition.id.startsWith("custom") && typedBaseUrl && normalizeComparableBaseUrl(typedBaseUrl) !== normalizeComparableBaseUrl(existing.baseUrl)) {
+            throw new WebsiteError(400, "invalid_key", "修改自定义地址时请重新填写平台 API Key 后再测试。");
+          }
+          const baseUrl = (!typedKey && existing) ? existing.baseUrl : (typedBaseUrl || existing?.baseUrl);
+          // 独立无状态连通性探测：不借道管理员 WebsiteUserRuntime，不进入用户计费器，绝不污染 usage-audit/成本统计与 LRU 槽位。
+          let result;
+          try {
+            result = await testProviderProfileStateless(
+              { providerId, model, apiKey, ...(baseUrl ? { baseUrl } : {}) },
+              {
+                fetch: runtimes.networkFetch,
+                providerTransform: options.physicalProvider
+                  ? (_provider, profile) => options.physicalProvider!(profile)
+                  : undefined,
+              },
+            );
+          } catch (error) {
+            if (error instanceof ValidationError) {
+              throw new WebsiteError(400, "invalid_base_url", error.message);
+            }
+            throw error;
+          }
           return json(response, 200, result.ok ? result : { ok: false, error: sanitizeSensitiveText(result.error) });
         }
         if (url.pathname === "/v1/admin/model-connections") {
@@ -561,7 +677,10 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         const adminConnectionDelete = url.pathname.match(/^\/v1\/admin\/model-connections\/([^/]+)$/);
         if (adminConnectionDelete && request.method === "DELETE") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          const deleted = connections.delete(decodeURIComponent(adminConnectionDelete[1]));
+          let connId: string;
+          try { connId = decodeURIComponent(adminConnectionDelete[1]); }
+          catch { throw new WebsiteError(400, "invalid_request", "连接 ID 格式无效。"); }
+          const deleted = connections.delete(connId);
           if (!deleted) throw new WebsiteError(404, "not_found", "平台连接不存在。");
           return json(response, 200, { deleted: true });
         }
@@ -645,6 +764,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           return json(response, 200, await healthMonitor.snapshot({
             activeRuntimes: runtimes.activeRuntimeCount(),
             maxRuntimes: runtimes.maxRuntimeLimit(),
+            trustedProxiesConfigured: (config.trustedProxies?.length ?? 0) > 0,
             billing: {
               enabled: overview.config.enabled,
               configured: connections.list().some((item) => item.enabled),
@@ -716,12 +836,19 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           });
           return json(response, 200, bundle);
         }
+        if (url.pathname === "/v1/admin" || url.pathname.startsWith("/v1/admin/")) {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          throw new WebsiteError(404, "not_found", "管理接口不存在。");
+        }
         if (url.pathname === "/v1/account/provider") {
           const runtime = await runtimes.get(account.userId);
           if (request.method === "GET") {
-            const ai = runtime.service.getAiConfiguration();
-            const hasPersonalProfile = runtime.store.listProviderProfiles().some((profile) => !connections.get(profile.id) && profile.credentialConfigured);
-            return json(response, 200, { provider: ai.provider ?? "deepseek", configured: Boolean(runtime.store.getProviderCredential("website-personal")) || hasPersonalProfile, source: connections.get(ai.providerProfileId ?? "") ? "platform" : "personal", model: ai.model });
+            const payload = await runtime.manage(async () => {
+              const ai = runtime.service.getAiConfiguration();
+              const hasPersonalProfile = runtime.store.listProviderProfiles().some((profile) => !connections.get(profile.id) && profile.credentialConfigured);
+              return { provider: ai.provider ?? "deepseek", configured: Boolean(runtime.store.getProviderCredential("website-personal")) || hasPersonalProfile, source: connections.get(ai.providerProfileId ?? "") ? "platform" : "personal", model: ai.model };
+            });
+            return json(response, 200, payload);
           }
           if (request.method === "PUT") {
             const body = await readBody(request);
@@ -731,9 +858,10 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           }
           if (request.method === "DELETE") {
             await runtime.manage(async () => {
-            const profile = runtime.store.getProviderProfile("website-personal");
-            if (profile) runtime.store.replaceProviderCredential({ ...profile, enabled: false, credentialConfigured: false, configurationVersion: profile.configurationVersion + 1 }, undefined);
-            await runtime.service.restoreModelGateway();
+              const profile = runtime.store.getProviderProfile("website-personal");
+              if (profile) runtime.store.replaceProviderCredential({ ...profile, enabled: false, credentialConfigured: false, configurationVersion: profile.configurationVersion + 1 }, undefined);
+              await runtime.service.restoreModelGateway();
+              runtimes.syncPersonalProviderStatus(account.userId, runtime.store);
             });
             return json(response, 200, { configured: false });
           }
@@ -846,6 +974,14 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     startupBilling?.close();
     database.close();
     throw error;
+  }
+}
+
+function normalizeComparableBaseUrl(raw: string): string {
+  try {
+    return new URL(raw).toString().replace(/\/+$/, "");
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
   }
 }
 

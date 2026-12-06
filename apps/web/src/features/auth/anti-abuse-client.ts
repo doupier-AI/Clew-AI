@@ -14,6 +14,7 @@ export interface ClientTrialPowChallenge {
   nonce?: string;
   difficulty?: number;
   expiresAt?: string;
+  ttlMs?: number;
   signature?: string;
 }
 
@@ -29,6 +30,7 @@ export interface AnonymousSignInPayload {
   deviceNonce?: string;
   fingerprint?: string;
   pow?: ClientTrialPowSubmission;
+  inviteCode?: string;
 }
 
 /**
@@ -203,7 +205,8 @@ export async function collectBrowserFingerprint(timeoutMs = FINGERPRINT_TIMEOUT_
   const task = (async () => {
     const mod = await import("@fingerprintjs/fingerprintjs");
     const loader = mod.default ?? mod;
-    const agent = await loader.load();
+    // 显式关闭内置海外 npm-monitoring 统计上报，避免触发 CSP 告警与无意义外联。
+    const agent = await loader.load({ monitoring: false } as Parameters<typeof loader.load>[0]);
     const result = await agent.get();
     return typeof result?.visitorId === "string" && result.visitorId.trim().length >= 6
       ? result.visitorId.trim()
@@ -232,28 +235,34 @@ export function hasLeadingZeroBits(bytes: Uint8Array, difficulty: number): boole
  * 具备过期时间检查与墙钟耗时上限，避免低端设备或高难度下长期阻塞首屏与跨标签页身份锁。
  */
 export async function solveTrialPowChallenge(
-  challenge: { challengeId: string; nonce: string; difficulty: number; expiresAt: string; signature: string },
+  challenge: { challengeId: string; nonce: string; difficulty: number; expiresAt: string; ttlMs?: number; signature: string },
   options: { maxSolveMs?: number } = {},
 ): Promise<ClientTrialPowSubmission | undefined> {
   if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
     return undefined;
   }
   const maxSolveMs = Math.max(1, options.maxSolveMs ?? DEFAULT_MAX_POW_SOLVE_MS);
-  const parsedExpiresAt = Date.parse(challenge.expiresAt);
-  const deadlineMs = Number.isFinite(parsedExpiresAt)
-    ? Math.min(Date.now() + maxSolveMs, parsedExpiresAt)
-    : Date.now() + maxSolveMs;
-  if (Date.now() >= deadlineMs) {
+  // 严禁拿服务端 UTC 墙钟 expiresAt 直接与客户端本地 Date.now() 对比，避免用户设备时钟快 ≥2 分钟导致永久判过期；
+  // 优先使用单调时钟 performance.now() 计算相对截止时间，并显式拦截 ttlMs <= 0。
+  if (typeof challenge.ttlMs === "number" && Number.isFinite(challenge.ttlMs) && challenge.ttlMs <= 0) {
+    return undefined;
+  }
+  const nowMonotonic = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  const relativeBudgetMs = typeof challenge.ttlMs === "number" && Number.isFinite(challenge.ttlMs)
+    ? Math.min(maxSolveMs, challenge.ttlMs)
+    : maxSolveMs;
+  const deadlineMs = nowMonotonic() + relativeBudgetMs;
+  if (nowMonotonic() >= deadlineMs) {
     return undefined;
   }
   const difficulty = Math.max(0, Math.min(MAX_CLIENT_POW_DIFFICULTY, Math.floor(challenge.difficulty)));
   const encoder = new TextEncoder();
-  // 与服务端 MAX_POW_DIFFICULTY = 20 数学对齐：difficulty=20 时上限 2^24（16x 期望迭代），受墙钟 deadline 兜底。
+  // 与服务端 MAX_POW_DIFFICULTY = 20 数学对齐：difficulty=20 时上限 2^24（16x 期望迭代），受单调时钟 deadline 兜底。
   const maxIterations = Math.max(50_000, 1 << Math.min(difficulty + 4, 24));
   const prefix = `${challenge.challengeId}:${challenge.nonce}:`;
 
   for (let base = 0; base < maxIterations; base += POW_BATCH_SIZE) {
-    if (Date.now() >= deadlineMs) {
+    if (nowMonotonic() >= deadlineMs) {
       return undefined;
     }
     const batchSolutions: string[] = [];
@@ -288,9 +297,21 @@ export async function prepareAnonymousSignInPayload(options: {
   antiAbuseEnabled: boolean;
   challengeRequired: boolean;
   fingerprintEnabled?: boolean;
+  inviteCode?: string;
   fetchImpl?: typeof fetch;
   collectFingerprintImpl?: () => Promise<string | undefined>;
 }): Promise<AnonymousSignInPayload> {
+  const inviteCode = typeof options.inviteCode === "string" && options.inviteCode.trim()
+    ? options.inviteCode.trim()
+    : undefined;
+  if (inviteCode) {
+    // 专属邀请链接快速通道：免算 PoW 与慢指纹，仅收集轻量 L1 设备标识用于同设备去重。
+    const deviceNonce = await getOrCreateDeviceNonce().catch(() => undefined);
+    return {
+      inviteCode,
+      ...(deviceNonce ? { deviceNonce } : {}),
+    };
+  }
   if (!options.antiAbuseEnabled) {
     return {};
   }
@@ -326,6 +347,7 @@ export async function prepareAnonymousSignInPayload(options: {
             nonce: challenge.nonce,
             difficulty: challenge.difficulty,
             expiresAt: challenge.expiresAt,
+            ...(typeof challenge.ttlMs === "number" ? { ttlMs: challenge.ttlMs } : {}),
             signature: challenge.signature,
           });
         }

@@ -317,7 +317,32 @@ export class CaptureService {
       visualization: () => this.getVisualizationSettings(),
       provider: this.options.researchProvider ?? this.researchProviderFor(this.modelGateway),
       nodeContext: this.nodeContext,
-      isPlatformConnection: (connectionId) => this.store.getProviderProfile(connectionId)?.managedBy === "platform",
+      isPlatformConnection: (connectionId) => {
+        const stored = this.store.getProviderProfile(connectionId);
+        if (stored) return stored.managedBy === "platform";
+        return connectionId === "website-platform" || connectionId.startsWith("platform-");
+      },
+      hasProviderProfile: (connectionId) => Boolean(this.store.getProviderProfile(connectionId)),
+      findEnabledPlatformSelection: (preferred) => {
+        const candidates = this.store.listProviderProfiles().filter(
+          (p) => p.managedBy === "platform" && p.enabled && p.credentialConfigured,
+        );
+        if (!candidates.length) return undefined;
+        if (preferred?.provider && preferred?.model) {
+          const exact = candidates.find(
+            (p) => p.providerId === preferred.provider && (p.enabledModels?.includes(preferred.model!) || p.model === preferred.model),
+          );
+          if (exact) return { connectionId: exact.id, modelId: preferred.model };
+        }
+        if (preferred?.model) {
+          const byModel = candidates.find(
+            (p) => p.enabledModels?.includes(preferred.model!) || p.model === preferred.model,
+          );
+          if (byModel) return { connectionId: byModel.id, modelId: preferred.model };
+        }
+        const first = candidates[0]!;
+        return { connectionId: first.id, modelId: first.enabledModels?.[0] ?? first.model };
+      },
       isModelIntentCurrent: (model) => this.isFrozenModelIntentCurrent(model),
       autoRunTasks: !this.options.deferBackgroundRecovery && this.options.autoRunResearchTasks !== false,
       autoRunSubmittedTasks: (this.options.autoRunSubmittedResearchTasks ?? this.options.autoRunResearchTasks) !== false,
@@ -365,6 +390,7 @@ export class CaptureService {
       markerPreferences: () => this.getWeakMarkerSettings(),
       personalization: () => this.getPersonalizationSettings().preferences,
       translationRoute: () => this.resolveTranslationRoute(),
+      translationRouteForSelection: (selection) => this.resolveTranslationRoute(selection),
       onExplanationGrown: (task) => this.prepareCompletedAnswerTermMarkers(task),
       onExplanationTerminal: (explanation) => this.onDocumentExplanationTerminal?.(explanation),
       provider: {
@@ -1588,14 +1614,21 @@ export class CaptureService {
     this.store.saveTranslationRouting(null, undefined, "off", true);
   }
 
-  private async resolveTranslationRoute() {
-    await this.ensureTranslationRouting();
-    if (!this.store.listModelPurposeRoutes().some(route => route.purpose === "translation")) throw new ValidationError("请先在模型设置中选择文档翻译模型。聊天模型不会自动用于翻译。");
-    const model = this.modelExecutionIntent("translation");
+  private async resolveTranslationRoute(selection?: ModelSelection) {
+    if (!selection) {
+      await this.ensureTranslationRouting();
+      if (!this.store.listModelPurposeRoutes().some(route => route.purpose === "translation")) throw new ValidationError("请先在模型设置中选择文档翻译模型。聊天模型不会自动用于翻译。");
+    }
+    const model = this.modelExecutionIntent("translation", selection);
     if (!model?.connectionId) throw new ValidationError("文档翻译模型连接不可用，请检查模型设置。");
     const profile = await this.validateSelection({ connectionId: model.connectionId, modelId: model.model });
     const capability = this.thinkingCapabilityForProfile({ ...profile, model: model.model });
-    const value = (this.store.getSetting("translation_thinking") ?? "off") as ThinkingValue;
+    const savedValue = (this.store.getSetting("translation_thinking") ?? "off") as ThinkingValue;
+    const value = capability.values.includes(savedValue)
+      ? savedValue
+      : selection
+        ? (capability.canDisable && capability.values.includes("off") ? "off" : capability.defaultValue)
+        : savedValue;
     if (!capability.values.includes(value)) throw new ValidationError("当前翻译模型不支持已保存的思考选项，请在模型设置中选择支持的选项。");
     return { model, thinking: { value, capability } };
   }
@@ -1757,40 +1790,11 @@ export class CaptureService {
   }
 
   async testProviderProfileInput(input: ProviderProfileTestInput): Promise<ProviderTestResult> {
-    if (["openai-chatgpt-plan", "openai-codex-subscription"].includes(input.providerId)) return { ok: false, error: "请连接 ChatGPT 订阅并保存模型后测试。" };
-    const definition = DEFAULT_PROVIDER_REGISTRY.get(input.providerId);
-    let baseUrl = definition.defaultBaseUrl;
-    if (definition.id.startsWith("custom")) {
-      const requested = input.baseUrl?.trim();
-      if (!requested) throw new ValidationError("Custom provider base URL is required");
-      baseUrl = await (this.options.providerBaseUrlValidator ?? validateExternalProviderBaseUrl)(requested);
-    }
-    const profile: ProviderProfile = {
-      id: `unsaved-test:${randomUUID()}`,
-      providerId: definition.id,
-      displayName: definition.label,
-      baseUrl,
-      model: input.model.trim() || definition.defaultModel,
-      credentialConfigured: true,
-      enabled: true,
-      configurationVersion: 1,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    const resolver = new ProviderRuntimeResolver(
-      DEFAULT_PROVIDER_REGISTRY,
-      async () => input.apiKey,
-      undefined, undefined, this.providerTransform,
-      this.websiteModelPolicy ? () => this.websiteModelPolicy!.fetch : undefined,
-    );
-    try {
-      const runtime = await resolver.resolve(profile);
-      const startedAt = performance.now();
-      const result = await runtime.gateway.testConnectionFromContext(assembleConnectionTestContext());
-      return result.ok ? { ...result, durationMs: Math.round(performance.now() - startedAt) } : result;
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : "模型连接测试失败" };
-    }
+    return testProviderProfileStateless(input, {
+      baseUrlValidator: this.options.providerBaseUrlValidator,
+      providerTransform: this.providerTransform,
+      fetch: this.websiteModelPolicy?.fetch,
+    });
   }
 
   /**
@@ -1846,4 +1850,57 @@ export class CaptureService {
     return count;
   }
 
+}
+
+export async function testProviderProfileStateless(
+  input: ProviderProfileTestInput,
+  options: {
+    baseUrlValidator?: (baseUrl: string) => Promise<string>;
+    providerTransform?: (provider: import("@clew/model-gateway").ModelProvider, profile: ProviderProfile) => import("@clew/model-gateway").ModelProvider;
+    fetch?: typeof fetch;
+  } = {},
+): Promise<ProviderTestResult> {
+  if (["openai-chatgpt-plan", "openai-codex-subscription"].includes(input.providerId)) {
+    return { ok: false, error: "请连接 ChatGPT 订阅并保存模型后测试。" };
+  }
+  const definition = DEFAULT_PROVIDER_REGISTRY.get(input.providerId);
+  let baseUrl = definition.defaultBaseUrl;
+  if (definition.id.startsWith("custom")) {
+    const requested = input.baseUrl?.trim();
+    if (!requested) throw new ValidationError("Custom provider base URL is required");
+    try {
+      baseUrl = await (options.baseUrlValidator ?? validateExternalProviderBaseUrl)(requested);
+    } catch (error) {
+      if (error instanceof ValidationError) throw error;
+      throw new ValidationError(error instanceof Error ? error.message : "自定义供应商地址无效。");
+    }
+  }
+  const profile: ProviderProfile = {
+    id: `unsaved-test:${randomUUID()}`,
+    providerId: definition.id,
+    displayName: definition.label,
+    baseUrl,
+    model: input.model.trim() || definition.defaultModel,
+    credentialConfigured: true,
+    enabled: true,
+    configurationVersion: 1,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const resolver = new ProviderRuntimeResolver(
+    DEFAULT_PROVIDER_REGISTRY,
+    async () => input.apiKey,
+    undefined,
+    undefined,
+    options.providerTransform,
+    options.fetch ? () => options.fetch! : undefined,
+  );
+  try {
+    const runtime = await resolver.resolve(profile);
+    const startedAt = performance.now();
+    const result = await runtime.gateway.testConnectionFromContext(assembleConnectionTestContext());
+    return result.ok ? { ...result, durationMs: Math.round(performance.now() - startedAt) } : result;
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "模型连接测试失败" };
+  }
 }

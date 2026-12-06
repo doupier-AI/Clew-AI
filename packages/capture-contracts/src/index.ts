@@ -1463,6 +1463,7 @@ export type KnownCallPurpose = (typeof KNOWN_CALL_PURPOSES)[number];
 
 export const TRIAL_GRANT_DECISIONS = [
   "granted",
+  "invite_granted",
   "disabled_or_zero",
   "already_claimed",
   "pow_invalid",
@@ -1474,6 +1475,45 @@ export const TRIAL_GRANT_DECISIONS = [
 ] as const;
 
 export type TrialGrantDecision = (typeof TRIAL_GRANT_DECISIONS)[number];
+
+export const WEBSITE_INVITE_REDEEM_STATUSES = [
+  "redeemed",
+  "already_claimed",
+  "invalid",
+  "disabled",
+  "expired",
+  "exhausted",
+  "billing_disabled",
+] as const;
+
+export type WebsiteInviteRedeemStatus = (typeof WEBSITE_INVITE_REDEEM_STATUSES)[number];
+
+export interface WebsiteInviteRecord {
+  id: string;
+  label: string;
+  codePrefix: string;
+  grantCny: number;
+  maxUses: number;
+  usedCount: number;
+  enabled: boolean;
+  expiresAt: string | null;
+  createdAt: string;
+  revokedAt: string | null;
+  active: boolean;
+}
+
+export interface WebsiteInviteCreateResult {
+  invite: WebsiteInviteRecord;
+  code: string;
+  shareUrl: string;
+}
+
+export interface WebsiteInviteRedeemResult {
+  status: WebsiteInviteRedeemStatus;
+  grantedCny: number;
+  inviteLabel?: string;
+  reason?: string;
+}
 
 export const LOCAL_POLICY_ERROR_CODES = [
   "quota_exhausted",

@@ -452,6 +452,7 @@ export function runArchitectureChecks(root = defaultRoot) {
     "provisionGuestAccount",
     "adjustWalletQuota",
     "grantEmailBindBonus",
+    "redeemInviteInTransaction",
   ]);
   const WALLET_CHARGED_WRITERS = new Set([
     "settleInTransaction",
@@ -520,6 +521,7 @@ export function runArchitectureChecks(root = defaultRoot) {
       "provisionGuestAccount",
       "adjustWalletQuota",
       "grantEmailBindBonus",
+      "redeemInvite",
     ]);
     visit(sf, (node) => {
       if (!ts.isIfStatement(node)) return;

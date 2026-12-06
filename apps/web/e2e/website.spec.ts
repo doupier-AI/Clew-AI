@@ -105,6 +105,25 @@ test("chat and translation use independent connections while images and adjacent
   const listed = await (await page.request.get(`/v1/research-sessions/${view.document.sessionId}/selections`)).json();
   const selection = listed.find((item: any) => item.anchor.exact === "after");
   expect(selection.anchor.blockId).toBe(block.id); expect(selection.anchor.startOffset).toBe(block.text.indexOf("after"));
+
+  // Mobile (<=899px) document reading workspace must stay viewport-locked (100dvh) so internal reading scroll & sticky tabs remain intact.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileMetrics = await page.evaluate(() => {
+    const appBody = document.querySelector(".app-body")?.getBoundingClientRect();
+    const docScroll = document.querySelector(".doc-reading-scroll") as HTMLElement | null;
+    const scrollRect = docScroll?.getBoundingClientRect();
+    const overflowY = docScroll ? getComputedStyle(docScroll).overflowY : "";
+    return {
+      bodyHeight: appBody?.height ?? 0,
+      scrollBottom: scrollRect?.bottom ?? 0,
+      overflowY,
+      hasHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+    };
+  });
+  expect(mobileMetrics.bodyHeight).toBeLessThanOrEqual(846);
+  expect(mobileMetrics.scrollBottom).toBeLessThanOrEqual(846);
+  expect(["auto", "scroll"]).toContain(mobileMetrics.overflowY);
+  expect(mobileMetrics.hasHorizontalOverflow).toBe(false);
 });
 
 test("open directly, bind existing guest records, recover on another device and isolate logout across tabs", async ({ page, browser }, info) => {
@@ -283,6 +302,78 @@ test("4-layer anti-abuse grants trial once via WebCrypto PoW + lazy FingerprintJ
     expect(secondUsage.grantedCny).toBe(0);
     expect(secondUsage.trialGrant?.decision).toBe("duplicate_device");
     await expect(page.getByText(/当前设备已领取过免费体验额度/).first()).toBeVisible();
+  } finally {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("resume invite link (?invite=...) strips URL immediately, bypasses closed public guest gate & PoW/IP caps, grants full invite quota, and renders cleanly on mobile", async ({ page }) => {
+  const root = await mkdtemp(join(resolve("e2e/.runtime"), "website-invite-e2e-"));
+  const reservation = createServer();
+  await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
+  const port = (reservation.address() as { port: number }).port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const secret = "synthetic-invite-e2e-secret-".repeat(3);
+  const server = await createWebsiteServer({
+    origin,
+    dataRoot: root,
+    port,
+    host: "127.0.0.1",
+    secret,
+    production: false,
+    adminEmails: [],
+    webRoot: resolve("dist"),
+  }, { autoRunTasks: false });
+  server.billing.configure({
+    trialCny: 0.2,
+    totalBudgetCny: 50,
+    enabled: true,
+    guestAccessEnabled: false,
+    antiAbuse: {
+      enabled: true,
+      requirePow: true,
+      powBaseDifficulty: 8,
+      powMaxDifficulty: 12,
+      dedupeDeviceNonce: true,
+      dedupeFingerprint: true,
+      maxGrantsPerIp: 1,
+      maxGrantsPerSubnet: 1,
+      windowHours: 24,
+    },
+  });
+  const { WebsiteSecrets } = await import("../../../apps/api/dist/website/crypto.js");
+  const created = server.billing.createInvite({
+    label: "2026 面试官通道",
+    grantCny: 3.5,
+    maxUses: 5,
+    adminUserId: "admin-seed",
+    origin,
+    secrets: new WebsiteSecrets(secret),
+  });
+  try {
+    await new Promise<void>(resolve => server.server.listen(port, "127.0.0.1", resolve));
+    await page.setViewportSize({ width: 390, height: 844 });
+    // Visit exact shareUrl (/?invite=...) on mobile so the notice banner is truly unoccluded (not behind settings modal).
+    await page.goto(created.shareUrl);
+    await expect(page.getByRole("button", { name: "打开会话列表" })).toBeVisible();
+    const skipBtn = page.getByRole("button", { name: "跳过", exact: true });
+    if (await skipBtn.isVisible().catch(() => false)) {
+      await skipBtn.click();
+    }
+    // Invite code must be stripped from URL bar immediately.
+    expect(page.url()).not.toContain("invite=");
+    const usage = await (await page.request.get(`${origin}/v1/account/usage`)).json();
+    expect(usage.grantedCny).toBe(3.5);
+    const noticeBanner = page.locator(".website-usage");
+    await expect(noticeBanner).toBeVisible();
+    await expect(noticeBanner).toContainText("专属邀请链接已生效：已获赠 ¥3.5 体验额度");
+    // Dismiss button works cleanly on mobile without obstruction.
+    await page.getByRole("button", { name: "关闭邀请提示" }).click();
+    await expect(noticeBanner).toBeHidden();
+    const hasHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(hasHorizontalOverflow).toBe(false);
   } finally {
     await server.close();
     await rm(root, { recursive: true, force: true });

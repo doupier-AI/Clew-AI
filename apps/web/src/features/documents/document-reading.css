@@ -884,8 +884,10 @@
 
 @media (max-width: 960px) {
   .app-shell--direct-chat .app-main > .doc-deck-viewport {
-    height: 100dvh;
-    max-height: 100dvh;
+    height: auto;
+    max-height: none;
+    min-height: 0;
+    flex: 1;
   }
 
   .folder-deck-viewport--doc-segmented .deck-split-stage {

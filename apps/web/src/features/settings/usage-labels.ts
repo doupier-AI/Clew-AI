@@ -60,6 +60,7 @@ export const TRIAL_GRANT_DECISION_META: Record<
   { label: string; tone: "success" | "danger" | "accent" | "neutral" }
 > = {
   granted: { label: "已发体验额", tone: "success" },
+  invite_granted: { label: "邀请链接赠额", tone: "success" },
   disabled_or_zero: { label: "未开放赠送", tone: "neutral" },
   already_claimed: { label: "已领取过", tone: "neutral" },
   pow_invalid: { label: "PoW 未通过", tone: "danger" },

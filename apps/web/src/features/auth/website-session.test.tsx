@@ -479,15 +479,45 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
     );
     expect(hasLeadingZeroBits(digest, 4)).toBe(true);
 
-    // Already-expired PoW challenge aborts immediately instead of wasting CPU.
-    const expired = await solveTrialPowChallenge({
-      challengeId: "expired-id",
-      nonce: "expired-nonce",
-      difficulty: 16,
+    // Device clock ahead of server UTC (expiresAt looks 20 years in the past locally) must STILL solve using relative ttlMs/maxSolveMs (P1-2).
+    const skewed = await solveTrialPowChallenge({
+      challengeId: "skewed-id",
+      nonce: "skewed-nonce",
+      difficulty: 4,
       expiresAt: "2000-01-01T00:00:00.000Z",
-      signature: "test-sig-expired",
+      ttlMs: 120_000,
+      signature: "test-sig-skewed",
     });
-    expect(expired).toBeUndefined();
+    expect(skewed).toBeTruthy();
+
+    // Zero or negative ttlMs aborts immediately without entering solve loop.
+    expect(await solveTrialPowChallenge({
+      challengeId: "zero-ttl",
+      nonce: "zero-ttl-nonce",
+      difficulty: 1,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      ttlMs: 0,
+      signature: "test-sig-zero-ttl",
+    })).toBeUndefined();
+    expect(await solveTrialPowChallenge({
+      challengeId: "neg-ttl",
+      nonce: "neg-ttl-nonce",
+      difficulty: 1,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      ttlMs: -50,
+      signature: "test-sig-neg-ttl",
+    })).toBeUndefined();
+
+    // Exhausted relative wall-clock budget aborts cleanly instead of hanging.
+    const timedOut = await solveTrialPowChallenge({
+      challengeId: "timeout-id",
+      nonce: "timeout-nonce",
+      difficulty: 20,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      ttlMs: 1,
+      signature: "test-sig-timeout",
+    }, { maxSolveMs: 1 });
+    expect(timedOut).toBeUndefined();
 
     // withTimeout resolves fallback on timeout and swallows late rejections cleanly.
     const lateReject = new Promise<string>((_resolve, reject) => {
@@ -516,5 +546,149 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
     });
     expect(fpCollector).toHaveBeenCalledTimes(1);
     expect(payloadWithFp.fingerprint).toBe("fp-mock-123456");
+
+    // Invite fast path skips PoW challenge and slow FingerprintJS while carrying inviteCode + L1 deviceNonce.
+    const inviteFetch = vi.fn();
+    const inviteFp = vi.fn(async () => "should-not-run");
+    const invitePayload = await prepareAnonymousSignInPayload({
+      antiAbuseEnabled: true,
+      challengeRequired: true,
+      fingerprintEnabled: true,
+      inviteCode: "clw_resume_token_123456",
+      fetchImpl: inviteFetch as unknown as typeof fetch,
+      collectFingerprintImpl: inviteFp,
+    });
+    expect(inviteFetch).not.toHaveBeenCalled();
+    expect(inviteFp).not.toHaveBeenCalled();
+    expect(invitePayload.inviteCode).toBe("clw_resume_token_123456");
+    expect(invitePayload.deviceNonce).toBe(nonce);
+  });
+
+  it("strips ?invite=... from URL immediately and redeems via anonymous sign-in even when guestAccessEnabled is false", async () => {
+    window.history.replaceState({}, "", "/research/new?invite=clw_interviewer_pass_01&keep=1");
+    let signedInBody: Record<string, unknown> | undefined;
+    let authed = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({
+          authentication: "guest",
+          guestAccessEnabled: false,
+          emailAvailable: true,
+          trialAntiAbuseEnabled: true,
+          trialChallengeRequired: true,
+          trialFingerprintEnabled: true,
+        });
+      }
+      if (url === "/v1/me") {
+        if (!authed) return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        return jsonResponse({ id: "guest-invited-1", email: null, guest: true, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/auth/sign-in/anonymous") {
+        signedInBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        authed = true;
+        return jsonResponse({
+          success: true,
+          trialGrant: { decision: "invite_granted", grantedCny: 3 },
+          invite: { status: "redeemed", grantedCny: 3, inviteLabel: "简历通道" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+
+    expect(await screen.findByTestId("active-user")).toHaveTextContent("guest-invited-1");
+    expect(window.location.search).toBe("?keep=1");
+    expect(signedInBody?.inviteCode).toBe("clw_interviewer_pass_01");
+    expect(signedInBody?.pow).toBeUndefined();
+    const rawNotice = sessionStorage.getItem("clew:website-invite-notice");
+    expect(rawNotice).toBeTruthy();
+    const parsedNotice = JSON.parse(rawNotice!) as { userId: string; status: string; text: string };
+    expect(parsedNotice.userId).toBe("guest-invited-1");
+    expect(parsedNotice.text).toContain("已获赠 ¥3");
+
+    // Switching / leaving account clears clew:website-invite-notice so it never bleeds across users.
+    clearWebsiteDrafts();
+    expect(sessionStorage.getItem("clew:website-invite-notice")).toBeNull();
+  });
+
+  it("preserves pending invite code across transient 500 failure so Retry succeeds, and surfaces closed-guest invite rejection reason", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/?invite=clw_retry_invite_token_99");
+    let anonCalls = 0;
+    const seenInviteCodes: Array<string | undefined> = [];
+    let authed = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({ authentication: "guest", guestAccessEnabled: false, emailAvailable: true });
+      }
+      if (url === "/v1/me") {
+        if (!authed) return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        return jsonResponse({ id: "guest-retry-1", email: null, guest: true, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/auth/sign-in/anonymous") {
+        anonCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { inviteCode?: string };
+        seenInviteCodes.push(body.inviteCode);
+        if (anonCalls === 1) {
+          return jsonResponse({ error: { code: "internal_error", message: "temp 503" } }, 503);
+        }
+        authed = true;
+        return jsonResponse({
+          success: true,
+          trialGrant: { decision: "invite_granted", grantedCny: 2 },
+          invite: { status: "redeemed", grantedCny: 2, inviteLabel: "重试通道" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const firstRender = render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法开始体验");
+    expect(sessionStorage.getItem("clew:website-pending-invite")).toBe("clw_retry_invite_token_99");
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByTestId("active-user")).toHaveTextContent("guest-retry-1");
+    expect(seenInviteCodes).toEqual(["clw_retry_invite_token_99", "clw_retry_invite_token_99"]);
+    expect(sessionStorage.getItem("clew:website-pending-invite")).toBeNull();
+    firstRender.unmount();
+
+    // Closed-guest expired invite 403 clears pending invite and displays specific server reason inside ClosedGuestAccessGate.
+    localStorage.clear();
+    sessionStorage.clear();
+    window.history.replaceState({}, "", "/?invite=clw_expired_invite_token_88");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({ authentication: "guest", guestAccessEnabled: false, emailAvailable: true });
+      }
+      if (url === "/v1/me") {
+        return jsonResponse({ error: { code: "unauthorized" } }, 401);
+      }
+      if (url === "/v1/auth/sign-in/anonymous") {
+        return jsonResponse({ error: { code: "guest_access_disabled", message: "该邀请链接已过期。" } }, 403);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("该邀请链接已过期。");
+    expect(sessionStorage.getItem("clew:website-pending-invite")).toBeNull();
   });
 });
