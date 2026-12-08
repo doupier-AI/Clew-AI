@@ -1,5 +1,5 @@
 /**
- * 架构级静态 Lint 守卫（L1–L6），零外部新依赖，基于仓库已有 TypeScript Compiler API。
+ * 架构级静态 Lint 守卫（L1–L7），零外部新依赖，基于仓库已有 TypeScript Compiler API。
  * 由 scripts/check-project.ps1 调用并自动纳入 npm run check / npm run gate:fast。
  *
  * 覆盖规则：
@@ -9,6 +9,7 @@
  *   L4: 额度写入与永久删除日志单一入口（website_wallets 仅允许 billing.ts 白名单方法写、GET 路由禁调用发额方法、deletions.jsonl 仅 deletions.ts 写、*_claims 强制主键/唯一键）
  *   L5: 大陆零外网前端依赖检查（禁止 apps/web/src 与 index.html 硬编码海外 CDN/验证/字体域名）
  *   L6: 前端认证启动路径超时卫生（apps/web/src/features/auth 禁止裸 Promise.race+setTimeout 与未包裹 withTimeout 的 indexedDB.open）
+ *   L7: 前端动画帧循环防重入分裂卫生（*-scene.ts 与 OrbitControls+change 路径禁止裸 requestAnimationFrame，类内禁止跨多成员分叉调度同一 rAF 回调，须经 createFrameLoop 收口）
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -669,6 +670,138 @@ export function runArchitectureChecks(root = defaultRoot) {
     });
   }
 
+  // ── L7: 前端动画帧循环防重入分裂卫生 ──────────────────────────────────
+  const webTsFiles = collectFiles(webSrcRoot, [".ts", ".tsx"], (_full, name) => !/\.test\.tsx?$/.test(name));
+  const isRafCall = (node, sf) => {
+    if (!ts.isCallExpression(node)) return false;
+    if (ts.isIdentifier(node.expression) && node.expression.text === "requestAnimationFrame") return true;
+    if (
+      ts.isPropertyAccessExpression(node.expression)
+      && node.expression.name.text === "requestAnimationFrame"
+      && ["window", "globalThis", "self"].includes(node.expression.expression.getText(sf))
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const findEnclosingClassMember = (node, classNode) => {
+    let cur = node.parent;
+    while (cur && cur !== classNode) {
+      if (
+        ts.isMethodDeclaration(cur)
+        || ts.isPropertyDeclaration(cur)
+        || ts.isConstructorDeclaration(cur)
+        || ts.isGetAccessorDeclaration(cur)
+        || ts.isSetAccessorDeclaration(cur)
+      ) {
+        return cur;
+      }
+      cur = cur.parent;
+    }
+    return null;
+  };
+  const classMemberLabel = (member, sf) => {
+    if (ts.isConstructorDeclaration(member)) return "constructor";
+    return member.name ? member.name.getText(sf) : "<member>";
+  };
+
+  for (const file of webTsFiles) {
+    const rel = relPath(root, file);
+    if (rel === "apps/web/src/utils/frame-loop.ts") continue;
+    const text = readFileSync(file, "utf8");
+    if (!text.includes("requestAnimationFrame")) continue;
+    const sf = parseSource(file, text);
+
+    const isSceneModule = /-scene\.ts$/.test(rel);
+    let usesOrbitControls = false;
+    let listensControlChange = false;
+    const rawRafCalls = [];
+
+    visit(sf, (node) => {
+      if (isRafCall(node, sf)) {
+        rawRafCalls.push(node);
+      }
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text.includes("OrbitControls")) {
+        usesOrbitControls = true;
+      }
+      if (ts.isNewExpression(node) && node.expression.getText(sf) === "OrbitControls") {
+        usesOrbitControls = true;
+      }
+      if (
+        ts.isCallExpression(node)
+        && ts.isPropertyAccessExpression(node.expression)
+        && node.expression.name.text === "addEventListener"
+        && node.arguments.length >= 2
+        && ts.isStringLiteral(node.arguments[0])
+        && node.arguments[0].text === "change"
+      ) {
+        const targetText = node.expression.expression.getText(sf);
+        if (/controls$/i.test(targetText) || /\bcontrols\b/i.test(targetText)) {
+          listensControlChange = true;
+        }
+      }
+    });
+
+    // L7-a: *-scene.ts 场景模块禁止裸写 requestAnimationFrame，强制经 createFrameLoop 收口
+    if (isSceneModule && rawRafCalls.length > 0) {
+      addIssue(
+        "L7-scene-raw-raf",
+        rel,
+        lineOf(sf, rawRafCalls[0]),
+        "Do not call raw requestAnimationFrame() inside *-scene.ts modules; use createFrameLoop() from apps/web/src/utils/frame-loop.ts.",
+      );
+    }
+
+    // L7-b: OrbitControls + change 监听场景严禁裸写 requestAnimationFrame（同步 change 回调会诱发 2^N rAF 分裂）
+    if (usesOrbitControls && listensControlChange && rawRafCalls.length > 0) {
+      addIssue(
+        "L7-orbit-controls-raw-raf",
+        rel,
+        lineOf(sf, rawRafCalls[0]),
+        "Files combining OrbitControls with a 'change' listener must use createFrameLoop() instead of raw requestAnimationFrame() to prevent synchronous re-entry rAF forks.",
+      );
+    }
+
+    // L7-c: 任意类内禁止跨 >=2 个成员对同一命名帧回调裸调 requestAnimationFrame（例如 scheduleFrame + animate 双入口分叉）
+    visit(sf, (node) => {
+      if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return;
+      const callbackSites = new Map();
+      visit(node, (inner) => {
+        if (!isRafCall(inner, sf) || inner.arguments.length < 1) return;
+        const cbArg = inner.arguments[0];
+        const isNamedCb =
+          ts.isIdentifier(cbArg)
+          || (ts.isPropertyAccessExpression(cbArg) && cbArg.expression.kind === ts.SyntaxKind.ThisKeyword);
+        if (!isNamedCb) return;
+        const member = findEnclosingClassMember(inner, node);
+        if (!member) return;
+        const cbKey = cbArg.getText(sf);
+        let sites = callbackSites.get(cbKey);
+        if (!sites) {
+          sites = new Map();
+          callbackSites.set(cbKey, sites);
+        }
+        if (!sites.has(member)) {
+          sites.set(member, { label: classMemberLabel(member, sf), line: lineOf(sf, inner) });
+        }
+      });
+
+      for (const [cbKey, sites] of callbackSites) {
+        if (sites.size >= 2) {
+          const entries = [...sites.values()];
+          const first = entries[0];
+          const members = entries.map((e) => `${e.label}:${e.line}`).join(", ");
+          addIssue(
+            "L7-class-raf-split-schedule",
+            rel,
+            first.line,
+            `Class schedules the same rAF callback "${cbKey}" from ${sites.size} distinct members (${members}); consolidate into a single scheduling entry or createFrameLoop() to prevent exponential rAF forks.`,
+          );
+        }
+      }
+    });
+  }
+
   return issues;
 }
 
@@ -676,7 +809,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const { root } = parseCliArgs(process.argv.slice(2));
   const issues = runArchitectureChecks(root);
   if (issues.length === 0) {
-    console.log("Clew architecture lint checks (L1-L6) passed.");
+    console.log("Clew architecture lint checks (L1-L7) passed.");
     process.exit(0);
   }
   for (const issue of issues) {

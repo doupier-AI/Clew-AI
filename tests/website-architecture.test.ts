@@ -223,16 +223,18 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
   }
 });
 
-test("L1-L6 architecture lint passes on live repository and catches synthetic violations for every rule", async () => {
+test("L1-L7 architecture lint passes on live repository and catches synthetic violations for every rule", async () => {
   const runArchitectureChecks = await loadArchitectureLint();
   const repoIssues = runArchitectureChecks(REPO_ROOT);
   assert.deepEqual(repoIssues, [], `Live repository must have zero architecture lint issues: ${JSON.stringify(repoIssues)}`);
 
-  // Negative self-test: construct a minimal synthetic repo containing violations of every rule L1-L6.
+  // Negative self-test: construct a minimal synthetic repo containing violations of every rule L1-L7.
   const fakeRoot = await mkdtemp(join(tmpdir(), "clew-arch-lint-fixture-"));
   try {
     await mkdir(join(fakeRoot, "apps/api/src/website"), { recursive: true });
     await mkdir(join(fakeRoot, "apps/web/src/features/auth"), { recursive: true });
+    await mkdir(join(fakeRoot, "apps/web/src/features/memory"), { recursive: true });
+    await mkdir(join(fakeRoot, "apps/web/src/components/viz"), { recursive: true });
 
     await writeFile(join(fakeRoot, "apps/api/src/bad-caller.ts"), `
       export function badHandler(error: any) {
@@ -291,9 +293,46 @@ test("L1-L6 architecture lint passes on live repository and catches synthetic vi
       }
       export const externalUrl = "https://challenges.cloudflare.com/turnstile/v0/api.js";
     `);
+    await writeFile(join(fakeRoot, "apps/web/src/features/memory/bad-scene.ts"), `
+      export class BadScene {
+        private frame = 0;
+        schedule() {
+          if (this.frame === 0) this.frame = requestAnimationFrame(this.animate);
+        }
+        private animate = () => {
+          this.frame = 0;
+          this.frame = requestAnimationFrame(this.animate);
+        };
+      }
+    `);
+    await writeFile(join(fakeRoot, "apps/web/src/components/viz/BadOrbitView.tsx"), `
+      import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+      export function mount(camera: any, dom: HTMLElement) {
+        const controls = new OrbitControls(camera, dom);
+        let id = 0;
+        const loop = () => { id = requestAnimationFrame(loop); };
+        controls.addEventListener("change", () => { if (!id) id = requestAnimationFrame(loop); });
+      }
+    `);
+    await writeFile(join(fakeRoot, "apps/web/src/components/viz/GoodHost.ts"), `
+      export class GoodHost {
+        private rafId = 0;
+        ensureScheduled() {
+          if (this.rafId !== 0) return;
+          this.rafId = requestAnimationFrame(() => {
+            this.rafId = 0;
+            this.ensureScheduled();
+          });
+        }
+      }
+    `);
 
     const fakeIssues = runArchitectureChecks(fakeRoot);
     const codes = new Set(fakeIssues.map((i) => i.code));
+    assert.ok(
+      !fakeIssues.some((i) => i.file.endsWith("GoodHost.ts")),
+      `Single-entry class scheduler must not trigger L7: ${JSON.stringify(fakeIssues.filter((i) => i.file.endsWith("GoodHost.ts")))}`,
+    );
     for (const expectedCode of [
       "L1-local-provider-error-status",
       "L1-raw-error-status-branch",
@@ -310,6 +349,9 @@ test("L1-L6 architecture lint passes on live repository and catches synthetic vi
       "L5-external-overseas-origin",
       "L6-raw-promise-race-timeout",
       "L6-unbounded-idb-open",
+      "L7-scene-raw-raf",
+      "L7-orbit-controls-raw-raf",
+      "L7-class-raf-split-schedule",
     ]) {
       assert.ok(codes.has(expectedCode), `Expected architecture lint to detect ${expectedCode}, got: ${[...codes].join(", ")}`);
     }
