@@ -63,7 +63,9 @@ exit 0
   assert.equal(success.status, 0, success.stderr);
   assert.equal(success.events.filter(line => line.startsWith("stop ")).length, 1);
   const runLine = success.events.find(line => line.includes(" run "));
-  assert.ok(runLine && runLine.includes("--user 1000:1000") && runLine.includes("scripts/website-backup.mjs backup /data /backups"));
+  assert.ok(runLine && runLine.includes(" run -T ") && runLine.includes("--user 1000:1000") && runLine.includes("scripts/website-backup.mjs backup /data /backups"));
+  const upLine = success.events.find(line => line.includes(" up "));
+  assert.ok(upLine && !/\s-T(?:\s|$)/.test(upLine), "docker compose up must never pass -T");
   assert.ok(success.events.findIndex(line => line.startsWith("stop ")) < success.events.findIndex(line => line.includes(" run ")));
   assert.ok(success.events.findIndex(line => line.includes(" run ")) < success.events.findIndex(line => line.includes(" up ")));
   assert.equal(success.events.some(line => line.includes(" start ")), false);
@@ -82,7 +84,7 @@ exit 0
   assert.equal(backup.events.some(line => line.startsWith("stop ") || line.includes(" start ")), false, "hourly backup must not stop or restart app");
   assert.ok(backup.events.some(line => line.startsWith("chown -R 1000:1000 ")), "root runner must normalize legacy root backup dir ownership to 1000:1000");
   const onlineRunLine = backup.events.find(line => line.includes(" run "));
-  assert.ok(onlineRunLine && onlineRunLine.includes("--user 1000:1000") && onlineRunLine.includes("scripts/website-backup.mjs online-backup /data /backups"));
+  assert.ok(onlineRunLine && onlineRunLine.includes(" run -T ") && onlineRunLine.includes("--user 1000:1000") && onlineRunLine.includes("scripts/website-backup.mjs online-backup /data /backups"));
 
   // Once backup dir is already owned by 1000:1000, root runner skips redundant hourly recursive chown -R.
   const backupAlreadyOwned = await run("backup", "", { CLEW_TEST_UID: "0", CLEW_TEST_STAT_OWNER: "1000:1000" });
@@ -191,4 +193,106 @@ fi
   assert.equal(result.stdout.includes(fakeSk), false);
   assert.equal(result.stdout.includes(fakeGemini), false);
   assert.equal(result.stdout.includes(fakeTavily), false);
+});
+
+test("ssh bash -s safety: maintenance.sh and ops manual use -T </dev/null only on docker compose run and never pass -T to up/build", { skip: !existsSync(bash) }, async t => {
+  const maintenanceContent = await readFile(resolve("deploy/maintenance.sh"), "utf8");
+  const maintenanceRunLines = maintenanceContent
+    .split(/\r?\n/)
+    .filter(line => /compose\[@\]\}"\s+run\b|\bdocker\s+compose\b.*\brun\b/.test(line));
+  assert.equal(maintenanceRunLines.length, 2, "maintenance.sh must have both stopped and online docker compose run calls");
+  for (const line of maintenanceRunLines) {
+    assert.match(line, /\brun\s+-T\b/, `maintenance.sh run must include -T: ${line}`);
+    assert.match(line, /<\/dev\/null(?:\s|$|;)/, `maintenance.sh run must redirect stdin from /dev/null: ${line}`);
+  }
+  const releaseContent = await readFile(resolve("deploy/release.sh"), "utf8");
+  const releaseUpLines = releaseContent.split(/\r?\n/).filter(l => /\bup\b|\bbuild\b/.test(l) && /compose|docker/.test(l));
+  assert.ok(releaseUpLines.length >= 1, "release.sh must have docker compose up command");
+  for (const line of releaseUpLines) {
+    assert.equal(/(?:^|\s)-T(?:\s|$)/.test(line), false, `release.sh up/build must never include -T: ${line}`);
+    assert.match(line, /<\/dev\/null(?:\s|$|;)/, `release.sh up/build must redirect stdin from /dev/null: ${line}`);
+  }
+
+  // Runtime check: when deploy/backup.sh is invoked inside `bash -s` with a stdin-draining mock docker,
+  // `</dev/null` prevents docker compose run from swallowing subsequent lines of the piped script.
+  const root = await mkdtemp(join(tmpdir(), "clew-ssh-stdin-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(resolve("deploy"), join(root, "deploy"), { recursive: true });
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "docker"), `#!/usr/bin/env bash
+case "$*" in
+  *' ps '*) echo app-container;;
+  *' run '*)
+    # Attempt to read stdin just like docker compose run would if stdin were inherited from bash -s.
+    IFS= read -r leaked || true
+    if [[ -n "\${leaked:-}" ]]; then echo "LEAKED_STDIN:$leaked" >&2; exit 9; fi
+    ;;
+esac
+exit 0
+`, { mode: 0o700 });
+  await writeFile(join(bin, "flock"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o700 });
+  await writeFile(join(bin, "install"), '#!/usr/bin/env bash\nmkdir -p "${@: -1}"\n', { mode: 0o700 });
+  await writeFile(join(bin, "id"), "#!/usr/bin/env bash\necho 1000\n", { mode: 0o700 });
+
+  const pipedScript = [
+    'export PATH="$CLEW_TEST_BIN:$PATH"',
+    "bash deploy/backup.sh",
+    "echo AFTER_BACKUP_OK",
+  ].join("\n") + "\n";
+  const bashSResult = spawnSync(bash, ["-s"], {
+    cwd: root,
+    input: pipedScript,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CLEW_TEST_BIN: toPosixPath(bin),
+      CLEW_BACKUP_PATH: toPosixPath(join(root, "backups")),
+    },
+  });
+  assert.equal(bashSResult.status, 0, bashSResult.stderr);
+  assert.match(bashSResult.stdout, /AFTER_BACKUP_OK/, "subsequent lines in bash -s must execute after deploy/backup.sh");
+
+  // Private ops manual regression check (skipped cleanly in CI / clean clones where docs/ is excluded).
+  const manualPath = resolve("docs/线上运维与迭代手册.md");
+  if (existsSync(manualPath)) {
+    const manual = await readFile(manualPath, "utf8");
+    const blockRegex = /@'\r?\n([\s\S]*?)\r?\n'@[^\r\n]*\|\s*ssh[^\r\n]*bash\s+-s/g;
+    const blocks = [...manual.matchAll(blockRegex)].map(match => match[1]);
+    assert.ok(blocks.length >= 3, `Expected at least 3 ssh bash -s blocks in ops manual, found ${blocks.length}`);
+    let sawRun = 0;
+    let sawUp = 0;
+    let sawBuild = 0;
+    for (const block of blocks) {
+      // Normalize backslash line continuations (including commented lines `# ... \`) into single logical commands.
+      const logicalLines = block
+        .replace(/\\\r?\n\s*(?:#\s*)?/g, " ")
+        .split(/\r?\n/)
+        .map(line => line.replace(/^\s*#\s*/, "").trim())
+        .filter(Boolean);
+      for (const cmd of logicalLines) {
+        if (/\bdocker\s+compose\b.*\brun\b/.test(cmd)) {
+          sawRun += 1;
+          assert.match(cmd, /\brun\s+-T\b/, `ops manual bash -s docker compose run must include -T: ${cmd}`);
+          assert.match(cmd, /<\/dev\/null(?:\s|$|;)/, `ops manual bash -s docker compose run must include </dev/null: ${cmd}`);
+        }
+        if (/\bdocker\s+compose\b.*\bup\b/.test(cmd)) {
+          sawUp += 1;
+          assert.equal(/(?:^|\s)-T(?:\s|$)/.test(cmd), false, `ops manual bash -s docker compose up must NOT include -T: ${cmd}`);
+          assert.match(cmd, /<\/dev\/null(?:\s|$|;)/, `ops manual bash -s docker compose up must include </dev/null: ${cmd}`);
+        }
+        if (/\bdocker\s+build\b/.test(cmd)) {
+          sawBuild += 1;
+          assert.equal(/(?:^|\s)-T(?:\s|$)/.test(cmd), false, `ops manual bash -s docker build must NOT include -T: ${cmd}`);
+          assert.match(cmd, /<\/dev\/null(?:\s|$|;)/, `ops manual bash -s docker build must include </dev/null: ${cmd}`);
+        }
+        if (/\bbash\s+(?:[^\s]*\/)?deploy\/backup\.sh\b/.test(cmd)) {
+          assert.match(cmd, /<\/dev\/null(?:\s|$|;)/, `ops manual bash -s deploy/backup.sh call must include </dev/null: ${cmd}`);
+        }
+      }
+    }
+    assert.ok(sawRun >= 2, `Expected >=2 docker compose run commands in ssh bash -s blocks, got ${sawRun}`);
+    assert.ok(sawUp >= 2, `Expected >=2 docker compose up commands in ssh bash -s blocks, got ${sawUp}`);
+    assert.ok(sawBuild >= 1, `Expected >=1 docker build command in ssh bash -s blocks, got ${sawBuild}`);
+  }
 });

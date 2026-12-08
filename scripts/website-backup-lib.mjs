@@ -15,8 +15,9 @@ const OMIT = new Set([
 ]);
 const CENTRAL_DATABASES = ["accounts.sqlite", "usage-audit.sqlite", "admin-telemetry.sqlite"];
 
-export const DEFAULT_BACKUP_KEEP = 28;
+export const DEFAULT_BACKUP_KEEP = 10;
 export const DEFAULT_BACKUP_RETENTION_DAYS = 7;
+export const DEFAULT_GFS_RECENT_HOURS = 24;
 export const DEFAULT_ORPHAN_GRACE_MS = 60 * 60 * 1000;
 export const DEFAULT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 export const DEFAULT_SIZE_MULTIPLIER = 3;
@@ -46,6 +47,12 @@ function parsePositiveNumber(raw, fallback) {
   if (raw === undefined || raw === null || raw === "") return fallback;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeNumber(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function parseNonNegativeInt(raw, fallback) {
@@ -500,6 +507,9 @@ export async function pruneOldBackups(backupRoot, currentName, options = {}) {
   const retentionMs = typeof options.retentionMs === "number" && Number.isFinite(options.retentionMs) && options.retentionMs > 0
     ? options.retentionMs
     : parsePositiveNumber(options.retentionDays ?? process.env.CLEW_BACKUP_RETENTION_DAYS, DEFAULT_BACKUP_RETENTION_DAYS) * 24 * 60 * 60 * 1000;
+  const recentWindowMs = typeof options.recentWindowMs === "number" && Number.isFinite(options.recentWindowMs) && options.recentWindowMs >= 0
+    ? options.recentWindowMs
+    : parseNonNegativeNumber(options.recentHours ?? process.env.CLEW_BACKUP_RECENT_HOURS, DEFAULT_GFS_RECENT_HOURS) * 60 * 60 * 1000;
   const orphanGraceMs = parseNonNegativeInt(
     options.orphanGraceMs ?? process.env.CLEW_BACKUP_ORPHAN_GRACE_MS,
     DEFAULT_ORPHAN_GRACE_MS,
@@ -541,14 +551,33 @@ export async function pruneOldBackups(backupRoot, currentName, options = {}) {
   const removedOrphans = [];
   const failedRemovals = [];
 
-  // Always retain at least index 0 (newest complete backup) AND currentName.
+  // GFS tiered retention:
+  // 1. Always retain index 0 (newest complete backup) AND currentName.
+  // 2. Keep all complete backups inside recentWindowMs (default 24h) up to keepCount.
+  // 3. For backups older than recentWindowMs and within retentionMs (default 7d),
+  //    keep at most 1 newest complete backup per UTC calendar day up to keepCount.
   const cutoffMs = nowMs - retentionMs;
+  const recentCutoffMs = nowMs - recentWindowMs;
+  const keptDailyBuckets = new Set();
+  let keptCount = 0;
+
   for (let index = 0; index < completeBackups.length; index += 1) {
     const entry = completeBackups[index];
-    if (index === 0 || entry.name === currentName) continue;
-    const exceedsCount = index >= keepCount;
-    const exceedsAge = entry.createdMs < cutoffMs;
-    if (!exceedsCount && !exceedsAge) continue;
+    const dayKey = new Date(entry.createdMs).toISOString().slice(0, 10);
+    const mandatory = index === 0 || entry.name === currentName;
+    if (mandatory) {
+      keptCount += 1;
+      keptDailyBuckets.add(dayKey);
+      continue;
+    }
+    const withinRetention = entry.createdMs >= cutoffMs;
+    const withinRecent = entry.createdMs >= recentCutoffMs;
+    const eligibleByTier = withinRetention && (withinRecent || !keptDailyBuckets.has(dayKey));
+    if (eligibleByTier && keptCount < keepCount) {
+      keptCount += 1;
+      keptDailyBuckets.add(dayKey);
+      continue;
+    }
     try {
       await rm(entry.path, { recursive: true, force: true });
       removedComplete.push(entry.name);

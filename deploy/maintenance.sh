@@ -37,11 +37,11 @@ backup_stopped_app() {
   local backup_path
   backup_path=$(resolve_backup_path)
   prepare_backup_dir "$backup_path"
-  "${compose[@]}" run --rm --no-deps --user 1000:1000 -v "$backup_path:/backups" app node scripts/website-backup.mjs backup /data /backups
+  "${compose[@]}" run -T --rm --no-deps --user 1000:1000 -v "$backup_path:/backups" app node scripts/website-backup.mjs backup /data /backups </dev/null
 }
 backup_online_app() {
   local backup_path
   backup_path=$(resolve_backup_path)
   prepare_backup_dir "$backup_path"
-  "${compose[@]}" run --rm --no-deps --user 1000:1000 -v "$backup_path:/backups" app node scripts/website-backup.mjs online-backup /data /backups
+  "${compose[@]}" run -T --rm --no-deps --user 1000:1000 -v "$backup_path:/backups" app node scripts/website-backup.mjs online-backup /data /backups </dev/null
 }

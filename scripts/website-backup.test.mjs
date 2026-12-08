@@ -310,6 +310,63 @@ test("pruneOldBackups enforces count ceiling, always keeps at least 1 complete b
   assert.equal(afterAge.has(freshOrphanWriting), false, "previously fresh orphan is cleaned once past grace period");
 });
 
+test("pruneOldBackups enforces GFS tiered retention (all within 24h + 1 newest per UTC day for >24h..7d, default cap 10)", async t => {
+  const root = await mkdtemp(join(tmpdir(), "clew-gfs-prune-test-"));
+  const backupsDir = join(root, "backups");
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  await mkdir(backupsDir, { recursive: true });
+
+  const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+  const hourMs = 60 * 60 * 1000;
+  const createdByIso = new Map();
+
+  // Simulate 4 backups/day (00:00, 06:00, 12:00, 18:00) over 8 days -> 32 backups total.
+  for (let offsetHours = 0; offsetHours <= 8 * 24; offsetHours += 6) {
+    const iso = new Date(nowMs - offsetHours * hourMs).toISOString();
+    const name = makeBackupDirName(iso);
+    const dir = join(backupsDir, name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "backup.json"), JSON.stringify({
+      version: 1,
+      mode: "online",
+      complete: true,
+      createdAt: iso,
+      release: "r-gfs",
+      durationMs: 50,
+      databaseCount: 1,
+    }));
+    createdByIso.set(iso, name);
+  }
+
+  const newestName = createdByIso.get("2026-12-06T12:00:00.000Z");
+  const result = await pruneOldBackups(backupsDir, newestName, { nowMs });
+
+  // Within last 24h: Dec 6 12:00, 06:00, 00:00 + Dec 5 18:00, 12:00 = 5 snapshots.
+  // Older (>24h .. 7d): 1 newest per UTC day -> Dec 4 18:00, Dec 3 18:00, Dec 2 18:00, Dec 1 18:00, Nov 30 18:00 = 5 snapshots.
+  // Total kept = 10 (default DEFAULT_BACKUP_KEEP = 10).
+  assert.equal(result.keptComplete, 10);
+  const remaining = new Set(await readdir(backupsDir));
+  const expectedKeptIsos = [
+    "2026-12-06T12:00:00.000Z",
+    "2026-12-06T06:00:00.000Z",
+    "2026-12-06T00:00:00.000Z",
+    "2026-12-05T18:00:00.000Z",
+    "2026-12-05T12:00:00.000Z",
+    "2026-12-04T18:00:00.000Z",
+    "2026-12-03T18:00:00.000Z",
+    "2026-12-02T18:00:00.000Z",
+    "2026-12-01T18:00:00.000Z",
+    "2026-11-30T18:00:00.000Z",
+  ];
+  for (const iso of expectedKeptIsos) {
+    assert.equal(remaining.has(createdByIso.get(iso)), true, `expected GFS snapshot ${iso} to be kept`);
+  }
+  // Older intra-day duplicates (e.g. Dec 5 06:00, Dec 4 12:00) and >7d snapshots (Nov 29 12:00) must be pruned.
+  assert.equal(remaining.has(createdByIso.get("2026-12-05T06:00:00.000Z")), false);
+  assert.equal(remaining.has(createdByIso.get("2026-12-04T12:00:00.000Z")), false);
+  assert.equal(remaining.has(createdByIso.get("2026-11-29T12:00:00.000Z")), false);
+});
+
 test("disk space guard skips backup cleanly with status alert, ENOSPC cleans up partial dir, and restore works on both legacy and new backups", async t => {
   const root = await mkdtemp(join(tmpdir(), "clew-disk-guard-test-"));
   const source = join(root, "source");
