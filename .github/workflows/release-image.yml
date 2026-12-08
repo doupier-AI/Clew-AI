@@ -1,0 +1,134 @@
+name: Build and publish release image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build & push linux/amd64 image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js for change-scope check
+        if: github.event_name == 'push'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check registry configuration and change scope
+        id: gate
+        env:
+          ACR_IMAGE: ${{ secrets.ACR_IMAGE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ACR_IMAGE}" || -z "${ACR_USERNAME}" || -z "${ACR_PASSWORD}" ]]; then
+            if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+              echo "::error::Missing required repository secrets: ACR_IMAGE, ACR_USERNAME, and ACR_PASSWORD."
+              exit 1
+            fi
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+            echo "skip_reason=Registry secrets (ACR_IMAGE / ACR_USERNAME / ACR_PASSWORD) are not configured." >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${ACR_IMAGE}" == *:* || "${ACR_IMAGE}" == *@* ]]; then
+            echo "::error::ACR_IMAGE must be a repository path without a tag or digest (e.g. registry.example/namespace/clew)."
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            scope_out="$(node scripts/ci-change-scope.mjs --base "${BASE_SHA}" --head "${HEAD_SHA}")"
+            if ! grep -q '^run_fast=true$' <<< "${scope_out}"; then
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              echo "skip_reason=Docs/metadata-only push; skipped image build." >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          registry="${ACR_IMAGE%%/*}"
+          short_sha="${HEAD_SHA:0:8}"
+          {
+            echo "should_build=true"
+            echo "registry=${registry}"
+            echo "image=${ACR_IMAGE}"
+            echo "short_sha=${short_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Record skip summary
+        if: steps.gate.outputs.should_build != 'true'
+        run: |
+          echo "### Release image build skipped" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "${{ steps.gate.outputs.skip_reason }}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Set up Docker Buildx
+        if: steps.gate.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        if: steps.gate.outputs.should_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.gate.outputs.registry }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push immutable linux/amd64 image
+        id: build
+        if: steps.gate.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            CLEW_RELEASE_SHA=${{ github.sha }}
+          tags: |
+            ${{ steps.gate.outputs.image }}:${{ steps.gate.outputs.short_sha }}
+            ${{ steps.gate.outputs.image }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Publish immutable release digest summary
+        if: steps.gate.outputs.should_build == 'true'
+        env:
+          SHORT_SHA: ${{ steps.gate.outputs.short_sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release image published"
+            echo ""
+            echo "- **Commit**: \`${GITHUB_SHA}\` (\`${SHORT_SHA}\`)"
+            echo "- **Tag**: \`<ACR_IMAGE>:${SHORT_SHA}\` and \`<ACR_IMAGE>:sha-${GITHUB_SHA}\`"
+            echo "- **Immutable digest**: \`${DIGEST}\`"
+            echo ""
+            echo "#### Deploy on server"
+            echo '```bash'
+            echo "bash deploy/release.sh \"<your-registry-or-vpc-repo>@${DIGEST}\""
+            echo '```'
+            echo ""
+            echo "> Registry path is read from the masked \`ACR_IMAGE\` secret so private registry endpoints are never exposed in public workflow logs. Servers inside the same cloud VPC can pull via the VPC endpoint using the exact same \`@${DIGEST}\` digest."
+          } >> "${GITHUB_STEP_SUMMARY}"

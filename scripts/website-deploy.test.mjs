@@ -296,3 +296,19 @@ exit 0
     assert.ok(sawBuild >= 1, `Expected >=1 docker build command in ssh bash -s blocks, got ${sawBuild}`);
   }
 });
+
+test("GitHub Actions release-image workflow builds immutable linux/amd64 images without leaking private registry endpoints or rolling latest tags", async () => {
+  const workflowPath = resolve(".github/workflows/release-image.yml");
+  assert.equal(existsSync(workflowPath), true, ".github/workflows/release-image.yml must exist");
+  const workflow = await readFile(workflowPath, "utf8");
+  assert.match(workflow, /runs-on:\s*ubuntu-latest/);
+  assert.match(workflow, /platforms:\s*linux\/amd64/);
+  assert.match(workflow, /provenance:\s*false/);
+  assert.match(workflow, /sbom:\s*false/);
+  assert.match(workflow, /CLEW_RELEASE_SHA=\$\{\{\s*github\.sha\s*\}\}/);
+  assert.match(workflow, /secrets\.ACR_IMAGE/);
+  assert.match(workflow, /secrets\.ACR_USERNAME/);
+  assert.match(workflow, /secrets\.ACR_PASSWORD/);
+  assert.equal(/:latest\b/.test(workflow), false, "release-image workflow must never publish rolling :latest tags");
+  assert.equal(/aliyuncs\.com|clew\.fun|\b101\.201\./.test(workflow), false, "public workflow must never hardcode private domains, IPs, or registry hosts");
+});
