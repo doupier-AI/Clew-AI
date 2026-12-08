@@ -256,8 +256,16 @@ export class CaptureService {
   ) {
     this.chatGptPlan = new ChatGptPlanConnection(join(dirname(this.artifactRoot), "chatgpt-plan"), async (configured) => {
       for (const profile of this.store.listProviderProfiles().filter((item) => item.providerId === "openai-chatgpt-plan")) {
-        await this.store.saveProviderProfile({ ...profile, credentialConfigured: configured,
-          configurationVersion: profile.configurationVersion + 1, updatedAt: new Date().toISOString() });
+        const updated: ProviderProfile = {
+          ...profile,
+          credentialConfigured: configured,
+          configurationVersion: profile.configurationVersion + 1,
+          updatedAt: new Date().toISOString(),
+        };
+        await this.store.saveProviderProfile(updated);
+        if (!profile.credentialConfigured && configured) {
+          await this.promotePersonalChatRouteFromPlatform(updated);
+        }
       }
       this.purposeGatewaysStale = true;
       await this.rebuildDefaultGateway();
@@ -268,7 +276,16 @@ export class CaptureService {
       save: async (channel, value) => this.store.saveSetting(`subscription:${channel}`, JSON.stringify(value)),
     }, async configured => {
       for (const profile of this.store.listProviderProfiles().filter(item => item.providerId === "openai-codex-subscription")) {
-        await this.store.saveProviderProfile({ ...profile, credentialConfigured: configured, configurationVersion: profile.configurationVersion + 1, updatedAt: new Date().toISOString() });
+        const updated: ProviderProfile = {
+          ...profile,
+          credentialConfigured: configured,
+          configurationVersion: profile.configurationVersion + 1,
+          updatedAt: new Date().toISOString(),
+        };
+        await this.store.saveProviderProfile(updated);
+        if (!profile.credentialConfigured && configured) {
+          await this.promotePersonalChatRouteFromPlatform(updated);
+        }
       }
       this.purposeGatewaysStale = true;
       await this.rebuildDefaultGateway();
@@ -355,6 +372,8 @@ export class CaptureService {
         return document?.sessionId === sessionId && document.id === snapshot.documentVersion.documentId;
       },
       onSessionActivated: (sessionId) => this.termMarkers.resumeSessionTasks(sessionId),
+      onSessionDeactivated: (sessionId) => this.documents?.abortSessionTasks(sessionId),
+      hasBusyDocumentTask: (sessionId) => this.documents?.hasBusyTask(sessionId) ?? false,
       onTaskQueued: async (task) => {
         this.memory.enqueue(task);
         // Direct chat keeps only the deterministic local title update; no title model call.
@@ -381,6 +400,12 @@ export class CaptureService {
       autoRunSubmittedTasks: (this.options.autoRunSubmittedResearchTasks ?? this.options.autoRunResearchImports) !== false,
       onSnapshotCompleted: (snapshot) => {
         void this.documents?.handleImportCompleted(snapshot).catch(() => undefined);
+      },
+      onTaskTerminal: (task) => {
+        void this.documents?.handleImportTerminal(task).catch(() => undefined);
+      },
+      onTaskRetried: (task) => {
+        void this.documents?.handleImportRetried(task).catch(() => undefined);
       },
     });
     this.documents = new DocumentReadingService(this.store, this.research, this.researchImports, {
@@ -695,6 +720,11 @@ export class CaptureService {
   getResearchBodyVersionView(bodyVersionId: string): ResearchBodyVersionView {
     const version = this.store.getBodyVersion(bodyVersionId);
     if (!version) throw new NotFoundError(`Body version not found: ${bodyVersionId}`);
+    const node = this.store.getResearchNode(version.nodeId);
+    const session = node ? this.store.getResearchSession(node.sessionId) : undefined;
+    if (!node || !session || session.trashedAt) {
+      throw new NotFoundError(`Body version not found: ${bodyVersionId}`);
+    }
     const fragments = this.store.listFragmentsByBodyVersion(bodyVersionId).map((fragment) => ({
       ...fragment,
       excerpt: resolveFragmentExcerpt(version, fragment),
@@ -1440,8 +1470,9 @@ export class CaptureService {
     } else {
       credentialConfigured = previousConfigured;
     }
+    const apiKeySupplied = hasApiKey && input.apiKey!.trim().length > 0;
     const credentialChanged = hasApiKey && previousKey !== input.apiKey!.trim();
-    const profile = await this.saveProviderProfile(input, credentialConfigured, credentialChanged);
+    const profile = await this.saveProviderProfile(input, credentialConfigured, credentialChanged, apiKeySupplied);
     if (hasApiKey) {
       if (credentialConfigured) {
         await this.store.saveProviderCredential(profile.id, input.apiKey!.trim());
@@ -1462,7 +1493,7 @@ export class CaptureService {
     return profile;
   }
 
-  async saveProviderProfile(input: ProviderProfileInput, credentialConfigured: boolean, credentialChanged = false): Promise<ProviderProfile> {
+  async saveProviderProfile(input: ProviderProfileInput, credentialConfigured: boolean, credentialChanged = false, apiKeySupplied = credentialChanged): Promise<ProviderProfile> {
     if (input.id) this.websiteModelPolicy?.assertEditable(input.id);
     const definition = DEFAULT_PROVIDER_REGISTRY.get(input.providerId);
     const existing = input.id ? this.store.getProviderProfile(input.id) : undefined;
@@ -1481,6 +1512,9 @@ export class CaptureService {
       const requested = input.baseUrl?.trim();
       if (!requested) throw new ValidationError("Custom provider base URL is required");
       baseUrl = await (this.options.providerBaseUrlValidator ?? validateExternalProviderBaseUrl)(requested);
+      if (existing && existing.credentialConfigured && existing.baseUrl !== baseUrl && !apiKeySupplied && credentialConfigured) {
+        throw new ValidationError("修改自定义接口地址时请重新填写 API Key。");
+      }
     }
     const changed = !existing || existing.baseUrl !== baseUrl || existing.providerId !== input.providerId || credentialChanged;
     const now = new Date().toISOString();
@@ -1802,12 +1836,14 @@ export class CaptureService {
    * apiKey 省略且提供 profileId 时使用该配置已保存的凭证；响应只含模型名、轻量能力标签与错误文案。
    */
   async discoverProviderModels(input: ProviderModelDiscoveryInput): Promise<ProviderModelDiscoveryResult> {
+    let existingProfile: ProviderProfile | undefined;
     if (input.profileId) {
       const profile = this.store.getProviderProfile(input.profileId);
       if (!profile) throw new NotFoundError("Provider profile not found");
       if (profile.providerId !== input.providerId) throw new ValidationError("Provider connection does not match");
       const managed = this.websiteModelPolicy?.discovery(profile);
       if (managed) return managed;
+      existingProfile = profile;
     }
     if (["openai-chatgpt-plan", "openai-codex-subscription"].includes(input.providerId)) {
       if (input.apiKey !== undefined) return { ok: false, error: "ChatGPT 订阅不接受 API Key 或 token。" };
@@ -1823,6 +1859,9 @@ export class CaptureService {
     }
     let apiKey = input.apiKey?.trim();
     if (!apiKey && input.profileId) {
+      if (definition.id.startsWith("custom") && existingProfile && existingProfile.baseUrl !== baseUrl) {
+        throw new ValidationError("修改自定义接口地址时请重新填写 API Key。");
+      }
       apiKey = (this.providerCredentialResolver ? this.providerCredentialResolver(input.profileId) : this.store.getProviderCredential(input.profileId))?.trim() || undefined;
     }
     if (!apiKey) return { ok: false, error: "请先填写 API Key 后再获取模型列表" };

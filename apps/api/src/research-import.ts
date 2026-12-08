@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { inflateRaw } from "node:zlib";
 import { createAbortReason } from "@clew/model-gateway";
 import {
   RESEARCH_IMPORT_MAX_BYTES,
@@ -29,20 +30,87 @@ import {
   type ParsedDocumentAsset,
 } from "./document-assets.js";
 
+const inflateRawAsync = promisify(inflateRaw);
 const DOCX_MAX_ENTRY_BYTES = 100 * 1024 * 1024;
 const DOCX_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const DOCX_MAX_COMPRESSION_RATIO = 100;
 const DOCX_MAX_ENTRIES = 2_000;
 
+class ImportConcurrencySemaphore {
+  private active = 0;
+  private readonly waiters: Array<{
+    resolve: (acquired: boolean) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async acquire(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
+    if (this.active < this.maxConcurrent) {
+      this.active += 1;
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      const waiter: {
+        resolve: (acquired: boolean) => void;
+        signal?: AbortSignal;
+        onAbort?: () => void;
+      } = { resolve, signal };
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          resolve(false);
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.waiters.push(waiter);
+    });
+  }
+
+  release(): void {
+    while (this.waiters.length > 0) {
+      const next = this.waiters.shift()!;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      if (next.signal?.aborted) {
+        next.resolve(false);
+        continue;
+      }
+      next.resolve(true);
+      return;
+    }
+    this.active = Math.max(0, this.active - 1);
+  }
+}
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (!raw?.trim()) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
+}
+
+const globalImportSemaphore = new ImportConcurrencySemaphore(
+  parsePositiveIntEnv(process.env.CLEW_IMPORT_GLOBAL_MAX_CONCURRENT, 2),
+);
+
 export interface ResearchImportServiceOptions {
   documentParser?: DocumentParser;
   autoRunTasks?: boolean;
   autoRunSubmittedTasks?: boolean;
+  maxConcurrentPerUser?: number;
   /**
    * 快照落库（导入完成）后的非阻塞通知（T03：章节解析异步管线从这里接入）。
    * 回调异常不得回灌导入流程——导入完成即可阅读优先。
    */
   onSnapshotCompleted?: (snapshot: ResearchContentSnapshotRecord) => void;
+  /** 导入进入失败或取消终态时的非阻塞通知（同步更新精读文档状态，避免前端永久卡在 importing）。 */
+  onTaskTerminal?: (task: ResearchImportTaskRecord) => void | Promise<void>;
+  /** 导入重试重新排队时的非阻塞通知（同步恢复精读文档为 importing 状态）。 */
+  onTaskRetried?: (task: ResearchImportTaskRecord) => void | Promise<void>;
 }
 
 export class ResearchImportService {
@@ -52,6 +120,7 @@ export class ResearchImportService {
   private scheduledTasks = 0;
   private readonly cancelled = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
+  private readonly userSemaphore: ImportConcurrencySemaphore;
   private readonly startedAt = Date.now();
   private recoveryScheduled = false;
   private readonly taskEvents = new EventEmitter();
@@ -65,6 +134,9 @@ export class ResearchImportService {
     private readonly objectRoot: string,
     private readonly options: ResearchImportServiceOptions = {},
   ) {
+    this.userSemaphore = new ImportConcurrencySemaphore(
+      options.maxConcurrentPerUser ?? parsePositiveIntEnv(process.env.CLEW_IMPORT_USER_MAX_CONCURRENT, 1),
+    );
     this.taskEvents.setMaxListeners(0);
     const storeAny = store as unknown as Record<string, unknown>;
     for (const method of ["updateResearchImportProgress", "completeResearchImport", "failResearchImport", "cancelResearchImport", "retryResearchImport"] as const) {
@@ -233,6 +305,11 @@ export class ResearchImportService {
     this.controllers.get(id)?.abort(createAbortReason("user_cancel", "import task cancelled"));
     const cancelled = await this.store.cancelResearchImport(id);
     if (!cancelled) throw new ResearchImportConflictError("Research import task cannot be cancelled", "import_not_cancellable");
+    try {
+      await this.options.onTaskTerminal?.(cancelled);
+    } catch {
+      // 终态通知失败不影响取消操作。
+    }
     return cancelled;
   }
 
@@ -241,6 +318,11 @@ export class ResearchImportService {
     const current = this.getTask(sessionId, id);
     if (current.status !== "failed" || !current.retryable) throw new ResearchImportConflictError("Research import task is not retryable", "import_not_retryable");
     const task = await this.store.retryResearchImport(id);
+    try {
+      await this.options.onTaskRetried?.(task);
+    } catch {
+      // 状态联动失败不阻塞重试排队。
+    }
     if ((this.options.autoRunSubmittedTasks ?? this.options.autoRunTasks) !== false) this.scheduleTask(id);
     return task;
   }
@@ -262,11 +344,17 @@ export class ResearchImportService {
     if (this.closed) return;
     if (this.running.has(id)) return;
     this.running.add(id);
+    const controller = new AbortController();
+    this.controllers.set(id, controller);
+    let userAcquired = false;
+    let globalAcquired = false;
     try {
+      userAcquired = await this.userSemaphore.acquire(controller.signal);
+      if (!userAcquired || this.closed || this.wasCancelled(id)) return;
+      globalAcquired = await globalImportSemaphore.acquire(controller.signal);
+      if (!globalAcquired || this.closed || this.wasCancelled(id)) return;
       const task = this.store.claimResearchImportTask(id);
       if (!task) return;
-      const controller = new AbortController();
-      this.controllers.set(id, controller);
       const attachment = this.store.getResearchAttachment(task.attachmentId);
       const objectKey = this.store.getResearchAttachmentObjectKey(task.attachmentId);
       if (!attachment || !objectKey) throw new Error("Research import task references incomplete persisted state");
@@ -276,6 +364,7 @@ export class ResearchImportService {
         const parsed = await parseResearchDocument(attachment, bytes, this.options.documentParser ?? createDocumentParserFromEnvironment(), {
           workDirectory: this.parsingDirectory(attachment.id), signal: controller.signal, taskId: task.id,
           onProgress: (completed, total) => this.store.updateResearchImportProgress(id, "parsing", completed, total),
+          persistAsset: (asset) => this.persistSingleAsset(attachment.id, asset),
         });
         controller.signal.throwIfAborted();
         const { blocks } = parsed;
@@ -283,7 +372,7 @@ export class ResearchImportService {
         if (this.wasCancelled(id)) return;
         await this.store.updateResearchImportProgress(id, "persisting", blocks.length, blocks.length);
         if (this.wasCancelled(id)) return;
-        const resources = await this.persistAssets(attachment.id, blocks, parsed.assets ?? []);
+        const resources = await this.persistAssets(attachment.id, blocks, parsed.assets ?? [], parsed.persistedResources);
         controller.signal.throwIfAborted();
         if (this.wasCancelled(id)) return;
         const snapshot: ResearchContentSnapshotRecord = {
@@ -298,6 +387,7 @@ export class ResearchImportService {
           createdAt: new Date().toISOString(),
         };
         await this.store.completeResearchImport(id, snapshot);
+        await this.cleanupParsingArtifacts(attachment.id).catch(() => undefined);
         try {
           this.options.onSnapshotCompleted?.(snapshot);
         } catch {
@@ -307,7 +397,13 @@ export class ResearchImportService {
         if (this.wasCancelled(id)) return;
         const failedTask = this.store.getResearchImportTask(id);
         if (!failedTask) return;
-        const retryable = this.closed || !(error instanceof DeterministicDocxParseError);
+        const retryable = this.closed
+          ? true
+          : error instanceof DeterministicDocxParseError
+            ? false
+            : error instanceof DocumentParseError
+              ? error.retryable
+              : true;
         await this.store.failResearchImport(
           failedTask,
           {
@@ -317,8 +413,18 @@ export class ResearchImportService {
           },
           retryable,
         );
+        const latestFailed = this.store.getResearchImportTask(id);
+        if (latestFailed) {
+          try {
+            await this.options.onTaskTerminal?.(latestFailed);
+          } catch {
+            // 终态通知失败不覆盖原始错误。
+          }
+        }
       }
     } finally {
+      if (globalAcquired) globalImportSemaphore.release();
+      if (userAcquired) this.userSemaphore.release();
       this.cancelled.delete(id);
       this.controllers.delete(id);
       this.running.delete(id);
@@ -329,6 +435,10 @@ export class ResearchImportService {
     this.assertMutableSession(sessionId);
     const attachment = this.store.getResearchAttachment(attachmentId);
     if (!attachment || attachment.sessionId !== sessionId) throw new ResearchImportNotFoundError("Research attachment not found");
+    const readingDocument = this.store.getResearchDocumentBySession?.(sessionId);
+    if (readingDocument && readingDocument.attachmentId === attachmentId) {
+      throw new ResearchImportConflictError("文档精读主文件不可单独删除，请删除整个会话。", "attachment_busy");
+    }
     const task = this.store.getResearchImportTask(attachment.importTaskId);
     if (task && (task.status === "queued" || task.status === "running")) {
       throw new ResearchImportConflictError("Cancel the import before deleting this material", "attachment_busy");
@@ -404,14 +514,53 @@ export class ResearchImportService {
     const session = this.store.getResearchSession(sessionId);
     if (!session || isTrashed(session)) throw new ResearchImportNotFoundError("Research session not found");
   }
-  private async persistAssets(attachmentId: string, blocks: ResearchContentBlock[], assets: ParsedDocumentAsset[]): Promise<NonNullable<ResearchContentSnapshotRecord["resources"]>> {
+  private async persistSingleAsset(
+    attachmentId: string,
+    asset: ParsedDocumentAsset,
+  ): Promise<NonNullable<ResearchContentSnapshotRecord["resources"]>[number]> {
+    if (!/^[0-9a-f-]{36}$/i.test(asset.id)) throw new DocumentParseError("图片资源标识无效，文档尚未完整保存。");
+    const directory = join(this.parsingDirectory(attachmentId), "published");
+    await mkdir(directory, { recursive: true });
+    const mimeType = documentImageMime(asset.bytes);
+    const checksum = createHash("sha256").update(asset.bytes).digest("hex");
+    const path = join(directory, `${asset.id}.bin`);
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    await writeFile(temporary, asset.bytes);
+    await rename(temporary, path);
+    return { id: asset.id, mimeType, checksum, size: asset.bytes.byteLength };
+  }
+
+  private async cleanupParsingArtifacts(attachmentId: string): Promise<void> {
+    const dir = this.parsingDirectory(attachmentId);
+    const entries = await readdir(dir, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (entry.name === "published") continue;
+      await rm(join(dir, entry.name), { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  private async persistAssets(
+    attachmentId: string,
+    blocks: ResearchContentBlock[],
+    assets: ParsedDocumentAsset[],
+    persistedResources?: NonNullable<ResearchContentSnapshotRecord["resources"]>,
+  ): Promise<NonNullable<ResearchContentSnapshotRecord["resources"]>> {
     const required = new Set(blocks.flatMap(block => block.images?.map(image => image.resourceId) ?? []));
+    const persistedById = new Map((persistedResources ?? []).map(resource => [resource.id, resource]));
     const resources: NonNullable<ResearchContentSnapshotRecord["resources"]> = [];
     const dimensionsById = new Map<string, { width: number; height: number }>();
     const directory = join(this.parsingDirectory(attachmentId), "published");
     if (required.size) await mkdir(directory, { recursive: true });
     for (const id of required) {
       if (!/^[0-9a-f-]{36}$/i.test(id)) throw new DocumentParseError("图片资源标识无效，文档尚未完整保存。");
+      const alreadyPersisted = persistedById.get(id);
+      if (alreadyPersisted) {
+        resources.push(alreadyPersisted);
+        continue;
+      }
       const matches = assets.filter(asset => asset.id === id);
       if (matches.length !== 1) throw new DocumentParseError("解析结果声明的图片资源缺失或重复，文档尚未完整保存。");
       const asset = matches[0];
@@ -510,8 +659,8 @@ class DeterministicDocxParseError extends DocumentParseError {}
 
 export async function parseResearchDocument(
   attachment: ResearchAttachmentRecord, bytes: Uint8Array, parser: DocumentParser,
-  context: Pick<DocumentParseInput, "workDirectory" | "signal" | "onProgress" | "taskId">,
-): Promise<Pick<ResearchContentSnapshotRecord, "blocks" | "parser"> & { assets?: ParsedDocumentAsset[] }> {
+  context: Pick<DocumentParseInput, "workDirectory" | "signal" | "onProgress" | "taskId" | "persistAsset">,
+): Promise<Pick<ResearchContentSnapshotRecord, "blocks" | "parser"> & { assets?: ParsedDocumentAsset[]; persistedResources?: NonNullable<ResearchContentSnapshotRecord["resources"]> }> {
   if (attachment.mimeType === "text/plain") {
     return { blocks: blocksFromParsed(splitPlainText(Buffer.from(bytes).toString("utf8")), "text") };
   }
@@ -519,7 +668,7 @@ export async function parseResearchDocument(
     const artifact = artifactForParser(attachment);
     return { blocks: blocksFromParsed(parseMarkdown(Buffer.from(bytes).toString("utf8"), artifact), "markdown") };
   }
-  if (attachment.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") validateDocxArchive(bytes);
+  if (attachment.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") await validateDocxArchive(bytes);
   return parser.parse({ attachment, bytes, ...context });
 }
 
@@ -572,7 +721,7 @@ function anchorFor(
   return { kind: "text", startLine, endLine, exact };
 }
 
-function validateDocxArchive(bytes: Uint8Array): void {
+async function validateDocxArchive(bytes: Uint8Array): Promise<void> {
   const buffer = Buffer.from(bytes);
   const minimumEocdOffset = Math.max(0, buffer.length - 65_557);
   let eocdOffset = -1;
@@ -634,7 +783,7 @@ function validateDocxArchive(bytes: Uint8Array): void {
         output = compressed;
       } else {
         try {
-          output = inflateRawSync(compressed, { maxOutputLength: Math.min(DOCX_MAX_ENTRY_BYTES, remainingTotalBudget) });
+          output = await inflateRawAsync(compressed, { maxOutputLength: Math.min(DOCX_MAX_ENTRY_BYTES, remainingTotalBudget) }) as Buffer;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
             throw new DeterministicDocxParseError(

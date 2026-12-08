@@ -165,6 +165,10 @@ export interface ResearchServiceOptions {
   onTaskTerminal?: (task: ResearchTaskRecord) => void | Promise<void>;
   /** 用户明确恢复活跃后，仅接续此会话的既有弱标记任务，不等待抽取。 */
   onSessionActivated?: (sessionId: string) => void;
+  /** 会话归档、移入回收站或彻底删除后，中止该会话下仍在运行的文档后台任务。 */
+  onSessionDeactivated?: (sessionId: string) => void;
+  /** 检查会话下是否有进行中的文档精读任务（翻译/解释）。 */
+  hasBusyDocumentTask?: (sessionId: string) => boolean;
   /** Atomically coordinates attachment objects with permanent session row deletion. */
   permanentlyDelete?: (sessionId: string) => Promise<boolean>;
   /** Reading roots attach their immutable original snapshot to the first real question only. */
@@ -206,9 +210,13 @@ export class ResearchSessionService {
   async shutdown(): Promise<void> {
     this.closed = true;
     this.pendingRerun.clear();
-    await import("./drain.js").then(({ waitForIdle }) => waitForIdle(() => this.running.size > 0));
+    for (const controller of this.abortControllers.values()) {
+      controller.abort(createAbortReason("server_shutdown", "research service shutting down"));
+    }
+    await import("./drain.js").then(({ waitForIdle }) => waitForIdle(() => this.running.size > 0 || this.activeResumes > 0));
   }
   private recoveryScheduled = false;
+  private readonly notifiedTerminalKeys = new Set<string>();
   /** 任务事件推送（#38）：每次落库插入研究事件后发裸"唤醒"信号；SSE 循环仍按 sequence>cursor 重读，DB 是恰好一次来源。 */
   private readonly taskEvents = new EventEmitter();
   /** ADR-0035 暂停/停止：每个运行中任务的中止控制器；pause/stop 触发 abort 中止物理 provider 流。 */
@@ -605,6 +613,7 @@ export class ResearchSessionService {
     const updated = await this.store.updateResearchSession(sessionId, patch);
     if (!updated) throw new ResearchNotFoundError("Research session not found");
     if (session.status !== "active" && updated.status === "active") this.options.onSessionActivated?.(sessionId);
+    if (session.status === "active" && updated.status !== "active") this.options.onSessionDeactivated?.(sessionId);
     return updated;
   }
 
@@ -616,6 +625,7 @@ export class ResearchSessionService {
     if (this.hasBusyTask(sessionId)) {
       throw new ResearchConflictError("Stop the running chat before moving it to trash", "session_busy");
     }
+    this.options.onSessionDeactivated?.(sessionId);
     await this.store.trashResearchSession(sessionId, new Date().toISOString());
     return this.store.getResearchSession(sessionId)!;
   }
@@ -641,6 +651,7 @@ export class ResearchSessionService {
     if (!isTrashed(session)) {
       throw new ResearchConflictError("Only a session in trash can be permanently deleted", "session_not_trashed");
     }
+    this.options.onSessionDeactivated?.(sessionId);
     const deleted = this.options.permanentlyDelete
       ? await this.options.permanentlyDelete(sessionId)
       : await this.store.deleteResearchSession(sessionId);
@@ -658,7 +669,8 @@ export class ResearchSessionService {
   private hasBusyTask(sessionId: string): boolean {
     return this.store.listResearchTasks(sessionId).some((task) =>
       task.status === "queued" || task.status === "streaming" || task.status === "running",
-    ) || this.store.listResearchImportTasks(sessionId).some((task) => task.status === "queued" || task.status === "running");
+    ) || this.store.listResearchImportTasks(sessionId).some((task) => task.status === "queued" || task.status === "running")
+      || (this.options.hasBusyDocumentTask?.(sessionId) ?? false);
   }
 
   async submitMessage(sessionId: string, content: string, idempotencyKey: string, options: ResearchTurnOptions = {}): Promise<ResearchTurnAccepted> {
@@ -789,6 +801,18 @@ export class ResearchSessionService {
   private requireStoredTask(id: string): ResearchTaskRecord {
     const task = this.store.getResearchTask(id);
     if (!task) throw new ResearchNotFoundError("Research task not found");
+    const session = this.store.getResearchSession(task.sessionId);
+    if (!session || isTrashed(session)) throw new ResearchNotFoundError("Research task not found");
+    return task;
+  }
+
+  private requireMutableTask(id: string): ResearchTaskRecord {
+    const task = this.store.getResearchTask(id);
+    if (!task) throw new ResearchNotFoundError("Research task not found");
+    const session = this.store.getResearchSession(task.sessionId);
+    if (!session) throw new ResearchNotFoundError("Research task not found");
+    if (isTrashed(session)) throw new ResearchConflictError("Research session is in trash", "session_in_trash");
+    if (session.status !== "active") throw new ResearchConflictError("Research session is archived", "session_archived");
     return task;
   }
 
@@ -903,6 +927,8 @@ export class ResearchSessionService {
   getTaskSnapshot(id: string): Extract<ResearchTaskEvent, { type: "snapshot" }> {
     const snapshot = this.store.getResearchTaskSnapshot(id);
     if (!snapshot) throw new ResearchNotFoundError("Research task not found");
+    const session = this.store.getResearchSession(snapshot.task.sessionId);
+    if (!session || isTrashed(session)) throw new ResearchNotFoundError("Research task not found");
     return {
       type: "snapshot",
       snapshotSeq: snapshot.snapshotSeq,
@@ -922,7 +948,7 @@ export class ResearchSessionService {
   }
 
   async retryTask(id: string): Promise<ResearchTaskRecord> {
-    const current = this.requireStoredTask(id);
+    const current = this.requireMutableTask(id);
     const explanation = this.store.getResearchMessage(current.outputMessageId)?.termPreviewId;
     if (explanation && this.options.retryExplanation && this.store.getResearchTermPreview(explanation)) {
       await this.options.retryExplanation(explanation);
@@ -948,7 +974,7 @@ export class ResearchSessionService {
 
   /** 暂停当前物理流并保留可恢复断点。 */
   async pauseTask(id: string): Promise<ResearchTaskRecord> {
-    const current = this.requireStoredTask(id);
+    const current = this.requireMutableTask(id);
     if (this.store.getResearchMessage(current.outputMessageId)?.termPreviewId) throw new ResearchValidationError("解释生成可停止后重试");
     if (current.status !== "queued" && current.status !== "streaming" && current.status !== "running") {
       throw new ResearchValidationError("Research task is not pausable");
@@ -965,7 +991,7 @@ export class ResearchSessionService {
 
   /** 继续：保持冻结输入，清除不完整正文并开始新的物理生成尝试。 */
   async resumeTask(id: string): Promise<ResearchTaskRecord> {
-    const current = this.requireStoredTask(id);
+    const current = this.requireMutableTask(id);
     assertResearchTaskAvailable(current);
     if (current.status !== "paused") throw new ResearchValidationError("Research task is not paused");
     const refreshedIntent = current.executionIntent
@@ -981,7 +1007,7 @@ export class ResearchSessionService {
 
   /** 停止当前物理流并写入终态事件。 */
   async stopTask(id: string, expectedAttempt?: number, abortReason: PhysicalAbortReasonCode = "user_cancel"): Promise<ResearchTaskRecord> {
-    const current = this.requireStoredTask(id);
+    const current = this.requireMutableTask(id);
     const attempt = expectedAttempt ?? current.generationAttempt ?? 1;
     assertGenerationAttempt(current, attempt);
     const explanation = this.store.getResearchMessage(current.outputMessageId)?.termPreviewId;
@@ -1002,7 +1028,6 @@ export class ResearchSessionService {
     }
     assertGenerationAttempt(this.requireStoredTask(id), attempt);
     this.requestedInterrupts.set(id, "stopped");
-    this.abortControllers.get(id)?.abort(createAbortReason(abortReason, "task stopped"));
     try {
       const active = current.executionIntent?.taskMode === "chat" ? currentView.activityEvents?.at(-1) : undefined;
       if (active?.status === "started") {
@@ -1012,6 +1037,8 @@ export class ResearchSessionService {
         await this.store.appendDirectChatActivity(id, { ...active, status: "stopped", elapsedMs, reasonCode: "stopped" });
       }
       await this.store.stopResearchTask(id, attempt);
+      this.abortControllers.get(id)?.abort(createAbortReason(abortReason, "task stopped"));
+      await this.notifyTaskTerminal(id);
       return this.getTask(id);
     } finally {
       if (this.requestedInterrupts.get(id) === "stopped") this.requestedInterrupts.delete(id);
@@ -1020,7 +1047,7 @@ export class ResearchSessionService {
 
   /** 重新生成：替换当前正文，任务 queued 重跑。 */
   async regenerateTask(id: string): Promise<ResearchTaskRecord> {
-    const current = this.requireStoredTask(id);
+    const current = this.requireMutableTask(id);
     assertResearchTaskAvailable(current);
     if (current.status !== "completed" && current.status !== "stopped") {
       throw new ResearchValidationError("Research task is not regenerable");
@@ -1164,6 +1191,13 @@ export class ResearchSessionService {
   private async notifyTaskTerminal(id: string): Promise<void> {
     const task = this.store.getResearchTask(id);
     if (!task || (task.status !== "completed" && task.status !== "failed" && task.status !== "stopped")) return;
+    const dedupKey = `${task.id}:${task.generationAttempt ?? 1}:${task.status}`;
+    if (this.notifiedTerminalKeys.has(dedupKey)) return;
+    this.notifiedTerminalKeys.add(dedupKey);
+    if (this.notifiedTerminalKeys.size > 2_000) {
+      const oldest = this.notifiedTerminalKeys.values().next().value;
+      if (oldest !== undefined) this.notifiedTerminalKeys.delete(oldest);
+    }
     try {
       await this.options.onTaskTerminal?.(task);
     } catch {
@@ -1291,7 +1325,7 @@ export class ResearchValidationError extends Error {
 export class ResearchConflictError extends Error {
   constructor(
     message: string,
-    readonly code: "session_in_trash" | "session_archived" | "session_busy" | "session_not_trashed" | "node_busy" | "node_deletion_changed" | "node_deletion_busy" | "idempotency_key_conflict" | "generation_attempt_changed" | "answer_source_not_completed" | "selection_source_changed" | "citation_source_changed" | "already_grown" | "expansion_not_ready" | "expansion_in_progress" = "session_in_trash",
+    readonly code: "session_in_trash" | "session_archived" | "session_busy" | "session_not_trashed" | "node_busy" | "node_deletion_changed" | "node_deletion_busy" | "idempotency_key_conflict" | "generation_attempt_changed" | "task_state_conflict" | "answer_source_not_completed" | "selection_source_changed" | "citation_source_changed" | "already_grown" | "expansion_not_ready" | "expansion_in_progress" = "session_in_trash",
   ) {
     super(message);
   }

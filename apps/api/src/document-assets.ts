@@ -202,7 +202,8 @@ export async function normalizeMineruDocument(
   mimeType: ResearchImportMimeType,
   read: (reference: string) => Promise<Uint8Array>,
   pdfPages?: ResearchPdfPageSelection,
-): Promise<Pick<DocumentParseResult, "blocks" | "assets">> {
+  options?: { persistAsset?: import("./document-parser.js").DocumentParseInput["persistAsset"] },
+): Promise<Pick<DocumentParseResult, "blocks" | "assets" | "persistedResources">> {
   const references = new Map<string, string>();
   const blocks = normalizeMineruResult(raw, mimeType, reference => {
     const safe = safeAssetReference(reference);
@@ -211,21 +212,30 @@ export async function normalizeMineruDocument(
     return id;
   }, pdfPages);
   const assets: ParsedDocumentAsset[] = [];
+  const persistedResources: NonNullable<DocumentParseResult["persistedResources"]> = [];
   const dimensionsById = new Map<string, { width: number; height: number }>();
   for (const [reference, id] of references) {
     let bytes: Uint8Array;
-    try { bytes = await read(reference); } catch { throw new DocumentParseError("解析结果声明的图片资源缺失，文档尚未完整保存，请重试或重新导入。"); }
+    try { bytes = await read(reference); } catch (error) {
+      if (error instanceof DocumentParseError) throw error;
+      throw new DocumentParseError("解析结果声明的图片资源缺失，文档尚未完整保存，请重试或重新导入。");
+    }
     const mime = documentImageMime(bytes);
     const dimensions = documentImageDimensions(bytes);
     if (dimensions) dimensionsById.set(id, dimensions);
-    assets.push({
+    const asset: ParsedDocumentAsset = {
       id,
       bytes,
       mimeType: mime,
       checksum: createHash("sha256").update(bytes).digest("hex"),
       ...(dimensions ?? {}),
-    });
+    };
+    if (options?.persistAsset) {
+      persistedResources.push(await options.persistAsset(asset));
+    } else {
+      assets.push(asset);
+    }
   }
   backfillBlockImageDimensions(blocks, dimensionsById);
-  return { blocks, assets };
+  return options?.persistAsset ? { blocks, assets: [], persistedResources } : { blocks, assets };
 }

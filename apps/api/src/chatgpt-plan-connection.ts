@@ -21,6 +21,7 @@ import {
 export class ChatGptPlanConnectionError extends Error {}
 
 const REFRESH_BUFFER_MS = 60_000;
+const MANUAL_AUTHORIZATION_TTL_MS = 10 * 60_000;
 
 /** One local subscription registration. No credential-returning HTTP surface. */
 export class ChatGptPlanConnection {
@@ -32,6 +33,7 @@ export class ChatGptPlanConnection {
   private session?: ChatGptPlanAuthorizationSession;
   private authorizationAttempt = 0;
   private authorizationSession?: string;
+  private authorizationExpiresAt = 0;
   private writes: Promise<unknown> = Promise.resolve();
   private initialized?: Promise<void>;
   private revision = 0;
@@ -91,9 +93,16 @@ export class ChatGptPlanConnection {
 
   async start(sessionId?: string): Promise<ChatGptPlanAuthorizationView> {
     await this.initialize();
-    if (this.state === "connecting") throw new ChatGptPlanConnectionError("正在等待 ChatGPT 授权，请先完成或取消。");
+    if (this.state === "connecting") {
+      if (this.authorizationExpiresAt > 0 && Date.now() >= this.authorizationExpiresAt) {
+        await this.cancel();
+      } else {
+        throw new ChatGptPlanConnectionError("正在等待 ChatGPT 授权，请先完成或取消。");
+      }
+    }
     const attempt = ++this.authorizationAttempt;
     this.authorizationSession = sessionId;
+    this.authorizationExpiresAt = Date.now() + MANUAL_AUTHORIZATION_TTL_MS;
     this.state = "connecting";
     this.message = "请在 ChatGPT 页面完成授权，然后返回 Clew。";
     try {
@@ -113,21 +122,25 @@ export class ChatGptPlanConnection {
           if (attempt !== this.authorizationAttempt) return;
           await this.install(credentials, attempt);
           this.session = undefined;
+          this.authorizationExpiresAt = 0;
         }),
         () => {
           if (attempt !== this.authorizationAttempt) return;
           this.session = undefined;
+          this.authorizationExpiresAt = 0;
           this.state = "failed";
           this.message = "ChatGPT 授权未完成或已被拒绝，请重新连接。";
         },
       ).catch(() => {
         if (attempt !== this.authorizationAttempt) return;
+        this.authorizationExpiresAt = 0;
         this.state = "failed";
         this.message = "无法保存 ChatGPT 本地连接，请重新连接。";
       });
       return { authorizationUrl: session.authorizationUrl, connection: await this.view() };
     } catch (cause) {
       if (attempt === this.authorizationAttempt) {
+        this.authorizationExpiresAt = 0;
         this.state = "failed";
         this.message = "无法打开 ChatGPT 授权，请检查网络后重试。";
       }
@@ -136,6 +149,10 @@ export class ChatGptPlanConnection {
   }
   async complete(callbackUrl: string, sessionId: string): Promise<ChatGptPlanConnectionView> {
     if (!this.session || this.authorizationSession !== sessionId) throw new ChatGptPlanConnectionError("授权事务不属于当前会话。");
+    if (this.authorizationExpiresAt > 0 && Date.now() >= this.authorizationExpiresAt) {
+      await this.cancel();
+      throw new ChatGptPlanConnectionError("本次 ChatGPT 授权已过期，请重新开始连接。");
+    }
     try { await this.session.complete(callbackUrl); await this.writes; return this.view(); }
     catch { throw new ChatGptPlanConnectionError("回调未完成，请检查地址、授权状态后重试。"); }
   }
@@ -150,6 +167,7 @@ export class ChatGptPlanConnection {
     ++this.authorizationAttempt;
     const session = this.session;
     this.session = undefined;
+    this.authorizationExpiresAt = 0;
     await session?.cancel();
     this.state = this.tokenRejected ? "reauthorization_required" : this.credentials ? "connected" : "cancelled";
     this.message = "已取消本次授权。";
@@ -273,6 +291,7 @@ export class ChatGptPlanConnection {
   }
 
   async models(): Promise<ChatGptPlanModelView[]> {
+    await this.initialize();
     const generation = this.revision;
     const accessToken = await this.accessToken(generation);
     try {
@@ -280,7 +299,21 @@ export class ChatGptPlanConnection {
       if (generation !== this.revision) throw new Error("connection_changed");
       return models;
     } catch (error) {
-      if (error instanceof ChatGptPlanHttpError && error.status === 401) this.authenticationFailed();
+      if (generation === this.revision && error instanceof ChatGptPlanHttpError && error.status === 401) {
+        const refreshedToken = await this.forceRefreshIfAccessToken(generation, accessToken);
+        try {
+          const models = await listChatGptPlanModels(refreshedToken, { fetchImpl: this.fetchImpl });
+          if (generation !== this.revision) throw new Error("connection_changed");
+          return models;
+        } catch (retryError) {
+          if (generation === this.revision && retryError instanceof ChatGptPlanHttpError && retryError.status === 401) {
+            this.authenticationFailed();
+          }
+          throw new ChatGptPlanConnectionError(this.state === "reauthorization_required"
+            ? "ChatGPT 授权已失效，请重新连接。"
+            : "无法获取 ChatGPT 账号的可用模型，请稍后重试。");
+        }
+      }
       throw new ChatGptPlanConnectionError(this.state === "reauthorization_required"
         ? "ChatGPT 授权已失效，请重新连接。"
         : "无法获取 ChatGPT 账号的可用模型，请稍后重试。");

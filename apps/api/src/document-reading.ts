@@ -6,7 +6,9 @@ import {
   TERM_MARKER_EXTRACTION_PROMPT_VERSION,
   normalizeComposerPreferences,
   researchBodyVersionId,
+  researchContentIsMarkdown,
   resolveExplanationMode,
+  resolveResearchStableLocation,
   type ComposerPreferences,
   type ExplanationMode,
   type ModelSelection,
@@ -25,16 +27,23 @@ import {
   type ResearchDocumentTranslationTaskRecord,
   type ResearchDocumentView,
   type ResearchExecutionIntent,
+  type ResearchImportTaskRecord,
   type ResearchMessageRecord,
   type ResearchNodeRecord,
   type ResearchPdfPageSelection,
   type ResearchSelectionRecord,
+  type ResearchStableLocation,
   type ResearchTaskRecord,
   type TermCategory,
   type TermMarker,
   type WeakMarkerPreferences,
   snapshotSelectionSource,
 } from "@clew/capture-contracts";
+import {
+  markdownStableVisibleText,
+  projectMarkdownDocument,
+  projectMarkdownSourceRange,
+} from "@clew/markdown-projection";
 import type { ClewStore } from "./store.js";
 import type { ResearchImportService } from "./research-import.js";
 import { ResearchConflictError, ResearchNotFoundError, ResearchSessionService, ResearchValidationError, isTrashed } from "./research.js";
@@ -43,7 +52,7 @@ import { classifyTermMarkerFailure, locateNamedEntities } from "./term-marker-ex
 import { selectionExplanationQuestion } from "./direct-chat.js";
 import { resolveDocumentSelectionLocalContext } from "./node-context-chat.js";
 import type { DirectChatInputMessage } from "./direct-chat-prompt.js";
-import { AnswerExecutionError, isBackgroundQuotaSkippedError, isLocalPolicyError, subscriptionAnswerFailure } from "./answer-errors.js";
+import { AnswerExecutionError, extractLocalPolicyErrorCode, isBackgroundQuotaSkippedError, subscriptionAnswerFailure } from "./answer-errors.js";
 import { TERM_PREVIEW_PROMPT_VERSION } from "./term-preview.js";
 
 export const DOCUMENT_TRANSLATION_PROMPT_VERSION = "document-translation-zh-v3";
@@ -91,6 +100,7 @@ const DEFAULT_EXPLANATION_EVENTS_TTL_MS = 60_000;
 
 export class DocumentReadingService {
   private readonly running = new Map<string, Promise<void>>();
+  private readonly pendingExplanationRerun = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly explanationEvents = new Map<string, { seq: number; events: ResearchDocumentExplanationEvent[] }>();
   private readonly explanationCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -105,11 +115,47 @@ export class DocumentReadingService {
   ) {}
 
   isIdle(): boolean {
-    return this.running.size === 0 && this.activeResumes === 0;
+    return this.running.size === 0 && this.pendingExplanationRerun.size === 0 && this.activeResumes === 0;
+  }
+
+  hasBusyTask(sessionId: string): boolean {
+    const document = this.store.getResearchDocumentBySession(sessionId);
+    if (!document) return false;
+    const latestTranslation = this.store.getLatestResearchDocumentTranslationTask(document.id);
+    if (latestTranslation && (latestTranslation.status === "queued" || latestTranslation.status === "running")) {
+      return true;
+    }
+    if (document.currentSnapshotId) {
+      const explanations = this.store.listResearchDocumentExplanations(document.id, document.currentSnapshotId);
+      if (explanations.some((item) =>
+        item.status === "queued" || item.status === "running"
+        || item.expanding?.status === "queued" || item.expanding?.status === "running"
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  abortSessionTasks(sessionId: string): void {
+    const document = this.store.getResearchDocumentBySession(sessionId);
+    if (!document) return;
+    const latestTranslation = this.store.getLatestResearchDocumentTranslationTask(document.id);
+    if (latestTranslation) {
+      this.controllers.get(latestTranslation.id)?.abort(createAbortReason("user_cancel", "session deactivated"));
+    }
+    if (document.currentSnapshotId) {
+      const explanations = this.store.listResearchDocumentExplanations(document.id, document.currentSnapshotId);
+      for (const explanation of explanations) {
+        this.pendingExplanationRerun.delete(explanation.id);
+        this.controllers.get(explanation.id)?.abort(createAbortReason("user_cancel", "session deactivated"));
+      }
+    }
   }
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    this.pendingExplanationRerun.clear();
     for (const timer of this.explanationCleanupTimers.values()) clearTimeout(timer);
     this.explanationCleanupTimers.clear();
     for (const controller of this.controllers.values()) controller.abort(createAbortReason("server_shutdown", "service shutdown"));
@@ -202,18 +248,35 @@ export class DocumentReadingService {
     if (latestAttachment?.contentSnapshotId) {
       const completed = this.store.getResearchContentSnapshot(latestAttachment.contentSnapshotId);
       if (completed) await this.handleImportCompleted(completed);
+    } else {
+      const latestTask = this.store.getResearchImportTask(accepted.task.id);
+      if (latestTask && (latestTask.status === "failed" || latestTask.status === "cancelled")) {
+        await this.handleImportTerminal(latestTask);
+      }
     }
     return this.getView(document.id);
   }
 
   getView(id: string): ResearchDocumentView {
-    const document = this.store.getResearchDocument(id) ?? this.store.getResearchDocumentBySession(id);
-    if (!document) throw new ResearchNotFoundError("Document reading session not found");
-    const session = this.store.getResearchSession(document.sessionId);
+    const rawDocument = this.store.getResearchDocument(id) ?? this.store.getResearchDocumentBySession(id);
+    if (!rawDocument) throw new ResearchNotFoundError("Document reading session not found");
+    const session = this.store.getResearchSession(rawDocument.sessionId);
     if (!session || isTrashed(session)) throw new ResearchNotFoundError("Document reading session not found");
-    const currentContent = document.currentSnapshotId ? this.store.getResearchContentSnapshot(document.currentSnapshotId) : undefined;
-    const originalContent = document.originalSnapshotId ? this.store.getResearchContentSnapshot(document.originalSnapshotId) : undefined;
-    const importTask = this.store.getResearchImportTask(document.importTaskId);
+    const currentContent = rawDocument.currentSnapshotId ? this.store.getResearchContentSnapshot(rawDocument.currentSnapshotId) : undefined;
+    const originalContent = rawDocument.originalSnapshotId ? this.store.getResearchContentSnapshot(rawDocument.originalSnapshotId) : undefined;
+    const importTask = this.store.getResearchImportTask(rawDocument.importTaskId);
+    const document: ResearchDocumentRecord =
+      rawDocument.status === "importing" && !rawDocument.originalSnapshotId
+      && importTask && (importTask.status === "failed" || importTask.status === "cancelled")
+        ? {
+            ...rawDocument,
+            status: "failed",
+            error: rawDocument.error ?? {
+              code: importTask.error?.code ?? (importTask.status === "cancelled" ? "import_cancelled" : "import_failed"),
+              message: importTask.error?.message ?? (importTask.status === "cancelled" ? "文档导入已取消。" : "文档解析失败，请重试或重新上传。"),
+            },
+          }
+        : rawDocument;
     const translationTask = this.store.getLatestResearchDocumentTranslationTask(document.id);
     const markerTask = document.currentSnapshotId ? this.store.getResearchDocumentMarkerTask(document.id, document.currentSnapshotId) : undefined;
     const explanations = document.currentSnapshotId ? this.store.listResearchDocumentExplanations(document.id, document.currentSnapshotId) : [];
@@ -240,6 +303,34 @@ export class DocumentReadingService {
     } else {
       await this.enqueueMarkers(original.id, snapshot.id);
     }
+  }
+
+  async handleImportTerminal(task: ResearchImportTaskRecord): Promise<void> {
+    if (task.status !== "failed" && task.status !== "cancelled") return;
+    const document = this.store.getResearchDocumentBySession(task.sessionId);
+    if (!document || document.importTaskId !== task.id || document.originalSnapshotId) return;
+    const now = new Date().toISOString();
+    await this.store.saveResearchDocument({
+      ...document,
+      status: "failed",
+      error: {
+        code: task.error?.code ?? (task.status === "cancelled" ? "import_cancelled" : "import_failed"),
+        message: task.error?.message ?? (task.status === "cancelled" ? "文档导入已取消。" : "文档解析失败，请重试或重新上传。"),
+      },
+      updatedAt: now,
+    });
+  }
+
+  async handleImportRetried(task: ResearchImportTaskRecord): Promise<void> {
+    const document = this.store.getResearchDocumentBySession(task.sessionId);
+    if (!document || document.importTaskId !== task.id || document.originalSnapshotId) return;
+    if (document.status !== "failed") return;
+    await this.store.saveResearchDocument({
+      ...document,
+      status: "importing",
+      error: undefined,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   async startTranslation(documentId: string, options: { frozenModel?: DocumentTranslationModel; thinking?: ThinkingExecution; idempotencyKey?: string; retranslate?: boolean; continueFromTaskId?: string } = {}): Promise<ResearchDocumentTranslationTaskRecord> {
@@ -522,7 +613,7 @@ export class DocumentReadingService {
       throw new ResearchConflictError("解释尚未完成，暂不支持深度展开。", "expansion_not_ready");
     }
     if ((current.mode ?? "compact") === "detailed") return current;
-    const recovered = current.expansionError?.code === "quota_exhausted"
+    const recovered = (current.expansionError?.code === "quota_exhausted" || current.completionMetadata?.quotaStopped === true)
       ? await this.research.resolveQuotaRecoveryPreferences(document.rootNodeId)
       : undefined;
     const savedRootPreferences = normalizeComposerPreferences(
@@ -1051,8 +1142,18 @@ export class DocumentReadingService {
   }
 
   private scheduleExplanation(id: string): void {
-    if (this.closed || this.running.has(id)) return;
-    const run = this.processExplanation(id).finally(() => this.running.delete(id));
+    if (this.closed) return;
+    if (this.running.has(id)) {
+      this.pendingExplanationRerun.add(id);
+      return;
+    }
+    this.pendingExplanationRerun.delete(id);
+    const run = this.processExplanation(id).finally(() => {
+      this.running.delete(id);
+      if (!this.closed && this.pendingExplanationRerun.delete(id)) {
+        this.scheduleExplanation(id);
+      }
+    });
     this.running.set(id, run);
   }
 
@@ -1389,13 +1490,48 @@ function markerFromSelection(selection: ResearchSelectionRecord, snapshot: Resea
   if (anchor.kind !== "snapshot") throw new ResearchValidationError("Document explanation requires a snapshot selection");
   const selected = snapshotSelectionSource(snapshot.blocks, anchor);
   const block = selected?.blocks[0]?.block;
-  if (!selected || !block || selected.source.slice(anchor.startOffset, anchor.endOffset) !== selection.text) {
+  if (!selected || !block) {
     throw new ResearchConflictError("Selection no longer matches the saved document body", "selection_source_changed");
   }
-  return { text: selection.text, category: "concept", blockOrdinal: block.ordinal,
-    startOffset: anchor.startOffset, endOffset: anchor.endOffset,
-    location: { contentId: block.id, bodyVersionId: snapshot.id,
-      sourceRange: { startOffset: anchor.startOffset, endOffset: anchor.endOffset }, exact: selection.text } };
+  let startOffset = anchor.startOffset;
+  let endOffset = anchor.endOffset;
+  let location: ResearchStableLocation | undefined;
+  if (anchor.location) {
+    const projection = researchContentIsMarkdown(block) ? projectMarkdownDocument(selected.source) : undefined;
+    const resolved = resolveResearchStableLocation(anchor.location, {
+      contentId: block.id,
+      bodyVersionId: snapshot.id,
+      source: selected.source,
+      ...(projection ? {
+        visibleText: markdownStableVisibleText(projection),
+        projectSourceRange: (range) => {
+          const projected = projectMarkdownSourceRange(projection, { start: range.startOffset, end: range.endOffset });
+          return projected ? { startOffset: projected.visibleRange.start, endOffset: projected.visibleRange.end } : undefined;
+        },
+      } : {}),
+    });
+    if (resolved.kind === "degraded" || anchor.location.exact !== selection.text) {
+      throw new ResearchConflictError("Selection no longer matches the saved document body", "selection_source_changed");
+    }
+    startOffset = anchor.location.sourceRange.startOffset;
+    endOffset = anchor.location.sourceRange.endOffset;
+    location = anchor.location;
+  } else if (selected.source.slice(anchor.startOffset, anchor.endOffset) !== selection.text) {
+    throw new ResearchConflictError("Selection no longer matches the saved document body", "selection_source_changed");
+  }
+  return {
+    text: selection.text,
+    category: "concept",
+    blockOrdinal: block.ordinal,
+    startOffset,
+    endOffset,
+    location: location ?? {
+      contentId: block.id,
+      bodyVersionId: snapshot.id,
+      sourceRange: { startOffset, endOffset },
+      exact: selection.text,
+    },
+  };
 }
 
 function translationValidationMessage(issues: DocumentTranslationIssue[]): string {
@@ -1415,7 +1551,7 @@ function translationFailure(error: unknown, closed: boolean): { code: NonNullabl
   if (code === "source_unavailable") return { code, message: "文档图片资源缺失或损坏，已保留翻译进度，请检查资源或重新导入。", retryable: false };
   if (code === "model_route_unavailable") return { code, message: "本任务使用的翻译模型连接已变更或不可用。请恢复原连接，或选择模型后发起整篇重译。", retryable: true };
   const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : undefined;
-  if (isLocalPolicyError(error)) {
+  if (extractLocalPolicyErrorCode(error) !== undefined) {
     return {
       code: "quota_exhausted",
       message: error instanceof Error && error.message.trim()

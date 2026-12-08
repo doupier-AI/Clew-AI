@@ -184,15 +184,17 @@ export class NodeNamingService {
       } catch {
         // Auxiliary naming failure must never block or fail the main chat flow.
       }
-      const existingCustomName = isCustomNodeDisplayName(node.displayName) ? node.displayName!.trim() : undefined;
-      const finalTitle = generatedTitle
-        ?? existingCustomName
+      const latestNode = this.store.getResearchNode(nodeId);
+      if (!latestNode) return undefined;
+      const existingCustomName = isCustomNodeDisplayName(latestNode.displayName) ? latestNode.displayName!.trim() : undefined;
+      const finalTitle = existingCustomName
+        ?? generatedTitle
         ?? trimmedQuestion.replace(/\s+/g, " ").slice(0, NODE_DISPLAY_NAME_MAX_CHARACTERS);
       await this.store.saveSetting?.(settingKey, finalTitle);
-      if (finalTitle && finalTitle !== node.displayName) {
+      if (finalTitle && finalTitle !== latestNode.displayName) {
         return this.store.updateResearchNodeDisplayName(nodeId, finalTitle);
       }
-      return node;
+      return latestNode;
     } finally {
       this.running.delete(nodeId);
     }

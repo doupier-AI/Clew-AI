@@ -1660,7 +1660,7 @@ test("direct chat flushes coalesced body and reasoning buffers synchronously bef
   }) as typeof store.appendResearchTaskDelta;
   const origDemote = store.demoteBodyToCommentary.bind(store);
   store.demoteBodyToCommentary = (async (taskId, step) => {
-    opLog.push(`demote:${step.text}`);
+    opLog.push(`demote:${step?.text ?? ""}`);
     return origDemote(taskId, step);
   }) as typeof store.demoteBodyToCommentary;
   const origSaveWeb = store.saveWebSearchResult.bind(store);
@@ -1867,4 +1867,48 @@ test("visualization toggle freezes per task, preserves snapshot across pause/res
   assert.equal(legacyRetried.executionIntent?.visualization, undefined);
   await service.processTask(legacyRetried.id);
   assert.equal(observedSystemPrompts.at(-1), directChatSystemPrompt({ visualizationEnabled: false }));
+});
+
+test("Pre-release direct-chat regressions: node_busy blocks concurrent turns on same node, and required web search fails fatally on tools_unsupported", async (t) => {
+  const store = new MemoryStore();
+  await store.init();
+  t.after(() => store.close());
+
+  const provider: ResearchGenerationProvider = {
+    provider: "custom",
+    model: "no-tools-model",
+    supportsNativeWebSearch: true,
+    async resolveTaskRoute() {
+      return {
+        provider: "custom",
+        model: "no-tools-model",
+        thinkingEnabled: false,
+        nativeWebSearchSupported: true,
+        webSearchRoute: "provider_native",
+      };
+    },
+    async *generate() {
+      throw new Error("unused");
+    },
+    async *streamDirectChat() {
+      const err = new Error("upstream does not support tools") as Error & { code?: string; status?: number };
+      err.code = "tools_unsupported";
+      err.status = 400;
+      throw err;
+    },
+  };
+  const service = new ResearchSessionService(store, { provider, autoRunTasks: false });
+  const session = await service.createSession("回归测试", randomUUID());
+
+  // 1) Submitting a second turn while the first is still queued MUST fail with 409 node_busy.
+  const first = await service.submitMessageToNode(session.id, "第一轮", randomUUID(), { webSearchMode: "required" });
+  await assert.rejects(
+    () => service.submitMessageToNode(session.id, "并发第二轮", randomUUID(), { webSearchMode: "off" }),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === "node_busy",
+  );
+
+  // 2) Required web search hitting tools_unsupported MUST fail honestly (never silently degrade offline).
+  await service.processTask(first.task.id);
+  const failed = store.getResearchTask(first.task.id);
+  assert.equal(failed?.status, "failed");
 });

@@ -421,6 +421,7 @@ test("website mode deduplicates physical requests against model_calls and projec
   db.prepare('INSERT INTO "user" VALUES (?,?)').run(userId, "");
   accounts.ensure({ id: userId, email: "", emailVerified: false });
   billing.ensureWallet(userId);
+  billing.grantInitialTrial(userId);
 
   const store = new SqliteStore(join(root, "user.sqlite"));
   await store.init();
@@ -541,6 +542,7 @@ test("receiptsForNode returns primary, marker, preview, memory, and website task
   accountsDb.prepare('INSERT INTO "user" VALUES (?,?)').run(userId, "");
   accounts.ensure({ id: userId, email: "", emailVerified: false });
   billing.ensureWallet(userId);
+  billing.grantInitialTrial(userId);
 
   const store = new SqliteStore(join(root, "user.sqlite"));
   await store.init();

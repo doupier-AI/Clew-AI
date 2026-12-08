@@ -653,7 +653,7 @@ export class NodeGrowthService {
    */
   getNodeTree(sessionId: string): ResearchSessionNodeTreeItem[] {
     const session = this.store.getResearchSession(sessionId);
-    if (!session) throw new DeepResearchNotFoundError("Research session not found");
+    if (!session || session.trashedAt) throw new DeepResearchNotFoundError("Research session not found");
     return this.store.listResearchNodes(sessionId).map((node) => {
       if (!node.parentNodeId) return { node, label: node.displayName?.trim() || session.title };
       const selection = node.originSelectionId ? this.store.getResearchSelection(node.originSelectionId) : undefined;
@@ -676,7 +676,7 @@ export class NodeGrowthService {
    */
   getGraphProjection(sessionId: string, focusNodeId?: string, maxDepth?: number): ResearchGraphProjection {
     const session = this.store.getResearchSession(sessionId);
-    if (!session) throw new DeepResearchNotFoundError("Research session not found");
+    if (!session || session.trashedAt) throw new DeepResearchNotFoundError("Research session not found");
     const nodes = this.store.listResearchNodes(sessionId);
     const nodeIds = new Set(nodes.map((node) => node.id));
     const allEdges = this.store.listAllResearchEdges();

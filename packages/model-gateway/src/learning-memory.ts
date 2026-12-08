@@ -10,8 +10,14 @@ export const LEARNING_MEMORY_PROMPT = `你负责从自然学习对话中识别�
 正文可用 Markdown，可按需要包含定义、条件、步骤、关系、公式或例子，但不强制模板。公式使用行内 $...$ 或独立行 $$...$$，不要用反斜杠括号作为公式定界符。不补充会暗示用户已理解新知识的延伸内容。
 只输出 JSON 对象 {"units":[{"title":"简短知识标题","summary":"完整知识正文"}]}，无其他字段、推理、解释或代码围栏。证据不足输出 {"units":[]}。`;
 
+function stripJsonCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(trimmed);
+  return fenced ? fenced[1]!.trim() : trimmed;
+}
+
 export function parseLearningKnowledge(text: string): Array<{ title: string; summary: string }> {
-  const value: unknown = JSON.parse(text);
+  const value: unknown = JSON.parse(stripJsonCodeFence(text));
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).join() !== "units") throw new Error("invalid_output");
   const units = (value as { units: unknown }).units;
   if (!Array.isArray(units)) throw new Error("invalid_output");
@@ -32,7 +38,7 @@ export const LEARNING_MEMORY_SELECTION_PROMPT = `选择能帮助解释当前新�
 只输出 JSON 对象 {"ids":["知识ID"]}，无其他字段或解释。`;
 
 export function parseLearningSelection(text: string, ids: ReadonlySet<string>): string[] {
-  const value = JSON.parse(text) as { ids?: unknown };
+  const value = JSON.parse(stripJsonCodeFence(text)) as { ids?: unknown };
   if (!value || Object.keys(value).join() !== "ids" || !Array.isArray(value.ids)
     || value.ids.some(id => typeof id !== "string" || !ids.has(id))) throw new Error("invalid_output");
   return [...new Set(value.ids as string[])];

@@ -330,14 +330,18 @@ test("filters trivial noise before queueing recognition while keeping explicit u
 
   const h = await harness(t);
   const beforeCount = h.store.memory.tasks().length;
-  await h.submit("好的");
-  await h.submit("...");
+  const t1 = await h.submit("好的");
+  await h.service.research.processTask(t1.task.id);
+  const t2 = await h.submit("...");
+  await h.service.research.processTask(t2.task.id);
   assert.equal(h.store.memory.tasks().length, beforeCount);
 
-  await h.submit("明白了");
+  const t3 = await h.submit("明白了");
   assert.equal(h.store.memory.tasks().length, beforeCount + 1);
-  await h.submit("got it");
+  await h.service.research.processTask(t3.task.id);
+  const t4 = await h.submit("got it");
   assert.equal(h.store.memory.tasks().length, beforeCount + 2);
+  await h.service.research.processTask(t4.task.id);
 });
 
 test("single-character CJK domain concepts are indexed and retrieved", () => {

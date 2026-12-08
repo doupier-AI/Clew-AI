@@ -88,7 +88,12 @@ test("image bytes survive reopening and shared body versions, enforce session ow
   await assert.rejects(reopened.readResource(snapshot.sessionId, snapshot.id, resourceId));
   await store.restoreResearchSession(snapshot.sessionId);
   assert.deepEqual((await reopened.readResource(snapshot.sessionId, translated.id, resourceId)).bytes, png);
-  await reopened.deleteAttachment(snapshot.sessionId, snapshot.attachmentId);
+  await assert.rejects(
+    reopened.deleteAttachment(snapshot.sessionId, snapshot.attachmentId),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === "attachment_busy",
+  );
+  await store.trashResearchSession(snapshot.sessionId, new Date().toISOString());
+  await reopened.permanentlyDeleteSession(snapshot.sessionId);
   await assert.rejects(access(join(root, "objects", "parsing", snapshot.attachmentId)), { code: "ENOENT" });
   await assert.rejects(reopened.readResource(snapshot.sessionId, translated.id, resourceId));
 });

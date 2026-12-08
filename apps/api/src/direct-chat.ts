@@ -634,13 +634,17 @@ export class DirectChatRunner {
         await startActivity("requesting_model");
 
         const isLastHop = step === MAX_TOOL_STEPS - 1;
-        const hopTools = toolsEnabled && !isLastHop ? FIXED_DIRECT_CHAT_TOOLS : undefined;
+        // 保持固定 tools 声明不变，避免 Anthropic 等供应商因历史含 tool_use 而报 400 或破坏 KV Cache 前缀；
+        // 最后一跳通过 toolChoice: "none" 强制结束工具循环并生成最终正文。
+        const hopTools = toolsEnabled ? FIXED_DIRECT_CHAT_TOOLS : undefined;
         const hopToolChoice: "auto" | "required" | "none" | { type: "tool"; toolName: string } | undefined =
           !hopTools
             ? undefined
-            : step === 0 && webRequired
-              ? { type: "tool", toolName: "web_search" }
-              : "auto";
+            : isLastHop
+              ? "none"
+              : step === 0 && webRequired
+                ? { type: "tool", toolName: "web_search" }
+                : "auto";
 
         const hopToolCalls: DirectChatStepToolCall[] = [];
         let hopRawText = "";
@@ -816,6 +820,7 @@ export class DirectChatRunner {
             ((hopError instanceof ModelProviderHttpError && hopError.code === "tools_unsupported")
               || (hopError instanceof Error && (hopError as { code?: string }).code === "tools_unsupported"))
             && step === 0
+            && !webRequired
             && !hopRawText
             && !hopReasoningText
             && !toolsDegraded;
@@ -838,26 +843,31 @@ export class DirectChatRunner {
         // Did the model request native tool calls in this hop?
         if (hopToolCalls.length > 0 && !isLastHop) {
           // Optimistic streaming rollback: any text emitted alongside tool_calls is process commentary,
-          // NOT final_body! Atomically move it to `process_steps[kind='commentary']` and reset body to "".
+          // NOT final_body! Atomically move it to `process_steps[kind='commentary']` and reset body + citation offsets.
           const commentaryText = hopRawText.trim();
-          if (commentaryText || (preview && previewBody)) {
+          if (hopRawText.length > 0 || citations.size > 0 || (preview && previewBody)) {
+            citations.clear();
             if (preview) {
               previewBody = "";
               await preview.onResetBody?.();
-            } else if (commentaryText) {
+            } else {
               await coalescer?.flush();
-              const now = new Date().toISOString();
-              const commentaryStep: Extract<MessageProcessStep, { kind: "commentary" }> = {
-                id: `step-${task.id}-${task.generationAttempt ?? 1}-${nextProcessSeq}`,
-                seq: nextProcessSeq,
-                kind: "commentary",
-                text: commentaryText,
-                status: "completed",
-                startedAt: hopStartedAt,
-                completedAt: now,
-              };
-              nextProcessSeq += 1;
-              await this.store.demoteBodyToCommentary(task.id, commentaryStep);
+              if (commentaryText) {
+                const now = new Date().toISOString();
+                const commentaryStep: Extract<MessageProcessStep, { kind: "commentary" }> = {
+                  id: `step-${task.id}-${task.generationAttempt ?? 1}-${nextProcessSeq}`,
+                  seq: nextProcessSeq,
+                  kind: "commentary",
+                  text: commentaryText,
+                  status: "completed",
+                  startedAt: hopStartedAt,
+                  completedAt: now,
+                };
+                nextProcessSeq += 1;
+                await this.store.demoteBodyToCommentary(task.id, commentaryStep);
+              } else {
+                await this.store.demoteBodyToCommentary(task.id);
+              }
             }
           }
           finalBodyReceived = false;
@@ -1082,7 +1092,16 @@ export class DirectChatRunner {
         await finishActivity("completed");
       }
 
+      if (signal.aborted || currentTask()?.status === "stopped") {
+        await coalescer?.close();
+        if (currentTask()?.status !== "stopped") await finishActivity("stopped", "stopped");
+        else activityStage = undefined;
+        await saveWebResult("stopped").catch(() => undefined);
+        return;
+      }
+
       await saveWebResult("completed");
+      if (signal.aborted || currentTask()?.status === "stopped") return;
       const quotaStopMessage = budgetStopped
         ? "免费体验额度已用完，本次回答已于额度边界停止；配置个人 API Key 后可继续提问。"
         : undefined;

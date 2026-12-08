@@ -448,6 +448,11 @@ export class NodeContextChatService {
     personalization?: PersonalizationPreferences,
     options?: { allowRefreshPersonalization?: boolean },
   ): Promise<NodePreambleRecord> {
+    const node = this.store.getResearchNode(nodeId);
+    if (!node) throw new Error("node_context_node_unavailable");
+    const session = this.store.getResearchSession(node.sessionId);
+    if (!session || session.trashedAt || session.status !== "active") throw new Error("node_context_node_unavailable");
+
     const existing = this.getNodePreamble(nodeId);
     if (existing) {
       if (options?.allowRefreshPersonalization) {
@@ -466,11 +471,6 @@ export class NodeContextChatService {
       }
       return existing;
     }
-
-    const node = this.store.getResearchNode(nodeId);
-    if (!node) throw new Error("node_context_node_unavailable");
-    const session = this.store.getResearchSession(node.sessionId);
-    if (!session || session.trashedAt) throw new Error("node_context_node_unavailable");
 
     const nodeKind = resolveResearchNodeKind(node);
     const frozenAt = new Date().toISOString();

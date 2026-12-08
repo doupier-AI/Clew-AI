@@ -1,19 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import JSZip from "jszip";
+import { isPublicIpAddress } from "@clew/model-gateway";
 import { DocumentParseError, type DocumentParseInput, type DocumentParseResult, type DocumentParser, type ParserHttpEvent } from "./document-parser.js";
 import { DOCUMENT_PARSER_ADAPTER_VERSION, normalizeMineruResult } from "./document-parser-result.js";
 import { normalizeMineruDocument, safeAssetReference } from "./document-assets.js";
 
 const API = "https://mineru.net/api/v4";
 const DEFAULT_OFFICIAL_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_OFFICIAL_UPLOAD_TIMEOUT_MS = 120_000;
+const DEFAULT_OFFICIAL_DOWNLOAD_TIMEOUT_MS = 120_000;
 const DEFAULT_OFFICIAL_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_OFFICIAL_POLL_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_OFFICIAL_POLL_MAX_TRANSIENT_RETRIES = 3;
 const DEFAULT_OFFICIAL_RETRY_BASE_MS = 1_000;
 const DEFAULT_OFFICIAL_RETRY_MAX_MS = 15_000;
+const MAX_OFFICIAL_ZIP_BYTES = 150 * 1024 * 1024;
+const MAX_OFFICIAL_ZIP_ENTRIES = 2_000;
+const MAX_OFFICIAL_CONTENT_LIST_BYTES = 25 * 1024 * 1024;
+const MAX_OFFICIAL_ASSET_BYTES = 20 * 1024 * 1024;
+const MAX_OFFICIAL_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
+const MAX_OFFICIAL_ZIP_COMPRESSION_RATIO = 100;
+const MIN_RATIO_CHECK_BYTES = 1024 * 1024;
 
 class OfficialTransientPollError extends Error {
   constructor(message: string, readonly publicMessage?: string) {
@@ -27,6 +38,13 @@ interface OfficialOptions {
   fetch?: typeof fetch;
   wait?: (signal: AbortSignal, delayMs?: number) => Promise<void>;
   requestTimeoutMs?: number;
+  uploadTimeoutMs?: number;
+  downloadTimeoutMs?: number;
+  maxZipBytes?: number;
+  maxZipEntries?: number;
+  maxContentListBytes?: number;
+  maxAssetBytes?: number;
+  maxTotalUncompressedBytes?: number;
   pollTimeoutMs?: number;
   maxPollTransientRetries?: number;
   retryBackoffBaseMs?: number;
@@ -54,7 +72,7 @@ export class OfficialMineruParser implements DocumentParser {
     try { checkpoint = JSON.parse(await readFile(checkpointPath, "utf8")) as Checkpoint; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     if (checkpoint?.stage === "submitting") {
-      throw new DocumentParseError("MinerU 官方任务的提交结果尚未确认。请在官方后台核查后重新导入，避免重复提交。");
+      throw new DocumentParseError("MinerU 官方任务的提交结果尚未确认。请在官方后台核查后重新导入，避免重复提交。", { retryable: false });
     }
     if (!checkpoint || checkpoint.stage === "failed") {
       // The official API has no documented idempotency key. Preserve ambiguous submits.
@@ -75,7 +93,14 @@ export class OfficialMineruParser implements DocumentParser {
     if (checkpoint.stage === "created") {
       // Retrying the same signed object upload does not create another remote parse task.
       if (!checkpoint.uploadUrl) throw new DocumentParseError("MinerU 上传地址缺失，请重新导入文件。");
-      const response = await fetchImpl(signedUrl(checkpoint.uploadUrl), { method: "PUT", body: Buffer.from(input.bytes), signal: input.signal });
+      const response = await fetchWithTimeout(
+        fetchImpl,
+        signedUrl(checkpoint.uploadUrl),
+        { method: "PUT", body: Buffer.from(input.bytes), redirect: "error" },
+        input.signal,
+        this.options.uploadTimeoutMs ?? DEFAULT_OFFICIAL_UPLOAD_TIMEOUT_MS,
+        "MinerU 文件上传超时。原任务已保留，可以重试。",
+      );
       if (!response.ok) throw new DocumentParseError("MinerU 文件上传失败。原任务已保留，可以重试；上传地址失效时请重新导入。");
       checkpoint = { stage: "uploaded", batchId: checkpoint.batchId };
       await save(checkpoint);
@@ -130,22 +155,51 @@ export class OfficialMineruParser implements DocumentParser {
       }
       if (result.state === "done") {
         if (typeof result.full_zip_url !== "string") throw new DocumentParseError("MinerU 官方解析结果缺失，原任务已保留，可以重试。");
-        const response = await fetchImpl(signedUrl(result.full_zip_url), { signal: input.signal });
+        const downloadTimeoutMs = this.options.downloadTimeoutMs ?? DEFAULT_OFFICIAL_DOWNLOAD_TIMEOUT_MS;
+        const maxZipBytes = this.options.maxZipBytes ?? MAX_OFFICIAL_ZIP_BYTES;
+        const maxZipEntries = this.options.maxZipEntries ?? MAX_OFFICIAL_ZIP_ENTRIES;
+        const maxContentListBytes = this.options.maxContentListBytes ?? MAX_OFFICIAL_CONTENT_LIST_BYTES;
+        const maxAssetBytes = this.options.maxAssetBytes ?? MAX_OFFICIAL_ASSET_BYTES;
+        const maxTotalUncompressedBytes = this.options.maxTotalUncompressedBytes ?? MAX_OFFICIAL_TOTAL_UNCOMPRESSED_BYTES;
+        const response = await fetchWithTimeout(
+          fetchImpl,
+          signedUrl(result.full_zip_url),
+          { method: "GET", redirect: "error" },
+          input.signal,
+          downloadTimeoutMs,
+          "MinerU 官方解析结果下载超时，原任务已保留，可以重试。",
+        );
         if (!response.ok) throw new DocumentParseError("MinerU 官方解析结果下载失败，原任务已保留，可以重试。");
-        const archive = await JSZip.loadAsync(await response.arrayBuffer());
+        const zipBytes = await readBoundedResponseBytes(response, maxZipBytes, input.signal, downloadTimeoutMs);
+        const archive = await JSZip.loadAsync(zipBytes);
+        const allEntries = Object.values(archive.files);
+        if (allEntries.length > maxZipEntries) {
+          throw new DocumentParseError(`MinerU 解析结果条目数超过安全上限（最多 ${maxZipEntries} 项），无法保存。`, { retryable: false });
+        }
         // Read the selected JSON in memory; never extract archive-controlled paths/assets.
-        const entries = Object.values(archive.files).filter(entry => !entry.dir && /(?:^|[\/_])content_list\.json$/i.test(entry.name));
+        const entries = allEntries.filter(entry => !entry.dir && /(?:^|[\/_])content_list\.json$/i.test(entry.name));
         if (entries.length !== 1) throw new DocumentParseError("MinerU 官方结果中的结构化内容不完整，无法保存正文。");
-        const raw = JSON.parse(await entries[0].async("string"));
+        let totalUncompressedBytes = 0;
+        const jsonEntry = entries[0]!;
+        assertZipEntryMetadata(jsonEntry, maxContentListBytes, maxTotalUncompressedBytes - totalUncompressedBytes);
+        const jsonBytes = await jsonEntry.async("uint8array");
+        assertZipEntryActualBytes(jsonEntry, jsonBytes.byteLength, maxContentListBytes, maxTotalUncompressedBytes - totalUncompressedBytes);
+        totalUncompressedBytes += jsonBytes.byteLength;
+        const raw = JSON.parse(Buffer.from(jsonBytes.buffer, jsonBytes.byteOffset, jsonBytes.byteLength).toString("utf8"));
         input.signal.throwIfAborted();
-        await writeFile(join(input.workDirectory, "official-result.json"), JSON.stringify(raw));
-        const prefix = entries[0].name.includes("/") ? entries[0].name.slice(0, entries[0].name.lastIndexOf("/") + 1) : "";
+        const prefix = jsonEntry.name.includes("/") ? jsonEntry.name.slice(0, jsonEntry.name.lastIndexOf("/") + 1) : "";
         const normalized = await normalizeMineruDocument(raw, input.attachment.mimeType, async reference => {
+          input.signal.throwIfAborted();
           const path = safeAssetReference(prefix + reference);
           const entry = archive.files[path];
           if (!entry || entry.dir || (entry.unsafeOriginalName && entry.unsafeOriginalName !== path)) throw new Error("Missing or unsafe image asset");
-          return entry.async("uint8array");
-        }, input.attachment.pdfPages);
+          const remainingBudget = maxTotalUncompressedBytes - totalUncompressedBytes;
+          assertZipEntryMetadata(entry, maxAssetBytes, remainingBudget);
+          const assetBytes = await entry.async("uint8array");
+          assertZipEntryActualBytes(entry, assetBytes.byteLength, maxAssetBytes, remainingBudget);
+          totalUncompressedBytes += assetBytes.byteLength;
+          return assetBytes;
+        }, input.attachment.pdfPages, input.persistAsset ? { persistAsset: input.persistAsset } : undefined);
         return { ...normalized, parser: {
           provider: "mineru-api", modelVersion: "vlm", adapterVersion: DOCUMENT_PARSER_ADAPTER_VERSION,
         } };
@@ -226,8 +280,143 @@ function combineSignals(external: AbortSignal, internal: AbortSignal): AbortSign
 
 function signedUrl(value: string): string {
   const url = new URL(value);
-  if (url.protocol !== "https:" || url.username || url.password) throw new DocumentParseError("MinerU 官方 API 返回的文件地址无效。");
+  const host = url.hostname.toLocaleLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    url.protocol !== "https:"
+    || !host
+    || url.username
+    || url.password
+    || host === "localhost"
+    || host.endsWith(".localhost")
+    || host.endsWith(".local")
+    || host.endsWith(".internal")
+    || (isIP(host) && !isPublicIpAddress(host))
+  ) {
+    throw new DocumentParseError("MinerU 官方 API 返回的文件地址无效。", { retryable: false });
+  }
   return url.href;
+}
+
+async function fetchWithTimeout(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  signal: AbortSignal,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<Response> {
+  const timeoutController = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timeoutController.abort(new DocumentParseError(timeoutMessage));
+    }, timeoutMs);
+    timer.unref?.();
+  }
+  const combined = combineSignals(signal, timeoutController.signal);
+  try {
+    return await fetchImpl(url, { ...init, signal: combined });
+  } catch (error) {
+    if (signal.aborted) signal.throwIfAborted();
+    if (timeoutController.signal.aborted) {
+      throw timeoutController.signal.reason instanceof Error
+        ? timeoutController.signal.reason
+        : new DocumentParseError(timeoutMessage);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Uint8Array> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new DocumentParseError("MinerU 解析结果包体积超过安全上限，无法保存。", { retryable: false });
+  }
+  const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        if (Date.now() > deadline) {
+          await reader.cancel().catch(() => undefined);
+          throw new DocumentParseError("MinerU 官方解析结果下载超时，原任务已保留，可以重试。");
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new DocumentParseError("MinerU 解析结果包体积超过安全上限，无法保存。", { retryable: false });
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+  const buffer = new Uint8Array(await response.arrayBuffer());
+  if (buffer.byteLength > maxBytes) {
+    throw new DocumentParseError("MinerU 解析结果包体积超过安全上限，无法保存。", { retryable: false });
+  }
+  return buffer;
+}
+
+function zipEntrySizes(entry: JSZip.JSZipObject): { compressedSize?: number; uncompressedSize?: number } {
+  const internal = (entry as unknown as { _data?: { compressedSize?: number; uncompressedSize?: number } })._data;
+  return {
+    compressedSize: typeof internal?.compressedSize === "number" && internal.compressedSize >= 0 ? internal.compressedSize : undefined,
+    uncompressedSize: typeof internal?.uncompressedSize === "number" && internal.uncompressedSize >= 0 ? internal.uncompressedSize : undefined,
+  };
+}
+
+function assertZipEntryMetadata(entry: JSZip.JSZipObject, maxEntryBytes: number, remainingTotalBytes: number): void {
+  const { compressedSize, uncompressedSize } = zipEntrySizes(entry);
+  if (uncompressedSize !== undefined) {
+    if (uncompressedSize > maxEntryBytes || uncompressedSize > remainingTotalBytes) {
+      throw new DocumentParseError("MinerU 解析结果解压体积超过安全上限，无法保存。", { retryable: false });
+    }
+    if (
+      uncompressedSize >= MIN_RATIO_CHECK_BYTES
+      && compressedSize !== undefined
+      && (compressedSize === 0 || uncompressedSize / compressedSize > MAX_OFFICIAL_ZIP_COMPRESSION_RATIO)
+    ) {
+      throw new DocumentParseError("MinerU 解析结果压缩比异常，已拒绝解压。", { retryable: false });
+    }
+  }
+}
+
+function assertZipEntryActualBytes(entry: JSZip.JSZipObject, actualBytes: number, maxEntryBytes: number, remainingTotalBytes: number): void {
+  if (actualBytes > maxEntryBytes || actualBytes > remainingTotalBytes) {
+    throw new DocumentParseError("MinerU 解析结果解压体积超过安全上限，无法保存。", { retryable: false });
+  }
+  const { compressedSize } = zipEntrySizes(entry);
+  if (
+    actualBytes >= MIN_RATIO_CHECK_BYTES
+    && compressedSize !== undefined
+    && (compressedSize === 0 || actualBytes / compressedSize > MAX_OFFICIAL_ZIP_COMPRESSION_RATIO)
+  ) {
+    throw new DocumentParseError("MinerU 解析结果压缩比异常，已拒绝解压。", { retryable: false });
+  }
 }
 
 /** Signed storage paths and query parameters never enter ordinary usage records. */
@@ -239,11 +428,11 @@ function parserAuditedFetch(transport: typeof fetch, audit?: DocumentParseInput[
       createdAt: new Date().toISOString(), status: "started" };
     audit({ ...event });
     try {
+      // 直接透传 Response，避免在审计层对几十 MB 的结果 ZIP 做整包 arrayBuffer() 双重内存缓冲。
       const response = await transport(input, init);
       event.httpStatus = response.status; event.providerRequestId = response.headers.get("x-request-id") ?? undefined;
-      const bytes = await response.arrayBuffer();
       event.status = response.ok ? "completed" : [400, 401, 402, 403, 422, 429].includes(response.status) ? "rejected" : "unknown";
-      return new Response([204, 205, 304].includes(response.status) ? null : bytes, { status: response.status, statusText: response.statusText, headers: response.headers });
+      return response;
     } finally { if (event.status === "started") event.status = "unknown"; event.completedAt = new Date().toISOString(); audit({ ...event }); }
   };
 }

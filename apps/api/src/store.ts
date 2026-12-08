@@ -261,6 +261,7 @@ export interface ResearchImportStore {
   listRecoverableResearchImportTasks(): ResearchImportTaskRecord[];
   failInterruptedResearchImportTasks(): number;
   getResearchSession(id: string): ResearchSessionRecord | undefined;
+  getResearchDocumentBySession(sessionId: string): ResearchDocumentRecord | undefined;
 }
 
 /** Shared lifecycle only; citation, term-marker, and historical sidecar headers. */
@@ -362,7 +363,7 @@ export interface ResearchStore extends ResearchSidecarStore, ResearchTermMarkerS
   appendResearchTaskDelta(id: string, delta: string, reasoningDelta?: string): Promise<void>;
   appendProcessStepDelta(taskId: string, stepId: string, seq: number, reasoningKind: "summary" | "reasoning_content", delta: string): Promise<void>;
   upsertProcessStep(taskId: string, step: MessageProcessStep): Promise<void>;
-  demoteBodyToCommentary(taskId: string, step: Extract<MessageProcessStep, { kind: "commentary" }>): Promise<void>;
+  demoteBodyToCommentary(taskId: string, step?: Extract<MessageProcessStep, { kind: "commentary" }>): Promise<void>;
   setMessageToolsDegradedNotice(taskId: string, notice: string): Promise<void>;
   appendResearchTaskExecutionEvent(id: string, execution: ResearchExecutionEventRecord): Promise<void>;
   appendDirectChatActivity(id: string, activity: DirectChatActivityRecord): Promise<void>;
@@ -645,7 +646,7 @@ export interface ClewStore
   appendResearchTaskDelta(id: string, delta: string, reasoningDelta?: string): Promise<void>;
   appendProcessStepDelta(taskId: string, stepId: string, seq: number, reasoningKind: "summary" | "reasoning_content", delta: string): Promise<void>;
   upsertProcessStep(taskId: string, step: MessageProcessStep): Promise<void>;
-  demoteBodyToCommentary(taskId: string, step: Extract<MessageProcessStep, { kind: "commentary" }>): Promise<void>;
+  demoteBodyToCommentary(taskId: string, step?: Extract<MessageProcessStep, { kind: "commentary" }>): Promise<void>;
   setMessageToolsDegradedNotice(taskId: string, notice: string): Promise<void>;
   listMessageProcessSteps(messageId: string, generationAttempt?: number): MessageProcessStep[];
   appendResearchTaskExecutionEvent(id: string, execution: ResearchExecutionEventRecord): Promise<void>;
@@ -1280,8 +1281,8 @@ export class SqliteStore implements ClewStore {
     if (patch.projectId !== undefined) updated.projectId = patch.projectId ?? undefined;
     if (patch.status !== undefined) updated.status = patch.status;
     if (patch.isFavorite !== undefined) updated.isFavorite = patch.isFavorite;
-    this.db().prepare("UPDATE research_sessions SET updated_at = ?, project_id = ?, is_favorite = ?, record_json = ? WHERE id = ?")
-      .run(updated.updatedAt, updated.projectId ?? null, updated.isFavorite ? 1 : 0, JSON.stringify(updated), sessionId);
+    this.db().prepare("UPDATE research_sessions SET status = ?, updated_at = ?, project_id = ?, is_favorite = ?, record_json = ? WHERE id = ?")
+      .run(updated.status, updated.updatedAt, updated.projectId ?? null, updated.isFavorite ? 1 : 0, JSON.stringify(updated), sessionId);
     return updated;
   }
 
@@ -1366,7 +1367,8 @@ export class SqliteStore implements ClewStore {
       del(`DELETE FROM settings
         WHERE key IN (SELECT 'node_context:' || id FROM research_nodes WHERE session_id = ?)
           OR key IN (SELECT 'node_context_input:' || id FROM research_nodes WHERE session_id = ?)
-          OR key IN (SELECT 'node_context_title:' || id FROM research_messages WHERE session_id = ?)`, id, id, id);
+          OR key IN (SELECT 'node_title_named:' || id FROM research_nodes WHERE session_id = ?)
+          OR key IN (SELECT 'node_context_title:' || id FROM research_messages WHERE session_id = ?)`, id, id, id, id);
       const childRequestPrefix = `explicit_child_request:${id}:`;
       del("DELETE FROM settings WHERE key GLOB 'direct_chat_request:*' AND json_extract(value, '$.sessionId') = ?", id);
       del("DELETE FROM settings WHERE substr(key, 1, ?) = ?", childRequestPrefix.length, childRequestPrefix);
@@ -1394,6 +1396,8 @@ export class SqliteStore implements ClewStore {
       del("DELETE FROM research_import_task_events WHERE task_id IN (SELECT id FROM research_import_tasks WHERE session_id = ?)", id);
       del("DELETE FROM research_term_preview_events WHERE preview_id IN (SELECT id FROM research_term_previews WHERE session_id = ?)", id);
       del("DELETE FROM research_term_previews WHERE session_id = ?", id);
+      del(`DELETE FROM research_association_hints WHERE anchor_node_id IN (${NODE_SCOPE}) OR related_node_id IN (${NODE_SCOPE})`, id, id);
+      del(`DELETE FROM memory_tasks WHERE node_id IN (${NODE_SCOPE})`, id);
       del(`DELETE FROM research_fusion_proposals WHERE lo_node_id IN (${NODE_SCOPE}) OR hi_node_id IN (${NODE_SCOPE})`, id, id);
       // 只有已确认融合的直接来源边可在来源永久删除后保留：它只携带稳定 ID，
       // 健康状态由确认快照与来源连接投影为 deleted，绝不回读正文。删除融合成果
@@ -1599,7 +1603,8 @@ export class SqliteStore implements ClewStore {
       del(`DELETE FROM settings WHERE key IN (SELECT 'node_preamble:' || value FROM json_each(?))
         OR key IN (SELECT 'node_context:' || value FROM json_each(?))
         OR key IN (SELECT 'node_context_input:' || value FROM json_each(?))
-        OR key IN (SELECT 'node_context_title:' || value FROM json_each(?))`, ids, ids, ids, messageIds);
+        OR key IN (SELECT 'node_title_named:' || value FROM json_each(?))
+        OR key IN (SELECT 'node_context_title:' || value FROM json_each(?))`, ids, ids, ids, ids, messageIds);
       del(`DELETE FROM settings WHERE (key GLOB 'direct_chat_request:*' OR key GLOB 'explicit_child_request:*' OR key GLOB 'fork_request:*')
         AND (json_extract(value, '$.nodeId') IN (${members}) OR json_extract(value, '$.taskId') IN (${members}))`, ids, taskIds);
       del(`UPDATE semantic_search_index_generations SET source_key = 'invalidated:' || source_key
@@ -1839,6 +1844,13 @@ export class SqliteStore implements ClewStore {
         return;
       }
       submission?.validate?.();
+      const activeMainTask = this.listResearchTasksByNode(node.id).find((candidate) =>
+        (candidate.status === "queued" || candidate.status === "streaming" || candidate.status === "running" || candidate.status === "paused")
+        && !this.getResearchMessage(candidate.outputMessageId)?.termPreviewId,
+      );
+      if (activeMainTask) {
+        throw new ResearchConflictError("当前节点正在生成回答，请等待完成或先停止当前任务。", "node_busy");
+      }
       const updatedSession = this.getResearchSession(node.sessionId);
       if (!updatedSession) throw new Error("Research node references a missing session");
       const session: ResearchSessionRecord = { ...updatedSession, updatedAt: task.createdAt };
@@ -1947,7 +1959,9 @@ export class SqliteStore implements ClewStore {
   async appendResearchTaskDelta(id: string, delta: string, _reasoningDelta?: string): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       const current = this.getRawResearchMessage(task.outputMessageId);
       if (!current) throw new Error("Research output message not found");
       const now = new Date().toISOString();
@@ -2047,7 +2061,7 @@ export class SqliteStore implements ClewStore {
 
   async demoteBodyToCommentary(
     taskId: string,
-    step: Extract<MessageProcessStep, { kind: "commentary" }>,
+    step?: Extract<MessageProcessStep, { kind: "commentary" }>,
   ): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(taskId);
@@ -2056,16 +2070,19 @@ export class SqliteStore implements ClewStore {
       if (!current) return;
       const generationAttempt = task.generationAttempt ?? 1;
       const now = new Date().toISOString();
-      const cloned = structuredClone(step);
-      this.db().prepare(`
-        INSERT INTO research_message_process_steps
-          (id, message_id, task_id, generation_attempt, seq, kind, status, created_at, updated_at, record_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, status = excluded.status, updated_at = excluded.updated_at, record_json = excluded.record_json
-      `).run(cloned.id, current.id, task.id, generationAttempt, cloned.seq, cloned.kind, cloned.status, cloned.startedAt, now, JSON.stringify(cloned));
+      const cloned = step ? structuredClone(step) : undefined;
+      if (cloned) {
+        this.db().prepare(`
+          INSERT INTO research_message_process_steps
+            (id, message_id, task_id, generation_attempt, seq, kind, status, created_at, updated_at, record_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, status = excluded.status, updated_at = excluded.updated_at, record_json = excluded.record_json
+        `).run(cloned.id, current.id, task.id, generationAttempt, cloned.seq, cloned.kind, cloned.status, cloned.startedAt, now, JSON.stringify(cloned));
+      }
       const updatedMessage: ResearchMessageRecord = {
         ...current,
         content: "",
+        ...(current.webSearch ? { webSearch: { ...current.webSearch, citations: [] } } : {}),
         status: "streaming",
         updatedAt: now,
       };
@@ -2075,7 +2092,7 @@ export class SqliteStore implements ClewStore {
       this.insertResearchEvent(taskId, "body_demoted_to_commentary", now, {
         taskId,
         messageId: current.id,
-        step: cloned,
+        ...(cloned ? { step: cloned } : {}),
         message: hydrated,
       });
     });
@@ -2127,7 +2144,9 @@ export class SqliteStore implements ClewStore {
   async appendResearchTaskCitationCandidate(id: string, candidate: ResearchCitationCandidate): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       const message = this.getResearchMessage(task.outputMessageId);
       if (!message) throw new Error("Research output message not found");
       validateCitationCandidate(candidate);
@@ -2140,7 +2159,9 @@ export class SqliteStore implements ClewStore {
   async appendNativeWebSearchCall(id: string, call: NativeWebSearchCall): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       const calls = [...(task.nativeWebSearch?.calls ?? [])];
       const index = calls.findIndex((candidate) => candidate.id === call.id);
       if (index >= 0) calls[index] = { ...calls[index], ...structuredClone(call) };
@@ -2171,7 +2192,9 @@ export class SqliteStore implements ClewStore {
   async appendWebSearchCall(id: string, route: WebSearchExecutionRoute, usedFallback: boolean, call: NativeWebSearchCall, engine?: string): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       const calls = [...(task.webSearch?.calls ?? [])];
       const index = calls.findIndex((candidate) => candidate.id === call.id);
       if (index >= 0) calls[index] = { ...calls[index], ...structuredClone(call) };
@@ -2186,7 +2209,9 @@ export class SqliteStore implements ClewStore {
   async appendWebSearchCitation(id: string, route: WebSearchExecutionRoute, usedFallback: boolean, source: NativeWebSearchSource, citation: NativeWebSearchCitation, engine?: string): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       this.insertResearchEvent(id, "search_citation", new Date().toISOString(), {
         route,
         usedFallback,
@@ -2226,7 +2251,9 @@ export class SqliteStore implements ClewStore {
   async completeResearchTask(id: string, finishReason?: string, metadata?: ResearchTaskRecord["completionMetadata"]): Promise<void> {
     this.transaction(() => {
       const task = this.getResearchTask(id);
-      if (!task || (task.status !== "streaming" && task.status !== "running")) throw new Error("Research task is not streaming");
+      if (!task || (task.status !== "streaming" && task.status !== "running")) {
+        throw new ResearchConflictError("Research task is not streaming", "task_state_conflict");
+      }
       const current = this.getResearchMessage(task.outputMessageId);
       if (!current) throw new Error("Research output message not found");
       const now = new Date().toISOString();
@@ -4818,6 +4845,8 @@ export class SqliteStore implements ClewStore {
       };
       this.db().prepare("UPDATE research_nodes SET updated_at = ?, record_json = ? WHERE id = ?")
         .run(updatedNode.updatedAt, JSON.stringify(updatedNode), forkNode.id);
+      this.db().prepare("UPDATE research_sessions SET updated_at = ?, record_json = ? WHERE id = ?")
+        .run(now, JSON.stringify({ ...session, updatedAt: now }), session.id);
       this.db().prepare(`INSERT INTO research_edges
         (id, kind, from_node_id, to_node_id, created_at, status, record_json)
         VALUES (?, ?, ?, ?, ?, ?, ?)

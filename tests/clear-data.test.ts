@@ -18,7 +18,7 @@ test("clearAllData removes research data and non-AI settings but preserves auth 
   await store.saveResearchSession(makeSession("s1"));
   // AI 相关设置（应保留）与非 AI 设置（应清空）
   await store.saveSetting("ai_consent", "true");
-  await store.saveSetting("deepseek_configured", "true");
+  await store.saveSetting("ai_configured", "true");
   await store.saveSetting("some_other_setting", "value");
   // 登录凭证（应保留）
   await store.saveClientToken("tok-1", "web-ui", "hash-abc", "2026-06-20T00:00:00.000Z");
@@ -32,7 +32,7 @@ test("clearAllData removes research data and non-AI settings but preserves auth 
   assert.equal(store.getResearchSession("s1"), undefined, "research session should be cleared");
   assert.equal(store.getSetting("some_other_setting"), undefined, "non-AI settings should be cleared");
   assert.equal(store.getSetting("ai_consent"), "true", "ai_consent should be preserved after clear");
-  assert.equal(store.getSetting("deepseek_configured"), "true", "deepseek_configured should be preserved after clear");
+  assert.equal(store.getSetting("ai_configured"), "true", "ai_configured should be preserved after clear");
   assert.ok(store.hasClientToken("hash-abc"), "auth token should be preserved after clear");
 
   store.close();

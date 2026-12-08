@@ -19,6 +19,7 @@ export class CodexSubscriptionConnection {
   private stored: Stored = { generation: 0 };
   private initialized?: Promise<void>;
   private attempt?: Authorization;
+  private tokenRejected = false;
   private state: ChatGptPlanConnectionView["status"] = "disconnected";
   private writes: Promise<unknown> = Promise.resolve();
   private readonly transport;
@@ -111,7 +112,7 @@ export class CodexSubscriptionConnection {
         const next = { generation: before.generation + 1, credentials };
         await this.storage.save("codex-subscription", next);
         if (this.attempt !== attempt || attempt.controller.signal.aborted) { await this.storage.save("codex-subscription", before); throw new CodexProtocolError("授权已取消。"); }
-        this.stored = next; this.attempt = undefined; this.state = "connected";
+        this.stored = next; this.attempt = undefined; this.tokenRejected = false; this.state = "connected";
         await this.changed(true); return this.view();
       });
     } catch (error) { if (this.attempt === attempt) { this.attempt = undefined; this.state = "failed"; } throw error; }
@@ -127,11 +128,12 @@ export class CodexSubscriptionConnection {
   }
   async cancel(): Promise<ChatGptPlanConnectionView> {
     this.attempt?.controller.abort(); this.attempt = undefined;
-    await this.initialize(); this.state = this.stored.credentials ? "connected" : "cancelled";
+    await this.initialize();
+    this.state = this.tokenRejected ? "reauthorization_required" : this.stored.credentials ? "connected" : "cancelled";
     return this.view();
   }
   async disconnect(): Promise<ChatGptPlanConnectionView> {
-    await this.cancel(); this.stored = { generation: this.generation + 1 };
+    await this.cancel(); this.stored = { generation: this.generation + 1 }; this.tokenRejected = false;
     await this.serialize(async () => { await this.storage.save("codex-subscription", this.stored); this.state = "disconnected"; await this.changed(false); });
     return this.view();
   }
@@ -167,16 +169,40 @@ export class CodexSubscriptionConnection {
       throw error;
     }
   }
-  authenticationFailed(): void { this.state = "reauthorization_required"; }
+  authenticationFailed(): void {
+    if (this.tokenRejected && !this.stored.credentials && this.state === "reauthorization_required") return;
+    this.tokenRejected = true;
+    const next: Stored = { generation: this.stored.generation + 1 };
+    this.stored = next;
+    this.state = "reauthorization_required";
+    void this.serialize(async () => {
+      if (this.stored.generation !== next.generation) return;
+      await this.storage.save("codex-subscription", next);
+      await this.changed(false);
+    }).catch(() => undefined);
+  }
   async models(): Promise<ChatGptPlanModelView[]> {
     await this.initialize();
     const generation = this.generation;
+    const creds = await this.credentials(generation);
     try {
-      const models = await listCodexModels(await this.credentials(generation), this.fetchImpl);
+      const models = await listCodexModels(creds, this.fetchImpl);
       if (generation !== this.generation) throw new CodexProtocolError("Codex 连接已变更，请刷新模型目录。");
       return models;
     } catch (error) {
-      if (generation === this.generation && error instanceof CodexProtocolError && error.status === 401) this.authenticationFailed();
+      if (generation === this.generation && error instanceof CodexProtocolError && error.status === 401) {
+        const refreshed = await this.forceRefreshIfAccessToken(generation, creds.accessToken);
+        try {
+          const models = await listCodexModels(refreshed, this.fetchImpl);
+          if (generation !== this.generation) throw new CodexProtocolError("Codex 连接已变更，请刷新模型目录。");
+          return models;
+        } catch (retryError) {
+          if (generation === this.generation && retryError instanceof CodexProtocolError && retryError.status === 401) {
+            this.authenticationFailed();
+          }
+          throw retryError;
+        }
+      }
       throw error;
     }
   }

@@ -101,6 +101,7 @@ export interface WebsitePhysicalUsageRecord {
   providerId?: string;
   authorizationChannel?: string;
   fundingSource?: string;
+  recordKind?: string;
   amountBasis?: string;
   userSettlementAmount?: { original?: string; currency?: string; cny?: string; microCny?: number };
   userChargedCny?: number;
@@ -542,6 +543,7 @@ export class TokenUsageService {
         if (!row.physicalRequestId) continue;
         coveredPhysicalIds.add(row.physicalRequestId);
         if (row.testRunId) continue;
+        if (row.recordKind === "http") continue;
 
         const linked = byPhysicalId.get(row.physicalRequestId);
         const workflowRunId = safeId(row.workflowRunId) ?? safeId(linked?.workflowRunId);
@@ -955,6 +957,13 @@ function projectPhysicalRecord(
     || (provider && SUBSCRIPTION_PROVIDERS.has(provider))
   ) {
     amountStatus = "subscription";
+  } else if (
+    fundingSource === "platform"
+    && typeof row.userChargedCny === "number"
+    && Number.isFinite(row.userChargedCny)
+  ) {
+    amountStatus = "settled";
+    amountCny = roundCny(row.userChargedCny);
   } else if (row.userSettlementAmount && typeof row.userSettlementAmount.microCny === "number" && Number.isFinite(row.userSettlementAmount.microCny)) {
     amountStatus = "settled";
     amountCny = roundCny(row.userSettlementAmount.microCny / 1_000_000);

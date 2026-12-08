@@ -259,7 +259,7 @@ export class ResearchTermPreviewService {
     }
     if ((current.mode ?? "compact") === "detailed") return current;
     const node = this.store.getResearchNode(current.nodeId);
-    const recovered = current.expansionError?.code === "quota_exhausted"
+    const recovered = (current.expansionError?.code === "quota_exhausted" || current.completionMetadata?.quotaStopped === true)
       ? await this.options.research.resolveQuotaRecoveryPreferences(current.nodeId)
       : undefined;
     const savedNodePreferences = recovered ?? node?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES;

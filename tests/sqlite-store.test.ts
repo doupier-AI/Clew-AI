@@ -1530,7 +1530,7 @@ test("schema v65 -> v66 upgrade creates read-path indexes, prunes only non-activ
       node,
       { id: inputId, sessionId: session.id, nodeId: node.id, role: "user", content: `q-${status}`, status: "completed", createdAt: now, updatedAt: now },
       { id: outputId, sessionId: session.id, nodeId: node.id, role: "assistant", content: `a-${status}`, status: status === "queued" ? "pending" : status === "running" || status === "streaming" ? "streaming" : status, createdAt: now, updatedAt: now },
-      { id: taskId, sessionId: session.id, nodeId: node.id, inputMessageId: inputId, outputMessageId: outputId, idempotencyKey: `key-${status}`, status, retryable: false, promptVersion: "direct-chat-v1", generationAttempt: 1, createdAt: now, updatedAt: now },
+      { id: taskId, sessionId: session.id, nodeId: node.id, inputMessageId: inputId, outputMessageId: outputId, idempotencyKey: `key-${status}`, status: "completed", retryable: false, promptVersion: "direct-chat-v1", generationAttempt: 1, createdAt: now, updatedAt: now },
     );
   }
 
@@ -1602,8 +1602,10 @@ test("schema v65 -> v66 upgrade creates read-path indexes, prunes only non-activ
   // Downgrade DB back to v65 state and plant historical delta/thinking_delta rows.
   const raw = new DatabaseSync(databasePath);
   const insertTaskEvent = raw.prepare("INSERT INTO research_task_events (task_id, event_type, created_at, data_json) VALUES (?, ?, ?, ?)");
+  const updateTaskStatus = raw.prepare("UPDATE research_tasks SET status = ? WHERE id = ?");
   for (const status of statuses) {
     const taskId = taskIds[status]!;
+    updateTaskStatus.run(status, taskId);
     insertTaskEvent.run(taskId, "delta", now, JSON.stringify({ taskId, messageId: `v66-out-${status}`, delta: "d", offset: 0, updatedAt: now }));
     insertTaskEvent.run(taskId, "process_step_delta", now, JSON.stringify({ taskId, stepId: "s1", seq: 0, reasoningKind: "summary", delta: "r" }));
     insertTaskEvent.run(taskId, "activity", now, JSON.stringify({ activity: { stage: "requesting_model", status: "started", generationAttempt: 1, route: "disabled", usedFallback: false, callCount: 0, sourceCount: 0, elapsedMs: 1 } }));

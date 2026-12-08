@@ -4224,15 +4224,114 @@ export async function validateExternalProviderBaseUrl(
   return normalizeBaseUrl(url.toString());
 }
 
-export function isPublicIpAddress(address: string): boolean {
+function parseIpv4Bytes(address: string): [number, number, number, number] | undefined {
+  const parts = address.split(".");
+  if (parts.length !== 4) return undefined;
+  const bytes: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return undefined;
+    const value = Number(part);
+    if (!Number.isInteger(value) || value < 0 || value > 255) return undefined;
+    bytes.push(value);
+  }
+  return [bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!];
+}
+
+function isPublicIpv4Bytes(a: number, b: number, c: number, _d: number): boolean {
+  return !(
+    a === 0
+    || a === 10
+    || a === 127
+    || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 0 && c === 0)
+    || (a === 192 && b === 0 && c === 2)
+    || (a === 192 && b === 168)
+    || (a === 198 && (b === 18 || b === 19))
+    || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113)
+  );
+}
+
+function parseIpv6Bytes(address: string): Uint8Array | undefined {
   const normalized = address.toLocaleLowerCase();
-  if (normalized === "::" || normalized === "::1" || normalized.startsWith("fc") || normalized.startsWith("fd") || /^fe[89ab]/.test(normalized)) return false;
-  if (normalized.startsWith("::ffff:")) return isPublicIpAddress(normalized.slice(7));
-  if (isIP(normalized) === 6) return true;
-  const parts = normalized.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b] = parts;
-  return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)));
+  if (!normalized || normalized.includes("%")) return undefined;
+  const halves = normalized.split("::");
+  if (halves.length > 2) return undefined;
+  const parsePart = (part: string): number[] | undefined => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const words: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]!;
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return undefined;
+        const ipv4 = parseIpv4Bytes(token);
+        if (!ipv4) return undefined;
+        words.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return undefined;
+        words.push(Number.parseInt(token, 16));
+      }
+    }
+    return words;
+  };
+  const left = parsePart(halves[0]!);
+  const right = halves.length === 2 ? parsePart(halves[1]!) : [];
+  if (!left || !right) return undefined;
+  let words: number[];
+  if (halves.length === 1) {
+    if (left.length !== 8) return undefined;
+    words = left;
+  } else {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return undefined;
+    words = [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    bytes[i * 2] = (words[i]! >> 8) & 0xff;
+    bytes[i * 2 + 1] = words[i]! & 0xff;
+  }
+  return bytes;
+}
+
+export function isPublicIpAddress(address: string): boolean {
+  const normalized = address.trim().toLocaleLowerCase().replace(/^\[|\]$/g, "");
+  const ipv4 = parseIpv4Bytes(normalized);
+  if (ipv4) {
+    return isPublicIpv4Bytes(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+  if (isIP(normalized) !== 6) return false;
+  const bytes = parseIpv6Bytes(normalized);
+  if (!bytes) return false;
+  // IPv4-mapped IPv6 (::ffff:0:0/96): validate embedded IPv4 bytes strictly.
+  let isIpv4Mapped = true;
+  for (let i = 0; i < 10; i += 1) {
+    if (bytes[i] !== 0) {
+      isIpv4Mapped = false;
+      break;
+    }
+  }
+  if (isIpv4Mapped && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isPublicIpv4Bytes(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+  }
+  // Strict allowlist: only Global Unicast 2000::/3, excluding Teredo (2001::/32),
+  // ORCHID/IETF protocol (2001:10::/28, 2001:20::/28), documentation (2001:db8::/32),
+  // and 6to4 (2002::/16). Automatically blocks ::/96, NAT64 (64:ff9b::/96, 64:ff9b:1::/48),
+  // discard (100::/64), ULA (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8).
+  if ((bytes[0]! & 0xe0) !== 0x20) return false;
+  const w0 = (bytes[0]! << 8) | bytes[1]!;
+  const w1 = (bytes[2]! << 8) | bytes[3]!;
+  if (w0 === 0x2002) return false;
+  if (w0 === 0x2001) {
+    if (w1 === 0x0000) return false;
+    if (w1 === 0x0db8) return false;
+    if ((w1 & 0xfff0) === 0x0010 || (w1 & 0xfff0) === 0x0020) return false;
+  }
+  return true;
 }
 
 function addUsage(left: ProviderUsage | undefined, right: ProviderUsage | undefined): ProviderUsage | undefined {
