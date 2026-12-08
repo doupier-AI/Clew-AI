@@ -121,7 +121,7 @@ export function KnowledgePage() {
           }
         } catch (reason) {
           if (stale) return;
-          if (!hasWarmCache) setCloudError(apiErrorCopy(reason).body);
+          setCloudError(apiErrorCopy(reason).body);
           if (errorAttempt < ERROR_BACKOFF_MS.length) {
             shouldKeepPolling = true;
             const delay = ERROR_BACKOFF_MS[errorAttempt]!;
@@ -133,7 +133,7 @@ export function KnowledgePage() {
         }
       } catch (reason) {
         if (stale) return;
-        if (!hasWarmCache) setError(apiErrorCopy(reason).body);
+        setError(apiErrorCopy(reason).body);
         setLoading(false);
         if (errorAttempt < ERROR_BACKOFF_MS.length) {
           shouldKeepPolling = true;

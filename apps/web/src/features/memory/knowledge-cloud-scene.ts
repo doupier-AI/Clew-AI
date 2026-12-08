@@ -104,9 +104,15 @@ export class KnowledgeCloudScene {
   private readonly generation = ++activeCloudSceneGeneration;
   private disposed = false;
   private glReleased = false;
+  private contextLost = false;
+  private hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
   private cancelDeferredRelease?: () => void;
 
-  constructor(private readonly host: HTMLElement, private readonly onSelect: (id: string) => void) {
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly onSelect: (id: string) => void,
+    private readonly onContextLossChange?: (lost: boolean) => void,
+  ) {
     activeCloudScene = this;
     this.renderer.setClearColor(0x202426, 1);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -120,6 +126,7 @@ export class KnowledgeCloudScene {
     this.updateTheme();
     this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
     this.darkScheme.addEventListener("change", this.updateTheme);
+    this.reducedMotion.addEventListener("change", this.handleReducedMotionChange);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.reducedMotion.matches;
     this.controls.dampingFactor = 0.1;
@@ -128,16 +135,23 @@ export class KnowledgeCloudScene {
     this.controls.listenToKeyEvents(this.renderer.domElement);
     this.controls.addEventListener("start", this.handleControlStart);
     this.controls.addEventListener("end", this.handleControlEnd);
+    this.controls.addEventListener("change", this.handleControlChange);
     this.renderer.domElement.addEventListener("pointerdown", this.pointerDown);
     this.renderer.domElement.addEventListener("pointerup", this.pointerUp);
     this.renderer.domElement.addEventListener("pointercancel", this.pointerCancel);
     this.renderer.domElement.addEventListener("pointermove", this.pointerMove);
     this.renderer.domElement.addEventListener("pointerleave", this.pointerLeave);
     this.renderer.domElement.addEventListener("keydown", this.keyDown);
-    this.resize = new ResizeObserver(() => this.resizeCanvas());
+    this.renderer.domElement.addEventListener("webglcontextlost", this.handleContextLost);
+    this.renderer.domElement.addEventListener("webglcontextrestored", this.handleContextRestored);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.resize = new ResizeObserver(() => {
+      this.resizeCanvas();
+      this.scheduleFrame();
+    });
     this.resize.observe(host);
     this.resizeCanvas();
-    this.animate();
+    this.scheduleFrame();
   }
 
   private getNebulaTexture(): THREE.CanvasTexture | undefined {
@@ -403,6 +417,7 @@ export class KnowledgeCloudScene {
       }
     }
     this.nextLabelUpdate = 0;
+    this.scheduleFrame();
   }
 
   private moveTo(target: THREE.Vector3, radius: number, animate = true, overview = false, focus = false, fittedDistance?: number) {
@@ -434,6 +449,7 @@ export class KnowledgeCloudScene {
         fovTo: fov,
       };
     }
+    this.scheduleFrame();
   }
 
   overview(animate = true) {
@@ -527,6 +543,7 @@ export class KnowledgeCloudScene {
       this.camera.position.copy(this.controls.target).add(offset);
     }
     this.controls.update();
+    this.scheduleFrame();
   }
 
   private choose(id: string) {
@@ -540,6 +557,7 @@ export class KnowledgeCloudScene {
   private handleControlStart = () => {
     this.cancelTransition();
     this.isDragging = true;
+    this.scheduleFrame();
   };
 
   private handleControlEnd = () => {
@@ -589,12 +607,19 @@ export class KnowledgeCloudScene {
       this.clickStart = undefined;
     }
     if (this.pointers.size) return;
-    this.hovered = this.hit(event);
+    const nextHovered = this.hit(event);
+    if (nextHovered !== this.hovered) {
+      this.hovered = nextHovered;
+      this.scheduleFrame();
+    }
     this.renderer.domElement.style.cursor = this.hovered ? "pointer" : "grab";
   };
 
   private pointerLeave = () => {
-    this.hovered = undefined;
+    if (this.hovered !== undefined) {
+      this.hovered = undefined;
+      this.scheduleFrame();
+    }
   };
 
   private keyDown = (event: KeyboardEvent) => {
@@ -758,7 +783,7 @@ export class KnowledgeCloudScene {
 
   /** 转场抓拍前同步补画一帧（不开启 preserveDrawingBuffer），避免抓到清空后的黑帧。 */
   renderFrameForTransition() {
-    if (this.disposed || this.glReleased) return;
+    if (this.disposed || this.glReleased || this.contextLost) return;
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -769,11 +794,52 @@ export class KnowledgeCloudScene {
     this.frame = 0;
   }
 
+  private scheduleFrame() {
+    if (this.disposed || this.pausedForTransition || this.contextLost || this.hidden) return;
+    if (this.frame === 0) {
+      this.lastFrame = performance.now();
+      this.frame = requestAnimationFrame(this.animate);
+    }
+  }
+
+  private handleControlChange = () => {
+    this.scheduleFrame();
+  };
+
+  private handleContextLost = (event: Event) => {
+    event.preventDefault();
+    this.contextLost = true;
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.onContextLossChange?.(true);
+  };
+
+  private handleContextRestored = () => {
+    this.contextLost = false;
+    this.onContextLossChange?.(false);
+    this.scheduleFrame();
+  };
+
+  private handleVisibilityChange = () => {
+    this.hidden = document.visibilityState === "hidden";
+    if (this.hidden) {
+      cancelAnimationFrame(this.frame);
+      this.frame = 0;
+    } else {
+      this.scheduleFrame();
+    }
+  };
+
+  private handleReducedMotionChange = () => {
+    this.controls.enableDamping = !this.reducedMotion.matches;
+    this.scheduleFrame();
+  };
+
   private animate = () => {
-    if (this.pausedForTransition) return;
-    this.frame = requestAnimationFrame(this.animate);
+    this.frame = 0;
+    if (this.pausedForTransition || this.disposed || this.contextLost || this.hidden) return;
     const now = performance.now();
-    const elapsed = (now - this.lastFrame) / 1000;
+    const elapsed = Math.min(0.25, Math.max(0, (now - this.lastFrame) / 1000));
     this.lastFrame = now;
 
     if (this.transition) {
@@ -874,6 +940,9 @@ export class KnowledgeCloudScene {
 
     this.renderer.render(this.scene, this.camera);
     this.projectLabels();
+    if (!this.reducedMotion.matches || this.transition || this.isDragging) {
+      this.frame = requestAnimationFrame(this.animate);
+    }
   };
 
   private clearContent() {
@@ -911,9 +980,20 @@ export class KnowledgeCloudScene {
     this.resize.disconnect();
     this.controls.removeEventListener("start", this.handleControlStart);
     this.controls.removeEventListener("end", this.handleControlEnd);
+    this.controls.removeEventListener("change", this.handleControlChange);
     this.controls.dispose();
     this.themeObserver.disconnect();
     this.darkScheme.removeEventListener("change", this.updateTheme);
+    this.reducedMotion.removeEventListener("change", this.handleReducedMotionChange);
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.renderer.domElement.removeEventListener("pointerdown", this.pointerDown);
+    this.renderer.domElement.removeEventListener("pointerup", this.pointerUp);
+    this.renderer.domElement.removeEventListener("pointercancel", this.pointerCancel);
+    this.renderer.domElement.removeEventListener("pointermove", this.pointerMove);
+    this.renderer.domElement.removeEventListener("pointerleave", this.pointerLeave);
+    this.renderer.domElement.removeEventListener("keydown", this.keyDown);
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.renderer.domElement.removeEventListener("webglcontextrestored", this.handleContextRestored);
     this.renderer.domElement.remove();
     this.overlay.remove();
     const generation = this.generation;

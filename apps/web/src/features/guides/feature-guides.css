@@ -282,9 +282,14 @@
   background: var(--surface-subtle);
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: safe center;
   gap: 10px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.feature-guide-card > * {
+  flex-shrink: 0;
 }
 
 .feature-guide-card__eyebrow {

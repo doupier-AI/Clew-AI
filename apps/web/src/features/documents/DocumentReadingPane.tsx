@@ -204,6 +204,8 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
     const [dismissedOriginKey, setDismissedOriginKey] = useState<string | null>(null);
     const [dragActive, setDragActive] = useState(false);
     const [submittingTranslation, setSubmittingTranslation] = useState(false);
+    const [retryingImport, setRetryingImport] = useState(false);
+    const lastSelectionRequestRef = useRef<{ anchor: ResearchSelectionAnchor; rect?: SelectionRect } | null>(null);
 
     const dragDepthRef = useRef(0);
     const readingRef = useRef<HTMLDivElement>(null);
@@ -718,6 +720,19 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
         }
         for (const explanation of relevant) {
           const current = existing[explanation.id];
+          if (current && isExplanationStreamActive(current) && explanationStreamsRef.current.has(explanation.id)) {
+            const incomingIsTerminal = !isExplanationStreamActive(explanation);
+            const incomingOlderOrShorter =
+              explanation.updatedAt <= current.updatedAt ||
+              (explanation.status === current.status &&
+                explanation.expanding?.status === current.expanding?.status &&
+                explanation.content.length < current.content.length &&
+                (explanation.expanding?.content.length ?? 0) <= (current.expanding?.content.length ?? 0));
+            if (!incomingIsTerminal && incomingOlderOrShorter) {
+              next[explanation.id] = current;
+              continue;
+            }
+          }
           if (
             !current ||
             explanation.updatedAt !== current.updatedAt ||
@@ -837,7 +852,7 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
         focusDocument,
         explainSelection(anchor, rect) {
           setRestoreDismissed(true);
-          if (anchor.kind !== "snapshot" || !currentContent) return;
+          if (archived || anchor.kind !== "snapshot" || !currentContent) return;
           const block = currentContent.blocks.find((candidate) => candidate.id === anchor.blockId);
           if (!block) return;
           const marker: TermMarker = {
@@ -853,6 +868,7 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
               exact: anchor.exact,
             },
           };
+          lastSelectionRequestRef.current = { anchor, rect };
           void startExplanation(anchor, marker, rect);
         },
         locateSelection(selection) {
@@ -1110,20 +1126,25 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                   <div className="doc-header-actions">
                     {view.document.originalSnapshotId ? (
                       <>
-                        {translating && translation ? (
+                        {!archived && translating && translation ? (
                           <Button
                             variant="ghost"
                             size="sm"
                             onClick={async () => {
-                              await api.cancelDocumentTranslation(translation.id);
-                              await refresh();
+                              setError(undefined);
+                              try {
+                                await api.cancelDocumentTranslation(translation.id);
+                                await refresh();
+                              } catch (cause) {
+                                setError(apiErrorCopy(cause).body);
+                              }
                             }}
                           >
                             取消翻译
                           </Button>
                         ) : null}
 
-                        {translation?.status === "failed" &&
+                        {!archived && translation?.status === "failed" &&
                         (translation.retryable || view.canContinueTranslationWithLatestMethod) ? (
                           <Button
                             variant="ghost"
@@ -1198,40 +1219,42 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                           </div>
                         ) : null}
 
-                        <div className="doc-translate-wrap" ref={translateRef}>
-                          <button
-                            type="button"
-                            className={`tool-icon-btn doc-header-icon-btn${translateMenuOpen ? " is-toggled" : ""}`}
-                            aria-label="翻译选项"
-                            title="翻译与模型选项"
-                            aria-expanded={translateMenuOpen}
-                            onClick={() => setTranslateMenuOpen((open) => !open)}
-                          >
-                            <Icon name="translate" size={15} />
-                          </button>
-                          {translateMenuOpen ? (
-                            <div className="doc-translate-popover" role="menu" aria-label="翻译与模型选项">
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="doc-translate-popover__item"
-                                disabled={submittingTranslation || translating}
-                                onClick={() => void triggerRetranslateOrTranslate()}
-                              >
-                                {!translation && view.document.translationMode === "none" ? "翻译为中文" : "整篇重译"}
-                              </button>
-                              <Link
-                                role="menuitem"
-                                className="doc-translate-popover__link"
-                                to="/settings/ai-model"
-                                state={{ backgroundLocation: location }}
-                                onClick={() => setTranslateMenuOpen(false)}
-                              >
-                                翻译模型设置
-                              </Link>
-                            </div>
-                          ) : null}
-                        </div>
+                        {!archived ? (
+                          <div className="doc-translate-wrap" ref={translateRef}>
+                            <button
+                              type="button"
+                              className={`tool-icon-btn doc-header-icon-btn${translateMenuOpen ? " is-toggled" : ""}`}
+                              aria-label="翻译选项"
+                              title="翻译与模型选项"
+                              aria-expanded={translateMenuOpen}
+                              onClick={() => setTranslateMenuOpen((open) => !open)}
+                            >
+                              <Icon name="translate" size={15} />
+                            </button>
+                            {translateMenuOpen ? (
+                              <div className="doc-translate-popover" role="menu" aria-label="翻译与模型选项">
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="doc-translate-popover__item"
+                                  disabled={submittingTranslation || translating}
+                                  onClick={() => void triggerRetranslateOrTranslate()}
+                                >
+                                  {!translation && view.document.translationMode === "none" ? "翻译为中文" : "整篇重译"}
+                                </button>
+                                <Link
+                                  role="menuitem"
+                                  className="doc-translate-popover__link"
+                                  to="/settings/ai-model"
+                                  state={{ backgroundLocation: location }}
+                                  onClick={() => setTranslateMenuOpen(false)}
+                                >
+                                  翻译模型设置
+                                </Link>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </>
                     ) : null}
 
@@ -1262,16 +1285,66 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                   </div>
                 </div>
 
-                <h2 className="doc-pane-header__title" title={displaySnapshot?.title ?? "正在解析文档"}>
-                  {displaySnapshot?.title ?? "正在解析文档"}
+                <h2
+                  className="doc-pane-header__title"
+                  title={
+                    displaySnapshot?.title ??
+                    (view.document.status === "failed" ||
+                    view.importTask?.status === "failed" ||
+                    view.importTask?.status === "cancelled"
+                      ? "文档解析失败"
+                      : "正在解析文档")
+                  }
+                >
+                  {displaySnapshot?.title ??
+                    (view.document.status === "failed" ||
+                    view.importTask?.status === "failed" ||
+                    view.importTask?.status === "cancelled"
+                      ? "文档解析失败"
+                      : "正在解析文档")}
                 </h2>
               </header>
 
               <div className="doc-status-stack">
                 {!displaySnapshot ? (
-                  <p className="doc-status-banner" role="status">
-                    原文件已保存，解析完成后即可阅读。
-                  </p>
+                  view.document.status === "failed" ||
+                  view.importTask?.status === "failed" ||
+                  view.importTask?.status === "cancelled" ? (
+                    <p className="doc-status-banner doc-status-banner--error" role="alert">
+                      <span>
+                        {view.document.error?.message ??
+                          view.importTask?.error?.message ??
+                          (view.importTask?.status === "cancelled"
+                            ? "文档导入已取消。"
+                            : "文档解析失败，原文件已保存，可重试或重新上传。")}
+                      </span>
+                      {!archived && view.importTask?.status === "failed" && view.importTask.retryable ? (
+                        <button
+                          className="btn-ghost btn-ghost--sm"
+                          type="button"
+                          disabled={retryingImport}
+                          onClick={async () => {
+                            setError(undefined);
+                            setRetryingImport(true);
+                            try {
+                              await api.retryResearchImport(view.document.sessionId, view.importTask!.id);
+                              await refresh();
+                            } catch (cause) {
+                              setError(apiErrorCopy(cause).body);
+                            } finally {
+                              setRetryingImport(false);
+                            }
+                          }}
+                        >
+                          {retryingImport ? "正在重试…" : "重试解析"}
+                        </button>
+                      ) : null}
+                    </p>
+                  ) : (
+                    <p className="doc-status-banner" role="status">
+                      原文件已保存，解析完成后即可阅读。
+                    </p>
+                  )
                 ) : null}
                 {error ? (
                   <p className="doc-status-banner doc-status-banner--error" role="alert">
@@ -1314,13 +1387,18 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                 {view.markerTask?.status === "failed" ? (
                   <p className="doc-status-banner doc-status-banner--error" role="alert">
                     <span>{view.markerTask.error?.message}</span>
-                    {view.markerTask.retryable ? (
+                    {!archived && view.markerTask.retryable ? (
                       <button
                         className="btn-ghost btn-ghost--sm"
                         type="button"
                         onClick={async () => {
-                          await api.retryDocumentMarkers(view.document.id);
-                          await refresh();
+                          setError(undefined);
+                          try {
+                            await api.retryDocumentMarkers(view.document.id);
+                            await refresh();
+                          } catch (cause) {
+                            setError(apiErrorCopy(cause).body);
+                          }
                         }}
                       >
                         重新识别
@@ -1379,41 +1457,69 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                             terms={decoratedMarkers}
                             previews={previewMap}
                             requestErrors={requestErrors}
+                            readOnly={archived}
                             selectedExplanation={selectedExplanation}
                             onDismissSelection={() => setSelectedExplanation(undefined)}
-                            onStart={startMarker}
-                            onRetry={(preview) => {
-                              closeExplanationStream(preview.id);
-                              const scope = explanationScopeRef.current;
-                              void api.retryDocumentExplanation(preview.id).then((next) => {
-                                if (scope !== explanationScopeRef.current) return;
-                                updatePreviews((existing) => ({ ...existing, [next.id]: next }));
-                                connectExplanationStream(next);
-                              });
-                            }}
-                            onExpand={expandExplanation}
-                            onGrow={async (preview) => {
-                              const scope = explanationScopeRef.current;
-                              const child = await api.growDocumentExplanation(preview.id, crypto.randomUUID());
-                              if (scope !== explanationScopeRef.current) return false;
-                              const updatedPreview = { ...preview, conceptNodeId: child.id };
-                              updatePreviews((existing) => ({
-                                ...existing,
-                                [preview.id]: updatedPreview,
-                              }));
-                              updateView((current) => {
-                                const list = current.explanations ?? [];
-                                const exists = list.some((entry) => entry.id === preview.id);
-                                return {
-                                  ...current,
-                                  explanations: exists
-                                    ? list.map((entry) => (entry.id === preview.id ? updatedPreview : entry))
-                                    : [...list, updatedPreview],
-                                };
-                              });
-                              onChildGrown(child);
-                              return true;
-                            }}
+                            onStart={archived ? undefined : startMarker}
+                            onRetrySelection={
+                              archived
+                                ? undefined
+                                : (marker) => {
+                                    const last = lastSelectionRequestRef.current;
+                                    if (last && last.anchor.exact === marker.text) {
+                                      void startExplanation(last.anchor, marker, last.rect);
+                                    } else {
+                                      startMarker(displaySnapshot.id, marker);
+                                    }
+                                  }
+                            }
+                            onRetry={
+                              archived
+                                ? undefined
+                                : (preview) => {
+                                    closeExplanationStream(preview.id);
+                                    const scope = explanationScopeRef.current;
+                                    void api
+                                      .retryDocumentExplanation(preview.id)
+                                      .then((next) => {
+                                        if (scope !== explanationScopeRef.current) return;
+                                        updatePreviews((existing) => ({ ...existing, [next.id]: next }));
+                                        connectExplanationStream(next);
+                                      })
+                                      .catch((cause) => {
+                                        if (scope === explanationScopeRef.current) {
+                                          setError(apiErrorCopy(cause).body);
+                                        }
+                                      });
+                                  }
+                            }
+                            onExpand={archived ? undefined : expandExplanation}
+                            onGrow={
+                              archived
+                                ? undefined
+                                : async (preview) => {
+                                    const scope = explanationScopeRef.current;
+                                    const child = await api.growDocumentExplanation(preview.id, crypto.randomUUID());
+                                    if (scope !== explanationScopeRef.current) return false;
+                                    const updatedPreview = { ...preview, conceptNodeId: child.id };
+                                    updatePreviews((existing) => ({
+                                      ...existing,
+                                      [preview.id]: updatedPreview,
+                                    }));
+                                    updateView((current) => {
+                                      const list = current.explanations ?? [];
+                                      const exists = list.some((entry) => entry.id === preview.id);
+                                      return {
+                                        ...current,
+                                        explanations: exists
+                                          ? list.map((entry) => (entry.id === preview.id ? updatedPreview : entry))
+                                          : [...list, updatedPreview],
+                                      };
+                                    });
+                                    onChildGrown(child);
+                                    return true;
+                                  }
+                            }
                           >
                             <article
                               ref={articleRef}
@@ -1444,7 +1550,15 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
                     </>
                   ) : (
                     <div className="reading-sheet">
-                      <p>正在解析文档…</p>
+                      <p>
+                        {view.document.status === "failed" ||
+                        view.importTask?.status === "failed" ||
+                        view.importTask?.status === "cancelled"
+                          ? (view.document.error?.message ??
+                            view.importTask?.error?.message ??
+                            (view.importTask?.status === "cancelled" ? "文档导入已取消。" : "文档解析失败。"))
+                          : "正在解析文档…"}
+                      </p>
                     </div>
                   )}
                 </div>

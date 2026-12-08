@@ -147,6 +147,7 @@
 
 .reading-sheet .reading__table {
   width: 100%;
+  min-width: max-content;
   border-collapse: collapse;
   font-family: var(--font-sans);
   font-size: 13px;
@@ -163,7 +164,11 @@
   border-right: 1px solid var(--line);
   text-align: left;
   vertical-align: top;
-  min-width: 4rem;
+  min-width: 6.5rem;
+  max-width: 24rem;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .reading-sheet .reading__table tr:last-child > :is(th, td) {

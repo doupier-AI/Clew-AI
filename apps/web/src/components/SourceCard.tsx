@@ -15,7 +15,8 @@ export interface SourceCardProps {
 
 /** 悬停/聚焦时显示的来源预览卡片。纯展示组件，由调用方通过 createPortal 挂到 body。 */
 export function SourceCard({ source, index, top, left, placement, onClose, onEnter, onLeave, overlayRef }: SourceCardProps) {
-  const hostname = source.url ? safeHostname(source.url) : undefined;
+  const safeUrl = safeHttpUrl(source.url);
+  const hostname = safeUrl ? safeHostname(safeUrl) : undefined;
   const snippet = source.snippet ? truncate(source.snippet, 200) : undefined;
 
   return (
@@ -42,9 +43,9 @@ export function SourceCard({ source, index, top, left, placement, onClose, onEnt
         <p className="source-card__title">{source.title || "来源元数据不足"}</p>
         {snippet ? <p className="source-card__snippet">{snippet}</p> : null}
         {source.publishedAt ? <p className="source-card__published">{source.publishedAt}</p> : null}
-        {source.url ? (
+        {safeUrl ? (
           <a
-            href={source.url}
+            href={safeUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="source-card__link"
@@ -58,6 +59,16 @@ export function SourceCard({ source, index, top, left, placement, onClose, onEnt
       </div>
     </div>
   );
+}
+
+function safeHttpUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function safeHostname(raw: string): string | undefined {

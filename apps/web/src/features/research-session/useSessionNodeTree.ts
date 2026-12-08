@@ -31,6 +31,7 @@ export function useSessionNodeTree(
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
   const latestReqRef = useRef(0);
+  const autoRefetchedMissingKeyRef = useRef<string | null>(null);
 
   // Synchronous session isolation so switching to an uncached session never bleeds the previous session's tree (G6).
   const items =
@@ -92,12 +93,20 @@ export function useSessionNodeTree(
     };
   }, [api, sessionId, nonce]);
 
-  // If navigation reaches a newly created node before a tree refresh completed, re-fetch automatically.
+  // If navigation reaches a newly created node before a tree refresh completed, re-fetch automatically (at most once per sessionId:activeNodeId).
   useEffect(() => {
     if (!sessionId || !activeNodeId || typeof api.getResearchSessionNodeTree !== "function") return;
-    if (items.length > 0 && !items.some((entry) => entry.node.id === activeNodeId)) {
-      refresh();
+    if (items.length === 0) return;
+    const missingKey = `${sessionId}:${activeNodeId}`;
+    if (items.some((entry) => entry.node.id === activeNodeId)) {
+      if (autoRefetchedMissingKeyRef.current === missingKey) {
+        autoRefetchedMissingKeyRef.current = null;
+      }
+      return;
     }
+    if (autoRefetchedMissingKeyRef.current === missingKey) return;
+    autoRefetchedMissingKeyRef.current = missingKey;
+    refresh();
   }, [api, sessionId, activeNodeId, items, refresh]);
 
   useEffect(() => {

@@ -73,8 +73,12 @@ export function hasActiveDocumentTasks(view: ResearchDocumentView | undefined): 
 /** 判断文档主状态是否仍在轮询期（导入、翻译或弱标记进行中）。 */
 export function hasPendingDocumentStatus(view: ResearchDocumentView | undefined): boolean {
   if (!view) return false;
+  const importPending =
+    view.document.status === "importing" &&
+    view.importTask?.status !== "failed" &&
+    view.importTask?.status !== "cancelled";
   return (
-    view.document.status === "importing" ||
+    importPending ||
     view.translationTask?.status === "queued" ||
     view.translationTask?.status === "running" ||
     view.markerTask?.status === "queued" ||

@@ -357,6 +357,16 @@ export async function writeCachedContentSnapshot(
   );
 }
 
+/** Delete a single cached ResearchContentView scoped by `(sessionId, snapshotId)` in the active partition. */
+export async function deleteCachedContentSnapshot(sessionId: string, snapshotId: string): Promise<void> {
+  if (!sessionId || !snapshotId) return;
+  const partition = getCachePartitionKey();
+  if (!partition) return;
+  await runWriteTransaction(partition, (store) => {
+    store.delete([partition, "contentSnapshot", `${sessionId}:${snapshotId}`]);
+  });
+}
+
 /** Delete all cached entries for a partition via IDBKeyRange transaction without deleting the database. */
 export async function clearPartitionCache(partition?: string): Promise<void> {
   const target = partition ?? getCachePartitionKey();
@@ -387,11 +397,25 @@ export function resetLocalReadCacheForTests(): void {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener(WEBSITE_DRAFTS_CLEARED_EVENT, () => {
+  window.addEventListener(WEBSITE_DRAFTS_CLEARED_EVENT, (event: Event) => {
+    const detail = (event as CustomEvent<{ previousOwnerId?: string }>).detail;
+    const explicitPrev = typeof detail?.previousOwnerId === "string" && detail.previousOwnerId.trim()
+      ? `user:${detail.previousOwnerId.trim()}`
+      : undefined;
     const current = getCachePartitionKey();
     const last = getLastWebsitePartitionKey();
     clearLastWebsitePartitionKey();
-    if (current) void clearPartitionCache(current);
-    if (last && last !== current) void clearPartitionCache(last);
+    const targets = new Set<string>();
+    if (explicitPrev) {
+      targets.add(explicitPrev);
+      // 显式换号清理时仅清理被替换/退出的旧账号分区，不误清刚切入的新账号或本地分区。
+      if (last && last !== current) targets.add(last);
+    } else {
+      if (current) targets.add(current);
+      if (last && last !== current) targets.add(last);
+    }
+    for (const partition of targets) {
+      void clearPartitionCache(partition);
+    }
   });
 }

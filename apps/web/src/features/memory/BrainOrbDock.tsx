@@ -198,15 +198,11 @@ export function BrainOrbDock() {
               node.glow = prev.glow;
               node.isNew = prev.isNew;
             }
-            knownIdsRef.current.add(node.id);
           }
+          knownIdsRef.current = new Set(units.map((unit) => unit.id));
           graphRef.current = nextGraph;
           wakeOrbRef.current?.();
-          setCount((prev) => Math.max(units.length, prev !== null && knownIdsRef.current.size > units.length ? knownIdsRef.current.size : units.length));
-          if (units.length === 0) {
-            knownIdsRef.current.clear();
-            setCount(0);
-          }
+          setCount(units.length);
         },
         () => undefined,
       );

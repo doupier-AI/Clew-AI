@@ -128,6 +128,7 @@ export function ResearchMapLandingPage() {
   const [projects, setProjects] = useState<ProjectRecord[] | null>(() => initialMapCache.projects ?? null);
   const [error, setError] = useState<unknown>(null);
   const [projectError, setProjectError] = useState<unknown>(null);
+  const [refreshError, setRefreshError] = useState<unknown>(null);
   const [updating, setUpdating] = useState(!initialMapCache.observation);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [filterEntry, setFilterEntry] = useState(() => ({ entryKey: mapEntryKey, value: DEFAULT_RESEARCH_MAP_FILTER_STATE }));
@@ -297,7 +298,10 @@ export function ResearchMapLandingPage() {
           setFilters((current) => reconcileResearchMapFilterProjects(current, sorted.map((project) => project.id)));
         },
         (nextError) => {
-          if (!stale && !hasCachedProjects) setProjectError(nextError);
+          if (!stale) {
+            if (!hasCachedProjects) setProjectError(nextError);
+            else setRefreshError(nextError);
+          }
         },
       );
     };
@@ -315,13 +319,14 @@ export function ResearchMapLandingPage() {
   }, [api, reloadNonce, setFilters]);
 
   useEffect(() => {
-    if (!projectsReady || !serializedFilters.valid) {
+    if (!projectsReady) {
       setUpdating(false);
       return;
     }
     let stale = false;
     let cancelIdleWait: (() => void) | undefined;
     setError(null);
+    setRefreshError(null);
     const hasCachedObservation = Boolean(getCachedMapData(api).observation);
     if (!hasCachedObservation) setUpdating(true);
     const runFetch = () => {
@@ -329,13 +334,15 @@ export function ResearchMapLandingPage() {
         (observation) => {
           if (!stale) {
             setCachedMapObservation(api, observation);
-            setObservationEntry({ entryKey: mapEntryKey, filters: serializedFilters.state, value: observation });
+            setObservationEntry({ entryKey: mapEntryKey, filters: DEFAULT_RESEARCH_MAP_FILTER_STATE, value: observation });
+            setRefreshError(null);
             setUpdating(false);
           }
         },
         (error) => {
           if (!stale) {
             if (!hasCachedObservation) setError(error);
+            else setRefreshError(error);
             setUpdating(false);
           }
         },
@@ -352,7 +359,7 @@ export function ResearchMapLandingPage() {
       stale = true;
       cancelIdleWait?.();
     };
-  }, [api, mapEntryKey, projectsReady, reloadNonce, serializedFilters]);
+  }, [api, mapEntryKey, projectsReady, reloadNonce]);
 
   if ((!observation || !projects) && !projectError && !error) {
     return (
@@ -480,6 +487,14 @@ export function ResearchMapLandingPage() {
       ) : null}
 
       {updating ? <div className="map-update-status" role="status">正在更新地图…</div> : null}
+      {!updating && refreshError ? (
+        <div className="map-update-status" role="alert">
+          <span>图谱刷新失败，当前显示缓存数据。</span>
+          <button type="button" className="btn-ghost btn-ghost--sm" onClick={() => setReloadNonce((nonce) => nonce + 1)}>
+            重试
+          </button>
+        </div>
+      ) : null}
 
       {activeTool === "search" || activeTool === "filters" ? (
         <div

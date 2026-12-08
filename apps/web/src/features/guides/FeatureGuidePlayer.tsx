@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FeatureGuideId } from "@clew/capture-contracts";
 import { usePrefersReducedMotion } from "../../app/usePrefersReducedMotion";
 import { Icon, IconButton } from "../../components/ui";
@@ -147,6 +147,17 @@ export function FeatureGuidePlayer({
     }
   }, [mediaKey]);
 
+  const handleVideoError = useCallback(
+    (event: SyntheticEvent<HTMLVideoElement>) => {
+      // 忽略子 <source> 冒泡上来的 error（由末位 <source> 的 handleLastSourceError 兜底），避免首位 WebM 失败时提前放弃 MP4 回退。
+      if (event.target !== event.currentTarget) return;
+      setIsPlaying(false);
+      setHasEnded(false);
+      setFallbackState({ key: mediaKey, level: "poster" });
+    },
+    [mediaKey],
+  );
+
   const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   return (
@@ -186,6 +197,7 @@ export function FeatureGuidePlayer({
               poster={media.posterUrl}
               aria-label={`${meta.title}功能演示视频`}
               onClick={togglePlay}
+              onError={handleVideoError}
               onLoadedMetadata={(event) => {
                 const dur = event.currentTarget.duration;
                 if (Number.isFinite(dur) && dur > 0) setDuration(dur);

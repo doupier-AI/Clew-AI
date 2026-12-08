@@ -107,6 +107,37 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(maximum, value));
 }
 
+function charVisualUnits(character: string): number {
+  return (character.codePointAt(0) ?? 0) > 255 ? 1 : 0.58;
+}
+
+/** 将超长节点标题约束为最多两行（窄屏更紧凑），避免 SVG 画布文字溢出视口或遮挡邻近节点。 */
+function formatCanvasNodeTitle(label: string, maxUnitsPerLine: number): [string, string | undefined] {
+  const trimmed = label.trim();
+  if (!trimmed) return ["", undefined];
+  const chars = [...trimmed];
+  const takeLine = (startIndex: number, budget: number): { text: string; nextIndex: number } => {
+    let units = 0;
+    let end = startIndex;
+    while (end < chars.length) {
+      const w = charVisualUnits(chars[end]!);
+      if (end > startIndex && units + w > budget) break;
+      units += w;
+      end += 1;
+    }
+    return { text: chars.slice(startIndex, end).join(""), nextIndex: end };
+  };
+
+  const first = takeLine(0, maxUnitsPerLine);
+  if (first.nextIndex >= chars.length) return [first.text, undefined];
+
+  const second = takeLine(first.nextIndex, maxUnitsPerLine);
+  if (second.nextIndex >= chars.length) return [first.text, second.text];
+
+  const secondClamped = takeLine(first.nextIndex, Math.max(2, maxUnitsPerLine - 1));
+  return [first.text, `${secondClamped.text.trimEnd()}…`];
+}
+
 function nodeRadius(_summary: ResearchGraphObservationNode, scale: number, screenUnit: number): number {
   return 7 * clamp(scale, 0.1, 2) * screenUnit;
 }
@@ -262,6 +293,7 @@ export function GlobalResearchMap({
 }: GlobalResearchMapProps) {
   const initialAspectRatioRef = useRef(typeof window === "undefined" ? 16 / 9 : window.innerWidth / Math.max(1, window.innerHeight));
   const [canvasAspectRatio, setCanvasAspectRatio] = useState(initialAspectRatioRef.current);
+  const [canvasWidth, setCanvasWidth] = useState(typeof window === "undefined" ? 1280 : window.innerWidth);
   const layoutObservation = baseObservation ?? observation;
   const { positions, framingPositions, active: nodePhysicsActive, engine: physicsEngine, publish: publishPhysics, start: startPhysics } = useResearchMapPhysics(
     layoutObservation,
@@ -273,7 +305,13 @@ export function GlobalResearchMap({
     onPositionsSettled,
   );
   const persistPositions = positions;
-  const defaultViewBox = useMemo(() => fitViewBoxToPoints(framingPositions.values(), canvasAspectRatio), [canvasAspectRatio, framingPositions]);
+  const horizontalFitPadding = canvasAspectRatio < 1
+    ? Math.round(180 / Math.max(0.42, canvasAspectRatio))
+    : 180;
+  const defaultViewBox = useMemo(
+    () => fitViewBoxToPoints(framingPositions.values(), canvasAspectRatio, horizontalFitPadding),
+    [canvasAspectRatio, framingPositions, horizontalFitPadding],
+  );
   const world = { width: defaultViewBox.width, height: defaultViewBox.height };
   const visibleNodeIds = useMemo(() => new Set(observation.nodes.map((item) => item.node.id)), [observation.nodes]);
   const [viewBox, setViewBox] = useState<ViewBoxState>(defaultViewBox);
@@ -328,6 +366,7 @@ export function GlobalResearchMap({
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const next = rect.width / rect.height;
     setCanvasAspectRatio((current) => Math.abs(current - next) < 0.001 ? current : next);
+    setCanvasWidth((current) => Math.abs(current - rect.width) < 1 ? current : rect.width);
   }, []);
   useLayoutEffect(updateTitleUserFontSize, [updateTitleUserFontSize, viewBox]);
   const previousFramingRef = useRef(framingPositions);
@@ -378,22 +417,29 @@ export function GlobalResearchMap({
   const zoomScale = viewBox.width > 0 && Number.isFinite(viewBox.width) ? world.width / viewBox.width : 1;
   const focusedNodeId = observation.focusNodeId;
   const focusSummary = focusedNodeId ? observation.nodes.find((summary) => summary.node.id === focusedNodeId) : undefined;
+  const maxLabelUnitsPerLine = canvasWidth < 520 ? 9 : canvasWidth < 800 ? 13 : 18;
   const labelSlotsRef = useRef(new Map<string, number>());
   const labelOffsets = useMemo(() => {
     if (!focusedNodeId) { labelSlotsRef.current.clear(); return new Map<string, GraphPoint>(); }
-    const widthOf = (text: string, size: number) => [...text].reduce((sum, character) => sum + (character.codePointAt(0)! > 255 ? 1 : .6) * size, 0);
+    const widthOf = (text: string, size: number) => [...text].reduce((sum, character) => sum + charVisualUnits(character) * size, 0);
     const nodes = observation.nodes.filter((summary) => summary.node.id === focusedNodeId || summary.connectivity === "connected")
       .sort((a, b) => Number(b.node.id === focusedNodeId) - Number(a.node.id === focusedNodeId))
       .flatMap((summary) => {
         const point = positions.get(summary.node.id);
         if (!point) return [];
         const annotations = [externalScopePresentation(summary)?.label].filter((label): label is string => Boolean(label));
-        const width = Math.max(widthOf(summary.label, titleUserFontSize), ...annotations.map((label) => widthOf(label, titleUserFontSize * 10 / 13)));
+        const [primaryLine, secondaryLine] = formatCanvasNodeTitle(summary.label, maxLabelUnitsPerLine);
+        const titleWidth = Math.max(
+          widthOf(primaryLine, titleUserFontSize),
+          secondaryLine ? widthOf(secondaryLine, titleUserFontSize) : 0,
+        );
+        const width = Math.max(titleWidth, ...annotations.map((label) => widthOf(label, titleUserFontSize * 10 / 13)));
         const radius = nodeRadius(summary, nodeScale, screenUnit);
-        return [{ id: summary.node.id, point, radius, width, height: 14 * screenUnit + annotations.length * titleUserFontSize * 1.7, top: radius + 5 * screenUnit }];
+        const titleLinesCount = secondaryLine ? 2 : 1;
+        return [{ id: summary.node.id, point, radius, width, height: titleLinesCount * 14 * screenUnit + annotations.length * titleUserFontSize * 1.7, top: radius + 5 * screenUnit }];
       });
     return placeResearchMapLabels(nodes, labelSlotsRef.current, screenUnit);
-  }, [focusedNodeId, observation.nodes, positions, titleUserFontSize, nodeScale, screenUnit]);
+  }, [focusedNodeId, maxLabelUnitsPerLine, observation.nodes, positions, titleUserFontSize, nodeScale, screenUnit]);
 
   useEffect(() => {
     if (resolvedRovingNodeId !== rovingNodeId) setRovingNodeId(resolvedRovingNodeId);
@@ -873,7 +919,7 @@ export function GlobalResearchMap({
                 <title>{summary.label}{rootNode ? "，根节点" : ""}，{nodeStatus(summary)}</title>
                 <g className={labelOffset ? "global-map__focus-labels" : undefined} transform={labelOffset ? `translate(${labelOffset.x} ${labelOffset.y})` : undefined}>
                   <ResearchMapNodeLabelStack
-                    title={[summary.label, undefined]}
+                    title={formatCanvasNodeTitle(summary.label, maxLabelUnitsPerLine)}
                     titleFontSize={titleUserFontSize}
                     startY={radius + 16 * screenUnit}
                     scopeLabel={externalScope?.label}
@@ -896,7 +942,7 @@ export function GlobalResearchMap({
             const isFork = kind === "fork";
             const turnMeta = isFork ? forkTurnSummary(summary) : undefined;
             return (
-              <li key={summary.node.id}>
+              <li key={summary.node.id} className="global-map__list-row">
                 <button
                   ref={(element) => { if (element) listNodeRefs.current.set(summary.node.id, element); else listNodeRefs.current.delete(summary.node.id); }}
                   type="button"
@@ -941,6 +987,19 @@ export function GlobalResearchMap({
                     {externalScope ? <span className="global-map__scope-badge">{externalScope.label}</span> : null}
                   </span>
                 </button>
+                <Link
+                  className="global-map__list-open"
+                  to={nodeHref(summary.node.id)}
+                  aria-label={`打开节点：${summary.label}`}
+                  onClick={(event) => {
+                    if (!onOpenNode || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    cancelPendingFocus();
+                    onOpenNode(summary.node.id);
+                  }}
+                >
+                  打开
+                </Link>
               </li>
             );
           })}

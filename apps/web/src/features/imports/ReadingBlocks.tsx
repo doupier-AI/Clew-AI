@@ -108,6 +108,7 @@ const ReadingBlockBody = memo(
               <MarkdownContent
                 text={block.text}
                 terms={blockTerms}
+                termMarkerMode="passive"
                 documentImages={documentImages}
                 highlights={highlights}
               />

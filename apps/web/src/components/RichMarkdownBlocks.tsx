@@ -1,5 +1,6 @@
 import { isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./ui";
+import { ErrorBoundary } from "./ErrorBoundary";
 import {
   renderMarkdownVisibleHighlights,
   useMarkdownRenderContext,
@@ -32,7 +33,7 @@ const SUPPORTED_LANGUAGES = new Set([
 const HIGHLIGHT_MAX_SOURCE_CHARS = 100_000;
 const MERMAID_MAX_CHARACTERS = 20_000;
 const MERMAID_MAX_LINES = 300;
-const MERMAID_UNSAFE_DIRECTIVE = /(?:javascript:|data:|https?:\/\/|%%\s*\{\s*init|(?:^|\n)\s*click\s+)/i;
+const MERMAID_UNSAFE_DIRECTIVE = /(?:javascript:|data:|https?:\/\/|url\s*\(\s*['"]?\s*\/\/|@import\b|%%\s*\{\s*init|(?:^|\n)\s*click\s+)/i;
 const MERMAID_SAFE_BR = /<br\s*\/?>/gi;
 const MERMAID_HTML_TAG = /<\/?\s*(?:a|audio|b|body|br|button|canvas|div|em|embed|foreignobject|form|frame|h[1-6]|html|i|iframe|img|image|input|link|math|meta|object|option|p|script|select|source|span|strong|style|svg|table|tbody|td|textarea|tfoot|th|thead|tr|u|video)\b/i;
 let mermaidRenderSequence = 0;
@@ -217,10 +218,18 @@ export function MarkdownPre({
   const source = nodeText(codeNode).replace(/\n$/, "");
   const unclosed = fenceUnclosedProp === "true" || fenceUnclosedProp === true;
   if (language === "mermaid") {
-    return <MermaidBlock source={source} unclosed={unclosed} trailing={trailing} />;
+    return (
+      <ErrorBoundary variant="block" resetKey={source} title="Mermaid 图表渲染异常">
+        <MermaidBlock source={source} unclosed={unclosed} trailing={trailing} />
+      </ErrorBoundary>
+    );
   }
   if (language === "viz") {
-    return <VizBlock source={source} unclosed={unclosed} trailing={trailing} />;
+    return (
+      <ErrorBoundary variant="block" resetKey={source} title="可视化区块渲染异常">
+        <VizBlock source={source} unclosed={unclosed} trailing={trailing} />
+      </ErrorBoundary>
+    );
   }
   // Syntax colouring replaces the parser's code children. Carry their exact
   // selection marks across that replacement without changing copyable text.
@@ -249,12 +258,23 @@ export function MarkdownPre({
   return trailing.length > 0 ? <>{block}{trailing}</> : block;
 }
 
+function hasUnsafeMermaidFrontmatter(source: string): boolean {
+  const lines = source.split("\n");
+  if (lines[0]?.trim() !== "---") return false;
+  for (let i = 1; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed === "---") return false;
+    if (/^(?:config|themeCSS|securityLevel|secure|htmlLabels)\s*:/i.test(trimmed)) return true;
+  }
+  return false;
+}
+
 function validateMermaid(source: string): string | undefined {
   if (!source.trim()) return "图表源码为空";
   if (source.length > MERMAID_MAX_CHARACTERS) return "图表源码过长";
   if (source.split("\n").length > MERMAID_MAX_LINES) return "图表复杂度超过限制";
   const htmlCheckCopy = source.replace(MERMAID_SAFE_BR, " ");
-  if (MERMAID_UNSAFE_DIRECTIVE.test(source) || MERMAID_HTML_TAG.test(htmlCheckCopy)) {
+  if (hasUnsafeMermaidFrontmatter(source) || MERMAID_UNSAFE_DIRECTIVE.test(source) || MERMAID_HTML_TAG.test(htmlCheckCopy)) {
     return "图表包含不允许的 HTML、链接、点击或外部资源指令";
   }
   return undefined;
@@ -460,7 +480,7 @@ function sanitizeMermaidSvg(
 ): { svg: string; naturalSize?: MermaidNaturalSize } | undefined {
   const documentNode = new DOMParser().parseFromString(svg, "image/svg+xml");
   if (documentNode.querySelector("parsererror")) return undefined;
-  documentNode.querySelectorAll("script, foreignObject, a, image").forEach((node) => node.remove());
+  documentNode.querySelectorAll("script, foreignObject, a, image, feImage, use, animate, set, iframe, object, embed").forEach((node) => node.remove());
   for (const style of documentNode.querySelectorAll("style")) {
     if (/(?:@import|javascript:|expression\s*\(|url\s*\(\s*['"]?\s*(?:https?:|\/\/|data:))/i.test(style.textContent ?? "")) {
       style.remove();
@@ -470,7 +490,14 @@ function sanitizeMermaidSvg(
     for (const attribute of [...element.attributes]) {
       const name = attribute.name.toLowerCase();
       const value = attribute.value.trim().toLowerCase();
-      if (name.startsWith("on") || name === "href" || name === "xlink:href" || value.includes("javascript:") || /url\s*\(\s*https?:/i.test(value)) {
+      if (
+        name.startsWith("on")
+        || name === "href"
+        || name === "xlink:href"
+        || value.includes("javascript:")
+        || value.includes("expression(")
+        || /url\s*\(\s*['"]?\s*(?:https?:|\/\/|data:)/i.test(value)
+      ) {
         element.removeAttribute(attribute.name);
       }
     }
@@ -665,6 +692,7 @@ function queueMermaidRender(source: string, scheme: MermaidColorScheme): Promise
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: "strict",
+        secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels", "themeCSS", "themeVariables", "flowchart"],
         htmlLabels: false,
         theme: "base",
         themeVariables: mermaidThemeVariables(scheme),

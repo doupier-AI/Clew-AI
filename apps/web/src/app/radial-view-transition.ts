@@ -51,6 +51,7 @@ const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 /** 一次性定位/来源返回查询参数：消费后或记录 returnTo 时必须剥离，防止返回后重复触发高亮与滚屏。 */
 const ONE_SHOT_LOCATION_PARAMS = [
+  "invite",
   "sel",
   "sourceMessage",
   "sourceVersion",
@@ -62,6 +63,10 @@ const ONE_SHOT_LOCATION_PARAMS = [
   "fragmentStart",
   "fragmentEnd",
   "explanation",
+  "searchMessage",
+  "searchHash",
+  "searchStart",
+  "searchEnd",
 ] as const;
 
 const rememberedEntries = new Map<string, RadialEntryMemory>();
@@ -336,9 +341,20 @@ export function runRadialViewTransition(options: RadialViewTransitionOptions): P
 
   const id = ++sequence;
   let cleaned = false;
+  let onReadyCalled = false;
+  let fallbackTimer: number | undefined;
+  const emitReadyOnce = () => {
+    if (onReadyCalled) return;
+    onReadyCalled = true;
+    options.onReady?.();
+  };
   const cleanup = (superseded = false) => {
     if (cleaned) return;
     cleaned = true;
+    if (fallbackTimer !== undefined) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = undefined;
+    }
     if (activeTransition?.id === id) {
       activeTransition = null;
     }
@@ -384,15 +400,25 @@ export function runRadialViewTransition(options: RadialViewTransitionOptions): P
   } catch {
     cleanup(false);
     if (!domUpdated) options.updateDom();
-    options.onReady?.();
+    emitReadyOnce();
     return Promise.resolve();
   }
 
-  const finishedPromise = Promise.resolve(transition.finished)
+  let resolveFinished!: () => void;
+  const finishedPromise = new Promise<void>((resolve) => {
+    resolveFinished = resolve;
+  });
+  const finishAndCleanup = () => {
+    const wasActive = !cleaned && activeTransition?.id === id;
+    cleanup(false);
+    if (wasActive) emitReadyOnce();
+    resolveFinished();
+  };
+  fallbackTimer = window.setTimeout(finishAndCleanup, Math.max(durationMs + 1_200, 2_000));
+
+  void Promise.resolve(transition.finished)
     .catch(() => undefined)
-    .then(() => {
-      cleanup(false);
-    });
+    .then(finishAndCleanup);
 
   const record: ActiveRadialTransition = {
     id,
@@ -400,7 +426,10 @@ export function runRadialViewTransition(options: RadialViewTransitionOptions): P
     target: options.target,
     transition,
     promise: finishedPromise,
-    cleanup,
+    cleanup: (superseded = false) => {
+      cleanup(superseded);
+      resolveFinished();
+    },
   };
   activeTransition = record;
   transitionPending = false;
@@ -408,10 +437,12 @@ export function runRadialViewTransition(options: RadialViewTransitionOptions): P
   void Promise.resolve(transition.ready)
     .then(() => {
       if (cleaned || activeTransition?.id !== id) return;
-      options.onReady?.();
+      emitReadyOnce();
     })
     .catch(() => {
-      // 转场被跳过或浏览器中止时直接静默清理
+      if (!cleaned && activeTransition?.id === id) {
+        emitReadyOnce();
+      }
     });
 
   return finishedPromise;

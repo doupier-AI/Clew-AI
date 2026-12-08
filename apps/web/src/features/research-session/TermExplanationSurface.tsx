@@ -30,7 +30,7 @@ interface ExplanationView
   extends Partial<
     Pick<
       ResearchTermPreviewRecord,
-      "id" | "updatedAt" | "webSearch" | "searchStatus" | "mode" | "reasoning" | "expanding" | "expansionError"
+      "id" | "updatedAt" | "webSearch" | "searchStatus" | "mode" | "reasoning" | "expanding" | "expansionError" | "error"
     >
   > {
   status: "queued" | "running" | "completed" | "failed";
@@ -45,6 +45,8 @@ interface TermExplanationSurfaceProps<T extends ExplanationView> {
   explanations?: readonly ExplanationEntry[];
   previews: Record<string, T>;
   requestErrors?: Record<string, string>;
+  /** 只读态（如已归档文档）禁止点击未解释弱标记发起新解释请求，但仍允许查看已有解释。 */
+  readOnly?: boolean;
   onStart?: (contentId: string, marker: TermMarker) => void;
   selectedExplanation?: SelectedExplanation;
   onDismissSelection?: () => void;
@@ -90,6 +92,7 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
   explanations = [],
   previews,
   requestErrors = {},
+  readOnly = false,
   onStart,
   selectedExplanation,
   onDismissSelection,
@@ -130,6 +133,8 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
     setThinkingOpen(false);
   }, []);
   const start = (next: ActiveTerm) => {
+    const existingPreview = previews[termPreviewClientKey(contentId, next.marker)];
+    if (readOnly && !next.explanationKey && !existingPreview) return;
     dismissSelectionRef.current?.();
     pendingWeakMarkGuideRef.current = !next.explanationKey;
     focusOnOpenRef.current = true;
@@ -137,7 +142,7 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
     setCopied(false);
     setThinkingOpen(false);
     setActive(next);
-    if (!next.explanationKey && !previews[termPreviewClientKey(contentId, next.marker)]) onStart?.(contentId, next.marker);
+    if (!next.explanationKey && !existingPreview) onStart?.(contentId, next.marker);
   };
 
   useLayoutEffect(() => {
@@ -555,13 +560,15 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
           ) : null}
           {requestError ? (
             <div className="explain-popover__error">
-              <p className="term-preview-popover__error">解释暂时无法生成，请稍后重试。</p>
+              <p className="term-preview-popover__error">{requestError.trim() || "解释暂时无法生成，请稍后重试。"}</p>
               {selected ? onRetrySelection ? <button type="button" className="btn-ghost btn-ghost--sm" onClick={() => onRetrySelection(active.marker)}>重试</button> : null
                 : onStart ? <button type="button" className="btn-ghost btn-ghost--sm" onClick={() => onStart(contentId, active.marker)}>重试</button> : null}
             </div>
           ) : preview?.status === "failed" ? (
             <div className="explain-popover__error">
-              <p className="term-preview-popover__error">解释生成失败；术语和已生成内容已保留，可以稍后重试。</p>
+              <p className="term-preview-popover__error">
+                {preview.error?.message?.trim() || "解释生成失败；术语和已生成内容已保留，可以稍后重试。"}
+              </p>
               {preview.retryable && onRetry ? <button type="button" className="btn-ghost btn-ghost--sm" onClick={() => onRetry(preview)}>重试</button> : null}
             </div>
           ) : showSkeleton ? (

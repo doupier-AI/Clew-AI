@@ -40,15 +40,26 @@ function LocalCitationMarker({ index, localCitation, href }: LocalCitationMarker
   );
 }
 
+function safeHttpUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function WebCitationMarker({ index, citation, source }: WebCitationMarkerProps) {
   const title = source?.title || "来源记录已失效";
-  const label = source?.url ? `打开来源 ${index}：${title}` : `查看来源 ${index}：${title}`;
+  const safeUrl = safeHttpUrl(source?.url);
+  const label = safeUrl ? `打开来源 ${index}：${title}` : `查看来源 ${index}：${title}`;
   const { state, anchorRef, overlayRef, open: showCard, openForFocus: showCardForFocus, close: hideCard } = useHoverCard();
   const marker = <sup data-citation-marker aria-hidden="true" data-citation-index={index} />;
-  const anchor = source?.url ? (
+  const anchor = safeUrl ? (
     <a
       ref={anchorRef as React.Ref<HTMLAnchorElement>}
-      href={source.url}
+      href={safeUrl}
       target="_blank"
       rel="noopener noreferrer"
       className="citation-marker"
@@ -85,7 +96,7 @@ function WebCitationMarker({ index, citation, source }: WebCitationMarkerProps) 
       {anchor}
       {state.open && source
         ? createPortal(
-            <SourceCard source={source} index={index} top={state.top} left={state.left} placement={state.placement} overlayRef={overlayRef} onClose={hideCard} onEnter={showCard} onLeave={close} />,
+            <SourceCard source={source} index={index} top={state.top} left={state.left} placement={state.placement} overlayRef={overlayRef} onClose={hideCard} onEnter={showCard} onLeave={hideCard} />,
             document.body,
           )
         : null}

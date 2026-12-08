@@ -467,6 +467,7 @@
   width: 264px;
   max-height: 300px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   border-radius: 6px;
   background: var(--surface);
@@ -475,6 +476,10 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.crumb-popover > * {
+  flex-shrink: 0;
 }
 
 .crumb-popover__item {
@@ -2157,11 +2162,18 @@ button.model-status {
 }
 
 .mobile-tree-sheet__list {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px 12px 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.mobile-tree-sheet__list > * {
+  flex-shrink: 0;
 }
 
 .mobile-tree-section {

@@ -15,6 +15,7 @@ import type {
 import {
   DEFAULT_COMPOSER_PREFERENCES,
   deriveMessageBlocks,
+  hashBodyContent,
   messageContentBlockId,
   messageWebSearchResult,
   researchBodyVersionId,
@@ -78,6 +79,7 @@ import { DeckMetaPill } from "./DeckResizeHandles";
 import type { LiveCardWidthStore } from "./useDeckCardWidth";
 import {
   getSavedNodeScrollTop,
+  invalidateCachedNodeEtag,
   invalidateCachedNodeViews,
   invalidateCachedSessionNodes,
   saveNodeScrollTop,
@@ -508,7 +510,7 @@ export function NodeChatPage({
     const hashId = location.hash?.startsWith("#message-")
       ? decodeURIComponent(location.hash.slice("#message-".length))
       : undefined;
-    const targetIds = [hashId, searchParams.get("sourceMessage"), fragmentLocation.focus?.messageId].filter(
+    const targetIds = [hashId, searchParams.get("sourceMessage"), searchParams.get("searchMessage"), fragmentLocation.focus?.messageId].filter(
       (id): id is string => Boolean(id),
     );
     if (targetIds.some((id) => inheritedMessages.some((message) => message.id === id))) {
@@ -848,6 +850,17 @@ export function NodeChatPage({
     ? highlightForMessages(messages, undefined, activeRestoredSelection.anchor, activeRestoredSelection.text)
     : null;
   const sourceMessageId = searchParams.get("sourceMessage");
+  const searchMessageId = searchParams.get("searchMessage");
+  const searchMessageHash = searchParams.get("searchHash");
+  const searchMessageStartParam = searchParams.get("searchStart");
+  const searchMessageEndParam = searchParams.get("searchEnd");
+  const [searchMessageHighlight, setSearchMessageHighlight] = useState<{
+    messageId: string;
+    startOffset: number;
+    endOffset: number;
+  } | null>(null);
+  const [searchMessageFallbackNotice, setSearchMessageFallbackNotice] = useState<string | null>(null);
+  const consumedSearchMessageKeyRef = useRef<string | null>(null);
   const sourceVersion = searchParams.get("sourceVersion");
   const sourceMessage = sourceMessageId ? messages.find((message) => message.id === sourceMessageId) : undefined;
   const sourceUserId = searchParams.get("sourceUser");
@@ -981,6 +994,76 @@ export function NodeChatPage({
     ]);
   }, [isHidden, isDeckTransitioning, sourceMessageCurrent, sourceMessageId, reducedMotion, clearOneShotSearchParams]);
 
+  useEffect(() => {
+    if (isHidden || isDeckTransitioning) return;
+    if (!searchMessageId || view?.node.id !== nodeId) return;
+    const consumeKey = `${location.key}:${nodeId}:${searchMessageId}:${searchMessageHash ?? ""}:${searchMessageStartParam ?? ""}:${searchMessageEndParam ?? ""}`;
+    if (consumedSearchMessageKeyRef.current === consumeKey) return;
+    consumedSearchMessageKeyRef.current = consumeKey;
+    const targetMessage = messages.find((message) => message.id === searchMessageId);
+    const hashMatches = Boolean(
+      targetMessage && (!searchMessageHash || hashBodyContent(targetMessage.content) === searchMessageHash),
+    );
+    if (!targetMessage || !hashMatches) {
+      setSearchMessageHighlight(null);
+      setSearchMessageFallbackNotice("原问题内容已变化或不可用，已回到对应节点，不猜测原位置。");
+      clearOneShotSearchParams(["searchMessage", "searchHash", "searchStart", "searchEnd"]);
+      return;
+    }
+    setSearchMessageFallbackNotice(null);
+    const startOffset = Number.parseInt(searchMessageStartParam ?? "", 10);
+    const endOffset = Number.parseInt(searchMessageEndParam ?? "", 10);
+    if (
+      Number.isInteger(startOffset) &&
+      Number.isInteger(endOffset) &&
+      startOffset >= 0 &&
+      endOffset > startOffset &&
+      endOffset <= targetMessage.content.length
+    ) {
+      setSearchMessageHighlight({ messageId: targetMessage.id, startOffset, endOffset });
+    } else {
+      setSearchMessageHighlight(null);
+    }
+    followBottom.current = false;
+    const targetEl =
+      messagesRef.current?.querySelector<HTMLElement>(`#message-${CSS.escape(searchMessageId)}`) ??
+      document.getElementById(`message-${searchMessageId}`);
+    if (targetEl) {
+      selectionScrollCleanupRef.current?.();
+      selectionScrollCleanupRef.current = scrollElementInContainer({
+        container: messagesRef.current,
+        contentRoot: messagesContentRef.current,
+        target: targetEl,
+        reducedMotion,
+        align: "start",
+      });
+    }
+    if (!reducedMotion) {
+      setReturnFlashMessageId(searchMessageId);
+      if (returnFlashTimerRef.current !== null) window.clearTimeout(returnFlashTimerRef.current);
+      returnFlashTimerRef.current = window.setTimeout(() => {
+        setReturnFlashMessageId((cur) => (cur === searchMessageId ? null : cur));
+        returnFlashTimerRef.current = null;
+      }, 1400);
+    }
+    node.announce("已定位到搜索命中的用户问题");
+    clearOneShotSearchParams(["searchMessage", "searchHash", "searchStart", "searchEnd"]);
+  }, [
+    isHidden,
+    isDeckTransitioning,
+    searchMessageId,
+    searchMessageHash,
+    searchMessageStartParam,
+    searchMessageEndParam,
+    view?.node.id,
+    nodeId,
+    location.key,
+    messages,
+    reducedMotion,
+    node,
+    clearOneShotSearchParams,
+  ]);
+
   // 记忆并恢复每个节点的滚动位置：返父带定位参数时也先同步恢复父卡原 scrollTop，
   // 待切卡动画结束后再从原位平滑滚动至来源片段，避免顶部 0 瞬移或跳底闪烁。
   const scrollRestoredForNodeRef = useRef<string | null>(null);
@@ -989,7 +1072,7 @@ export function NodeChatPage({
     if (scrollRestoredForNodeRef.current === nodeId) return;
     scrollRestoredForNodeRef.current = nodeId;
     const hasOneShotLocate = Boolean(
-      restoreSelectionId || sourceMessageId || searchParams.get("fragment") || explanationMessageId,
+      restoreSelectionId || sourceMessageId || searchMessageId || searchParams.get("fragment") || explanationMessageId,
     );
     const savedTop = getSavedNodeScrollTop(api, nodeId);
     if (savedTop !== undefined) {
@@ -1209,6 +1292,7 @@ export function NodeChatPage({
     try {
       await api.syncResearchNodeFork(nodeId);
       if (!pageActive.current) return;
+      invalidateCachedNodeEtag(api, nodeId);
       const fresh = await api.getResearchNodeView(nodeId);
       if (!pageActive.current) return;
       node.updateView(() => fresh);
@@ -1553,6 +1637,11 @@ export function NodeChatPage({
             原回答版本已变化或不可用，已返回所属聊天，不猜测原位置。
           </p>
         ) : null}
+        {searchMessageFallbackNotice ? (
+          <p className="restore-fallback" role="status">
+            {searchMessageFallbackNotice}
+          </p>
+        ) : null}
       </div>
 
       <div className="direct-chat__reading">
@@ -1870,6 +1959,18 @@ export function NodeChatPage({
                                   currentSnapshotId={readingDocument?.currentSnapshotId}
                                   onLocateSelection={onLocateSelection}
                                 />
+                              ) : searchMessageHighlight?.messageId === message.id &&
+                                searchMessageHighlight.endOffset <= message.content.length ? (
+                                <p>
+                                  {message.content.slice(0, searchMessageHighlight.startOffset)}
+                                  <mark className="selection-mark" data-search-message-mark="true">
+                                    {message.content.slice(
+                                      searchMessageHighlight.startOffset,
+                                      searchMessageHighlight.endOffset,
+                                    )}
+                                  </mark>
+                                  {message.content.slice(searchMessageHighlight.endOffset)}
+                                </p>
                               ) : (
                                 <p>{message.content}</p>
                               )}

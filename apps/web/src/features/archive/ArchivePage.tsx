@@ -110,7 +110,7 @@ export function ArchivePage() {
       await api.updateResearchSession(session.id, { status: "active" });
       setFeedback({ message: `已取消归档「${session.title}」，可在活跃会话列表中继续聊天。`, error: false });
       setReloadNonce((nonce) => nonce + 1);
-      notifySessionsChanged({ sessionIds: [session.id], kind: "updated" });
+      notifySessionsChanged({ sessionIds: [session.id], kind: "unarchived" });
     } catch (error) {
       setFeedback({ message: apiErrorCopy(error).body, error: true });
     }
@@ -135,7 +135,7 @@ export function ArchivePage() {
         await api.updateResearchSession(id, { status: "active" });
         return id;
       }),
-      "updated",
+      "unarchived",
     );
   };
 
@@ -151,7 +151,7 @@ export function ArchivePage() {
     );
   };
 
-  async function finishBatch(operations: Array<Promise<string>>, kind: "updated" | "trashed"): Promise<void> {
+  async function finishBatch(operations: Array<Promise<string>>, kind: "unarchived" | "trashed"): Promise<void> {
     const ids = Array.from(selected);
     const results = await Promise.allSettled(operations);
     const failed = ids.filter((_, index) => results[index]?.status === "rejected");

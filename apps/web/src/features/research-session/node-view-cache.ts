@@ -7,6 +7,7 @@ import {
   writeCachedNodeView,
 } from "../../api/local-read-cache";
 import { WEBSITE_DRAFTS_CLEARED_EVENT } from "../auth/website-session";
+import { SESSIONS_CHANGED_EVENT, type SessionsChangedDetail } from "../navigation/session-events";
 
 interface CachedNodeEntry {
   view: ResearchNodeView;
@@ -78,6 +79,7 @@ const PREFETCH_FRESH_MS = 12_000;
  * 生产环境共用单例 API 客户端实现零骨架切卡与预取；测试环境每个用例自带独立 mock API，天然零串扰。
  */
 let buckets = new WeakMap<object, NodeCacheBucket>();
+const trackedApis = new Set<WeakRef<object>>();
 const activePrefetchBuckets = new Set<NodeCacheBucket>();
 let cacheGeneration = 0;
 const sessionInvalidationListeners = new Set<(api: object, sessionId: string) => void>();
@@ -103,12 +105,44 @@ export function clearNodeViewCache(): void {
     cancelUnpromotedBucketPrefetches(bucket);
   }
   activePrefetchBuckets.clear();
+  trackedApis.clear();
   buckets = new WeakMap<object, NodeCacheBucket>();
   void clearPartitionCache();
 }
 
+const SESSION_LIFECYCLE_INVALIDATION_KINDS = new Set<NonNullable<SessionsChangedDetail["kind"]>>([
+  "archived",
+  "unarchived",
+  "trashed",
+  "restored",
+  "deleted",
+]);
+
+function handleSessionsChangedInvalidation(event: Event): void {
+  const detail = (event as CustomEvent<SessionsChangedDetail | undefined>).detail;
+  if (!detail?.kind || !SESSION_LIFECYCLE_INVALIDATION_KINDS.has(detail.kind)) return;
+  const sessionIds = detail.sessionIds?.filter(Boolean) ?? [];
+  if (sessionIds.length === 0) return;
+  for (const sessionId of sessionIds) {
+    let invalidatedAnyBucket = false;
+    for (const ref of [...trackedApis]) {
+      const api = ref.deref();
+      if (!api) {
+        trackedApis.delete(ref);
+        continue;
+      }
+      invalidateCachedSessionNodes(api, sessionId);
+      invalidatedAnyBucket = true;
+    }
+    if (!invalidatedAnyBucket) {
+      void deleteCachedSessionEntries(sessionId);
+    }
+  }
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener(WEBSITE_DRAFTS_CLEARED_EVENT, clearNodeViewCache);
+  window.addEventListener(SESSIONS_CHANGED_EVENT, handleSessionsChangedInvalidation);
 }
 
 /**
@@ -148,6 +182,7 @@ function bucketFor(api: object): NodeCacheBucket {
       sessionDocumentIndex: new Map(),
     };
     buckets.set(api, bucket);
+    trackedApis.add(new WeakRef(api));
   }
   return bucket;
 }
@@ -262,6 +297,7 @@ export function invalidateCachedNodeView(api: object, nodeId: string): void {
   if (bucket) {
     bucket.views.delete(nodeId);
     bucket.inFlight.delete(nodeId);
+    bucket.nodeToSessionIndex.delete(nodeId);
   }
   void deleteCachedNodeViews([nodeId]);
 }
@@ -277,6 +313,7 @@ export function invalidateCachedNodeViews(api: object, nodeIds: readonly string[
     for (const nodeId of ids) {
       bucket.views.delete(nodeId);
       bucket.inFlight.delete(nodeId);
+      bucket.nodeToSessionIndex.delete(nodeId);
     }
   }
   void deleteCachedNodeViews(ids);
@@ -309,6 +346,12 @@ export function invalidateCachedSessionNodes(api: object, sessionId: string): vo
         bucket.views.delete(id);
       }
     }
+    for (const [id, mapping] of bucket.nodeToSessionIndex) {
+      if (id === sessionId || mapping.sessionId === sessionId) {
+        bucket.nodeToSessionIndex.delete(id);
+      }
+    }
+    bucket.sessionDocumentIndex.delete(sessionId);
   }
   notifySessionCacheInvalidated(api, sessionId);
   void deleteCachedSessionEntries(sessionId);

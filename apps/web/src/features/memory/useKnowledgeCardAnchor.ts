@@ -11,7 +11,10 @@ export function useKnowledgeCardAnchor(dialog: RefObject<HTMLElement | null>, ge
   useEffect(() => {
     if (!enabled) return;
     let frame = 0;
+    let disposed = false;
     const update = () => {
+      frame = 0;
+      if (disposed || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
       const card = dialog.current, anchor = currentAnchor.current?.();
       if (card && anchor) {
         const width = card.offsetWidth, height = card.offsetHeight;
@@ -30,7 +33,21 @@ export function useKnowledgeCardAnchor(dialog: RefObject<HTMLElement | null>, ge
       }
       frame = requestAnimationFrame(update);
     };
-    update(); return () => cancelAnimationFrame(frame);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      } else if (!frame) {
+        update();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    update();
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      cancelAnimationFrame(frame);
+    };
   }, [dialog, enabled]);
   return { connector, moveTo: (left: number, top: number) => { offset.current = { left: left - base.current.left, top: top - base.current.top }; } };
 }

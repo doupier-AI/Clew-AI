@@ -111,6 +111,11 @@
   gap: 6px;
   max-height: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.answer-receipt-popover__calls > * {
+  flex-shrink: 0;
 }
 
 .answer-receipt-popover__call {

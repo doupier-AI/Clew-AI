@@ -6,6 +6,12 @@
 
 /* ── Route-Driven Settings Modal Shell ─────────────────────────────── */
 
+/* Prevent background document scrollbar alongside modal on mobile/narrow viewports */
+html:has(.settings-modal-scrim),
+body:has(.settings-modal-scrim) {
+  overflow: hidden;
+}
+
 .settings-modal-scrim {
   position: fixed;
   inset: 0;
@@ -244,10 +250,15 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 20px 24px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.settings-pane__body > * {
+  flex-shrink: 0;
 }
 
 /* ── Shared Settings Cards & Two-Column Rows (ZERO inner divider lines) ── */
@@ -689,9 +700,14 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.model-picker-menu__list > * {
+  flex-shrink: 0;
 }
 
 .model-picker-menu__group {
@@ -1386,6 +1402,7 @@
 .admin-table-wrap {
   width: 100%;
   overflow-x: auto;
+  container-type: inline-size;
 }
 
 .admin-table {
@@ -1563,7 +1580,9 @@
 .admin-quota-dialog {
   width: min(680px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: 12px;
@@ -1572,6 +1591,10 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.admin-quota-dialog > * {
+  flex-shrink: 0;
 }
 
 .admin-funnel-list {
@@ -1714,12 +1737,18 @@
 }
 
 @media (max-width: 899px) {
-  .settings-modal-scrim {
+  /* Prevent background document scrollbar alongside modal on mobile/narrow viewports */
+html:has(.settings-modal-scrim),
+body:has(.settings-modal-scrim) {
+  overflow: hidden;
+}
+
+.settings-modal-scrim {
     padding: 0;
   }
 
   .settings-modal {
-    width: 100vw;
+    width: 100%;
     height: 100dvh;
     border-radius: 0;
     border: 0;

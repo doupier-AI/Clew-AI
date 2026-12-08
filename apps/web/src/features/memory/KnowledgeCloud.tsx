@@ -54,7 +54,11 @@ export const KnowledgeCloud = forwardRef<
     const mountScene = () => {
       if (cancelled || !host.current || scene.current) return;
       try {
-        const instance = new KnowledgeCloudScene(host.current, (id) => select.current(id));
+        const instance = new KnowledgeCloudScene(
+          host.current,
+          (id) => select.current(id),
+          (lost) => setError(lost),
+        );
         scene.current = instance;
         const current = latestProps.current;
         instance.setData(current.view, current.units);

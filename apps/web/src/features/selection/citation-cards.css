@@ -182,6 +182,10 @@
   scrollbar-color: #c5ccd0 transparent;
 }
 
+.sent-citations__popover-scroll > * {
+  flex-shrink: 0;
+}
+
 .sent-citations__popover-scroll::-webkit-scrollbar {
   width: 6px;
 }

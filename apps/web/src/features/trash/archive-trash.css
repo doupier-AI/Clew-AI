@@ -378,11 +378,11 @@
   font-size: 12.5px;
 }
 
-/* Hover / focus-within reveal on fine-pointer desktop */
+/* Subtle resting state, full prominence on hover / focus-within on fine-pointer desktop */
 @media (hover: hover) and (pointer: fine) {
   .ledger-row__actions,
   .ledger-card .trash-page__item-actions {
-    opacity: 0;
+    opacity: 0.78;
     transition: opacity 0.14s var(--ease-ui);
   }
 

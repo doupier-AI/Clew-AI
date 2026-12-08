@@ -103,26 +103,33 @@ textarea {
   background: rgba(110, 113, 114, 0.44);
 }
 
-/* ---------- Website Usage Notice (Top-Right Dismissible Paper Pill) ---------- */
+/* ---------- Website Usage Notice (In-Flow Top Paper Strip inside .app-main) ---------- */
 
 .website-usage {
-  position: fixed;
-  top: 14px;
-  right: 20px;
-  z-index: var(--z-dock);
-  max-width: min(440px, calc(100vw - 32px));
-  display: inline-flex;
+  flex-shrink: 0;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 7px 8px 7px 12px;
+  padding: 7px 16px;
   background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  box-shadow: var(--shadow-card);
+  border-bottom: 1px solid var(--line);
   color: var(--ink-body);
   font-size: 12.5px;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
+}
+
+.route-loading-shell {
+  flex: 1;
+  min-height: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .website-usage__dot {
@@ -710,6 +717,7 @@ textarea {
   align-items: center;
   gap: 2px;
   border-radius: 6px;
+  min-width: 0;
 }
 
 .chat-sidebar .drawer__session {
@@ -722,6 +730,7 @@ textarea {
   align-items: center;
   padding: 7px 8px;
   border-radius: 6px;
+  overflow: hidden;
   color: var(--sidebar-text);
   text-decoration: none;
   transition: background 0.15s var(--ease-ui), color 0.15s var(--ease-ui);
@@ -774,6 +783,10 @@ textarea {
 .chat-sidebar .drawer__session-title {
   grid-column: 2;
   grid-row: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 13px;
   font-weight: 450;
   line-height: 1.35;
@@ -788,6 +801,10 @@ textarea {
 .chat-sidebar .drawer__session-time {
   grid-column: 2;
   grid-row: 2;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--sidebar-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -1268,11 +1285,18 @@ textarea {
 }
 
 .privacy-notice-dialog__body {
+  flex: 1;
+  min-height: 0;
   padding: 16px 20px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.privacy-notice-dialog__body > * {
+  flex-shrink: 0;
 }
 
 .privacy-notice-section {
@@ -1612,14 +1636,8 @@ textarea {
   }
 
   .website-usage {
-    position: static;
-    top: auto;
-    left: auto;
-    right: auto;
-    margin: 8px 12px 0;
-    width: calc(100% - 24px);
-    max-width: none;
-    flex-shrink: 0;
+    justify-content: flex-start;
+    padding: 8px 12px;
   }
 
   .direct-start {

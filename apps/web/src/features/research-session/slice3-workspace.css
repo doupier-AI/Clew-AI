@@ -811,11 +811,18 @@
 }
 
 .fan-more-popover__list {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-right: 2px;
+}
+
+.fan-more-popover__list > * {
+  flex-shrink: 0;
 }
 
 .fan-more-row {
@@ -989,6 +996,11 @@
   flex-direction: column;
   gap: 6px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cite-stack-popover > * {
+  flex-shrink: 0;
 }
 
 .cite-stack-item {
@@ -1102,6 +1114,11 @@
   gap: 1px;
   max-height: 248px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tool-popover__list > * {
+  flex-shrink: 0;
 }
 
 .tool-option {
@@ -2005,5 +2022,17 @@
   .tool-chip-btn {
     max-width: 140px;
     padding: 0 7px;
+  }
+}
+
+@media (max-width: 480px) {
+  .composer-tools {
+    gap: 2px;
+  }
+
+  .tool-chip-btn {
+    max-width: 112px;
+    padding: 0 6px;
+    font-size: 11.5px;
   }
 }

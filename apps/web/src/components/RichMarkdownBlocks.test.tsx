@@ -1,7 +1,8 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkdownContent } from "./MarkdownContent";
+import { CitationMarker } from "./CitationMarker";
 import { projectMarkdownVisibleText } from "./markdown-projection";
 import { clearMermaidSvgCacheForTests } from "./RichMarkdownBlocks";
 import { exportMermaidPng, exportMermaidSvg, prepareMermaidSvgDataUrl } from "./viz/export-image";
@@ -567,6 +568,71 @@ describe("富 Markdown 块", () => {
       await user.click(screen.getByRole("button", { name: "复制代码" }));
       expect(clipboardWriteText).toHaveBeenCalledWith(item.code);
       unmount();
+    }
+  });
+
+  it("Mermaid 拒绝 YAML frontmatter 注入 themeCSS/securityLevel，且 CitationMarker 移出时绝不误调 window.close 并拦截 javascript: 链接", async () => {
+    const injectedSource = "---\nconfig:\n  securityLevel: loose\n  themeCSS: 'body{background:url(//evil.example/x)}'\n---\nflowchart LR\nA-->B";
+    const { container, unmount } = render(<MarkdownContent text={`\`\`\`mermaid\n${injectedSource}\n\`\`\``} />);
+    await waitFor(() => {
+      expect(container.querySelector('svg[aria-label="Mermaid 图表"]')).toBeNull();
+    });
+    expect(container.textContent).toContain("图表包含不允许的");
+    unmount();
+
+    const closeSpy = vi.spyOn(window, "close").mockImplementation(() => {});
+    try {
+      const citation = {
+        id: "cit-1",
+        runId: "run-1",
+        sourceId: "src-1",
+        messageId: "msg-1",
+        blockOrdinal: 0,
+        markerOffset: 4,
+        createdAt: "2026-12-07T00:00:00.000Z",
+      };
+      const rendered = render(
+        <CitationMarker
+          index={1}
+          citation={citation}
+          source={{
+            id: "src-1",
+            runId: "run-1",
+            ordinal: 1,
+            title: "安全来源",
+            url: "https://example.com/article",
+            snippet: "摘要",
+            createdAt: "2026-12-07T00:00:00.000Z",
+          }}
+        />,
+      );
+      const link = rendered.getByRole("link", { name: /打开来源 1/ });
+      fireEvent.mouseEnter(link);
+      fireEvent.mouseLeave(link);
+      expect(closeSpy).not.toHaveBeenCalled();
+      rendered.unmount();
+
+      // javascript: URL MUST be neutralized to local anchor, never rendered as href="javascript:..."
+      const unsafeRendered = render(
+        <CitationMarker
+          index={2}
+          citation={{ ...citation, id: "cit-2", sourceId: "src-2" }}
+          source={{
+            id: "src-2",
+            runId: "run-1",
+            ordinal: 2,
+            title: "恶意协议",
+            url: "javascript:alert(1)",
+            snippet: "恶意链接",
+            createdAt: "2026-12-07T00:00:00.000Z",
+          }}
+        />,
+      );
+      const unsafeLink = unsafeRendered.getByRole("link", { name: /查看来源 2/ });
+      expect(unsafeLink.getAttribute("href")).toBe("#grounding-source-src-2");
+      unsafeRendered.unmount();
+    } finally {
+      closeSpy.mockRestore();
     }
   });
 });

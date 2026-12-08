@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ResearchSessionView } from "@clew/capture-contracts";
 import { isApiErrorCode, isUnauthorized, NetworkError } from "../../api/errors";
+import { deleteCachedContentSnapshot } from "../../api/local-read-cache";
 import type { ImportEventStream } from "../../api/import-events";
 import { useServices } from "../../app/services";
 import { importUploadErrorCopy, resolveImportMimeType, validateImportFile } from "./import-file";
@@ -317,8 +318,10 @@ export function useResearchImports<T extends ImportView>(
 
   const deleteAttachment = useCallback(async (attachmentId: string) => {
     setActionError(null);
+    const snapshotId = view?.attachments?.find((attachment) => attachment.id === attachmentId)?.contentSnapshotId;
     try {
       await api.deleteResearchAttachment(sessionId, attachmentId);
+      if (snapshotId) void deleteCachedContentSnapshot(sessionId, snapshotId);
       if (!isCurrentScope()) return;
       updateView((current) => ({
         ...current,
@@ -333,9 +336,13 @@ export function useResearchImports<T extends ImportView>(
         escalateError(error);
         return;
       }
-      setActionError(isApiErrorCode(error, "attachment_busy") ? "请先取消正在进行的导入，再删除材料。" : "材料删除失败，请稍后再试。");
+      setActionError(
+        isApiErrorCode(error, "attachment_busy")
+          ? (error instanceof Error && error.message.trim() ? error.message.trim() : "请先取消正在进行的导入，再删除材料。")
+          : "材料删除失败，请稍后再试。",
+      );
     }
-  }, [api, sessionId, updateView, announce, closeAllStreams, escalateError, isCurrentScope]);
+  }, [api, sessionId, view?.attachments, updateView, announce, closeAllStreams, escalateError, isCurrentScope]);
 
   return {
     items: view ? listImportItems(view) : [],

@@ -157,6 +157,17 @@ describe("阅读单元本地规则章节导航", () => {
     document.body.appendChild(wrapper);
 
     const scrollContainer = document.createElement("div");
+    vi.spyOn(scrollContainer, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 400,
+      width: 400,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
     const blocksRoot = document.createElement("div");
     scrollContainer.appendChild(blocksRoot);
     wrapper.appendChild(scrollContainer);

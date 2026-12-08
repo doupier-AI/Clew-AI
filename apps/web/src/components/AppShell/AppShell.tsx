@@ -58,7 +58,6 @@ export function AppShell() {
             <span className="mobile-app-bar__brand">Clew</span>
           </header>
         ) : null}
-        {!isImmersive ? <WebsiteUsageNotice /> : null}
         {!isImmersive ? (
           <ChatSidebar
             mode={mode}
@@ -68,6 +67,7 @@ export function AppShell() {
           />
         ) : null}
         <main className="app-main" id="main-content">
+          {!isImmersive ? <WebsiteUsageNotice /> : null}
           <Outlet />
         </main>
       </div>
