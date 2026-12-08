@@ -16,6 +16,7 @@ describe("SiteFooter 与《使用说明与隐私提示》弹窗", () => {
 
     const dialog = screen.getByRole("dialog", { name: "使用说明与隐私提示" });
     expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("直至你主动删除或注销账号");
     expect(dialog.textContent).toContain("90 天");
     expect(dialog.textContent).toContain("永久注销账号");
     expect(dialog.textContent).toContain("高敏感个人隐私信息");

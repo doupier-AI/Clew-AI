@@ -2,7 +2,7 @@ import { clampThinkingForBudgetCeiling, createAbortReason, estimatePromptTokenUn
 import { thinkingIsEnabled, type ProviderProfile } from "@clew/capture-contracts";
 import { WebsiteError } from "./accounts.js";
 import { WebsiteBilling, classifyQuotaCategory, money, usageCost, type AdmissionPlan, type Funding, type QuotaCallCategory, type WebsitePrices } from "./billing.js";
-import { freezePrice, maxAffordableOutputTokens, priceUsage, searchAmount, type FrozenPrice } from "./pricing.js";
+import { freezePrice, maxAffordableOutputTokens, priceEstimatedOutput, priceUsage, searchAmount, type FrozenPrice } from "./pricing.js";
 import { officialDeepSeekPrices } from "./deepseek-prices.js";
 import { randomUUID } from "node:crypto";
 import type { PhysicalRequestRecord } from "@clew/model-gateway";
@@ -95,6 +95,75 @@ function applyBudgetClamp(request: ModelProviderRequest, clampedMaxTokens: numbe
         }
       : {}),
   };
+}
+
+/**
+ * 将第二层物理 `clampedMaxTokens` 直接写入待发送 HTTP JSON 请求体，
+ * 覆盖多跳 tool call 与并发扣费下余额实时变化后的输出上限与思考预算。
+ */
+function patchBodyForBudgetClamp(body: Record<string, unknown>, clampedMaxTokens: number, endpoint: string): void {
+  const clampNumber = (current: unknown): number =>
+    typeof current === "number" && Number.isFinite(current) && current > 0
+      ? Math.min(current, clampedMaxTokens)
+      : clampedMaxTokens;
+
+  if (endpoint.endsWith("/responses")) {
+    body.max_output_tokens = clampNumber(body.max_output_tokens);
+    if (clampedMaxTokens < LOW_QUOTA_THINKING_DISABLE_THRESHOLD && body.reasoning && typeof body.reasoning === "object") {
+      delete body.reasoning;
+    }
+    return;
+  }
+
+  if (endpoint.includes(":generateContent") || endpoint.includes(":streamGenerateContent")) {
+    const config = (body.generationConfig && typeof body.generationConfig === "object" && !Array.isArray(body.generationConfig))
+      ? (body.generationConfig as Record<string, unknown>)
+      : {};
+    config.maxOutputTokens = clampNumber(config.maxOutputTokens);
+    if (clampedMaxTokens < LOW_QUOTA_THINKING_DISABLE_THRESHOLD && config.thinkingConfig && typeof config.thinkingConfig === "object") {
+      const thinkingConfig = config.thinkingConfig as Record<string, unknown>;
+      if (typeof thinkingConfig.thinkingBudget === "number") {
+        thinkingConfig.thinkingBudget = 0;
+      } else {
+        delete config.thinkingConfig;
+      }
+    }
+    body.generationConfig = config;
+    return;
+  }
+
+  if (endpoint.endsWith("/messages")) {
+    const nextMax = clampNumber(body.max_tokens);
+    body.max_tokens = nextMax;
+    if (body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
+      const thinking = body.thinking as Record<string, unknown>;
+      if (thinking.type === "enabled") {
+        if (nextMax < LOW_QUOTA_THINKING_DISABLE_THRESHOLD || nextMax <= 1_024) {
+          delete body.thinking;
+        } else if (typeof thinking.budget_tokens === "number") {
+          thinking.budget_tokens = Math.max(1_024, Math.min(thinking.budget_tokens, nextMax - 1_024));
+        }
+      }
+    }
+    return;
+  }
+
+  if (typeof body.max_completion_tokens === "number") {
+    body.max_completion_tokens = clampNumber(body.max_completion_tokens);
+  } else {
+    body.max_tokens = clampNumber(body.max_tokens);
+  }
+  if (clampedMaxTokens < LOW_QUOTA_THINKING_DISABLE_THRESHOLD) {
+    if (body.thinking && typeof body.thinking === "object") {
+      body.thinking = { type: "disabled" };
+    }
+    if (typeof body.enable_thinking === "boolean") {
+      body.enable_thinking = false;
+    }
+    if (typeof body.reasoning_effort === "string") {
+      delete body.reasoning_effort;
+    }
+  }
 }
 
 const RESERVE_STEP_MAX_MICRO_CNY = 200;
@@ -199,9 +268,10 @@ export class WebsiteMeter {
       }
 
       if (provider.physicalRequestsInstrumented) {
-        const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; plan?: AdmissionPlan; reserveTracker?: StreamReserveTracker }>();
+        const estimates = new Map<string, { price?: FrozenPrice; supplierPrice?: FrozenPrice; inputCost: number; estimatedInputTokens: number; plan?: AdmissionPlan; reserveTracker?: StreamReserveTracker }>();
+        let latestClampedMaxTokens: number | undefined;
         const observed = observeModelProvider(provider, {
-          start(record, { request: observedRequest }) {
+          start(record, { request: observedRequest, patchBody }) {
             let recorded = false;
             try {
             meter.validate(profile);
@@ -214,7 +284,7 @@ export class WebsiteMeter {
             const estimatedInputTokens = estimateBillingInputTokens(observedRequest);
             const inputCost = price ? priceUsage({ inputTokens: estimatedInputTokens, outputTokens: 0 }, price.prices)?.microCny ?? 0 : 0;
             const expectedOutputTokens = estimateExpectedOutputTokens(category, estimatedInputTokens, effectiveCap);
-            const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price.prices)?.microCny ?? 0 : 0;
+            const estimatedOutputCost = price ? priceEstimatedOutput(expectedOutputTokens, price.prices, estimatedInputTokens)?.microCny ?? 0 : 0;
             recorded = true;
             const fundingSource = startAccess?.authorizationChannel && startAccess.authorizationChannel !== "api_key" ? "subscription" : source;
             const plan = meter.billing.startPhysical(meter.userId, { connectionId: profile.id, connectionVersion: profile.configurationVersion,
@@ -224,10 +294,14 @@ export class WebsiteMeter {
               estimatedOutputCost,
               requestedMaxTokens: effectiveCap,
             });
+            if (plan.clampedMaxTokens !== undefined) {
+              latestClampedMaxTokens = plan.clampedMaxTokens;
+              patchBody?.((mutableBody) => patchBodyForBudgetClamp(mutableBody, plan.clampedMaxTokens!, record.endpoint));
+            }
             const reserveTracker = fundingSource === "platform" && price
               ? createReserveTracker(meter.billing, meter.userId, inputCost)
               : undefined;
-            estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, plan, reserveTracker });
+            estimates.set(record.physicalRequestId, { price, supplierPrice, inputCost, estimatedInputTokens, plan, reserveTracker });
             } catch (error) {
               if (!recorded) {
                 const reasonCode = error instanceof ModelProviderHttpError
@@ -249,7 +323,7 @@ export class WebsiteMeter {
             const entry = estimates.get(record.physicalRequestId);
             const amount = record.usageFinal && record.usage && entry?.price ? priceUsage(record.usage, entry.price.prices) : undefined;
             const supplierAmount = record.usageFinal && record.usage && entry?.supplierPrice ? priceUsage(record.usage, entry.supplierPrice.prices) : undefined;
-            const estOutputCost = entry?.price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(record.outputTokenEstimate) }, entry.price.prices)?.microCny ?? 0 : 0;
+            const estOutputCost = entry?.price ? priceEstimatedOutput(Math.ceil(record.outputTokenEstimate), entry.price.prices, entry.estimatedInputTokens)?.microCny ?? 0 : 0;
             const estimatedTotal = (entry?.inputCost ?? 0) + estOutputCost;
             meter.billing.updatePhysical(record, amount, supplierAmount, estimatedTotal);
             if (record.status === "started" && !record.usageFinal && entry?.price && entry.reserveTracker) {
@@ -274,7 +348,7 @@ export class WebsiteMeter {
               const step = await streamIterator.next();
               if (step.done) break;
               const event = step.value;
-              if (event.type === "done" && precomputedClamp !== undefined && event.finishReason === "length") {
+              if (event.type === "done" && (precomputedClamp !== undefined || latestClampedMaxTokens !== undefined) && event.finishReason === "length") {
                 yield { ...event, budgetStopped: true };
               } else {
                 yield event;
@@ -289,7 +363,7 @@ export class WebsiteMeter {
               model: result.model,
               usage: result.usage,
               finishReason: result.finishReason,
-              ...(precomputedClamp !== undefined && result.finishReason === "length" ? { budgetStopped: true } : {}),
+              ...((precomputedClamp !== undefined || latestClampedMaxTokens !== undefined) && result.finishReason === "length" ? { budgetStopped: true } : {}),
             };
           }
           completed = true;
@@ -315,7 +389,7 @@ export class WebsiteMeter {
       const inputTokens = estimateBillingInputTokens(request);
       const inputCost = price ? priceUsage({ inputTokens, outputTokens: 0 }, price)?.microCny ?? 0 : 0;
       const expectedOutputTokens = estimateExpectedOutputTokens(category, inputTokens, effectiveCap);
-      const estimatedOutputCost = price ? priceUsage({ inputTokens: 0, outputTokens: expectedOutputTokens }, price)?.microCny ?? 0 : 0;
+      const estimatedOutputCost = price ? priceEstimatedOutput(expectedOutputTokens, price, inputTokens)?.microCny ?? 0 : 0;
       const plan = meter.billing.planAdmission({
         userId: meter.userId,
         source,
@@ -380,7 +454,7 @@ export class WebsiteMeter {
               : event;
           } else {
             if (price && inMemoryReserveTracker) {
-              const outputCost = priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0;
+              const outputCost = priceEstimatedOutput(Math.ceil(outputEstimate), price, inputTokens)?.microCny ?? 0;
               const estimatedTotal = inputCost + outputCost;
               const nowMs = Date.now();
               if (shouldFlushReserve(inMemoryReserveTracker, estimatedTotal, nowMs, plan.allowPersonalOverrun)) {
@@ -396,7 +470,7 @@ export class WebsiteMeter {
         failed = true;
         const abortReason = extractAbortReason(error) ?? extractAbortReason(signal.reason) ?? extractAbortReason(effectiveInMemoryRequest.signal?.reason);
         if (error instanceof ModelProviderHttpError && error.code === "budget_stopped") {
-          const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
+          const outputCost = price ? priceEstimatedOutput(Math.ceil(outputEstimate), price, inputTokens)?.microCny ?? 0 : 0;
           actual = inputCost + outputCost;
           settleEstimated = source !== "personal";
         } else if (!received && error instanceof ModelProviderHttpError && [400, 401, 402, 403, 404, 413, 422, 429, 451].includes(error.status)) {
@@ -404,7 +478,7 @@ export class WebsiteMeter {
         } else if (!dispatched) {
           actual = 0;
         } else if (abortReason?.code === "user_cancel" || abortReason?.code === "idle_timeout") {
-          const outputCost = price ? priceUsage({ inputTokens: 0, outputTokens: Math.ceil(outputEstimate) }, price)?.microCny ?? 0 : 0;
+          const outputCost = price ? priceEstimatedOutput(Math.ceil(outputEstimate), price, inputTokens)?.microCny ?? 0 : 0;
           actual = source === "personal" ? 0 : inputCost + outputCost;
           settleEstimated = source !== "personal";
         }

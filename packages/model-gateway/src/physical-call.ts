@@ -26,10 +26,10 @@ const VALID_ABORT_REASON_CODES = new Set<string>([
 const SAFE_SHORT_IDENTIFIER_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 
 /**
- * 唯一脱敏真相源：供模型网关、计费审计、系统健康与 AI 体检包共用。
- * 覆盖 URL 凭据与查询参数、JSON 引号键值、Bearer/Basic、主流供应商 Key（sk-/AIza/tvly-/BSA）、JWT 与多段 Cookie/Authorization。
+ * 纯模式脱敏（保留换行、行首缩进、代码块结构与完整长度，不做空白折叠与截断）：
+ * 供多行 Markdown 审计脱敏与单行 sanitizeSensitiveText 共用。
  */
-export function sanitizeSensitiveText(input: unknown, maxLength = 200): string {
+export function redactSensitivePatterns(input: unknown): string {
   const raw = typeof input === "string"
     ? input
     : input instanceof Error
@@ -37,7 +37,7 @@ export function sanitizeSensitiveText(input: unknown, maxLength = 200): string {
       : input === undefined || input === null
         ? ""
         : String(input);
-  const redacted = raw
+  return raw
     .replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, "$1[REDACTED]:[REDACTED]@")
     .replace(/([?&](?:key|api[_-]?key|token|access_token|refresh_token|secret|auth|password|passwd|sig|signature)=)[^&\s#"'<>]+/gi, "$1[REDACTED]")
     .replace(/(["'])(cookie|set-cookie|authorization|x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\1\s*:\s*(["'])[^"']*\3/gi, "$1$2$1: $3[REDACTED]$3")
@@ -48,7 +48,15 @@ export function sanitizeSensitiveText(input: unknown, maxLength = 200): string {
     .replace(/\bBSA[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]")
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g, "[REDACTED_JWT]")
     .replace(/\b(cookie|set-cookie|authorization)\s*[:=]\s*[^\r\n"'{}]+/gi, "$1=[REDACTED]")
-    .replace(/\b(x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\s*[:=]\s*["']?[^\s,;'"}\]]+["']?/gi, "$1=[REDACTED]")
+    .replace(/\b(x-api-key|x-goog-api-key|api[_-]?key|secret|token|password|passwd|access_token|refresh_token|session_token)\s*[:=]\s*["']?[^\s,;'"}\]]+["']?/gi, "$1=[REDACTED]");
+}
+
+/**
+ * 唯一脱敏真相源：供模型网关、计费审计、系统健康与 AI 体检包共用。
+ * 覆盖 URL 凭据与查询参数、JSON 引号键值、Bearer/Basic、主流供应商 Key（sk-/AIza/tvly-/BSA）、JWT 与多段 Cookie/Authorization。
+ */
+export function sanitizeSensitiveText(input: unknown, maxLength = 200): string {
+  const redacted = redactSensitivePatterns(input)
     .replace(/[\r\n\t]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -143,7 +151,14 @@ export interface PhysicalRequestRecord {
 }
 
 export interface PhysicalRequestObserver {
-  start(record: PhysicalRequestRecord, input: { body: unknown; request: ModelProviderRequest }): void | Promise<void>;
+  start(
+    record: PhysicalRequestRecord,
+    input: {
+      body: unknown;
+      request: ModelProviderRequest;
+      patchBody?: (mutator: (body: Record<string, unknown>) => void) => void;
+    },
+  ): void | Promise<void>;
   update(record: PhysicalRequestRecord): void | Promise<void>;
 }
 
@@ -253,8 +268,14 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
       promptVersion: context?.promptVersion, retryCount: context?.retryCount,
     };
     scope.request.physicalRequestIds?.push(record.physicalRequestId);
+    let bodyModified = false;
+    const patchBody = (mutator: (mutableBody: Record<string, unknown>) => void) => {
+      if (typeof init?.body !== "string") return;
+      mutator(body);
+      bodyModified = true;
+    };
     const publish = () => scope.observer?.update({ ...record, usage: record.usage ? { ...record.usage } : undefined });
-    try { await scope.observer?.start({ ...record }, { body, request: scope.request }); }
+    try { await scope.observer?.start({ ...record }, { body, request: scope.request, patchBody }); }
     catch (error) {
       record.status = "local_rejected";
       record.completedAt = new Date().toISOString();
@@ -267,6 +288,7 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
       await publish();
       throw error;
     }
+    const effectiveInit = bodyModified && init ? { ...init, body: JSON.stringify(body) } : init;
     let finished = false;
     const finish = async (status: PhysicalRequestRecord["status"]) => {
       if (finished) return;
@@ -292,7 +314,7 @@ export function instrumentModelFetch(fetchImpl: typeof fetch): typeof fetch {
     }
     let sawSseError = false;
     try {
-      const response = await fetchImpl(input, init);
+      const response = await fetchImpl(input, effectiveInit);
       record.httpStatus = response.status;
       record.providerRequestId = response.headers.get("x-request-id") ?? response.headers.get("request-id") ?? undefined;
       if (!response.ok) {

@@ -18,7 +18,6 @@ import {
   type WebsiteConfig,
 } from "./config.js";
 import {
-  hmacEmail,
   parseAnonymousAntiAbuseInput,
   WebsiteAntiAbuse,
   type AntiAbuseChallengeVerifier,
@@ -41,8 +40,23 @@ import { listOfficialPriceCatalog } from "./price-catalog.js";
 import { explainUsagePricing, type FrozenPrice } from "./pricing.js";
 import { WebsiteHealthMonitor } from "./system-health.js";
 import { WebsiteTelemetry, type WebsiteTelemetryOptions } from "./telemetry.js";
+import { parseStrictUtcDay } from "./usage-audit.js";
 import { exportAdminDiagnostics } from "./diagnostics.js";
-import type { TelemetryAnomalyFlag, TelemetryFundingSource } from "@clew/capture-contracts";
+import {
+  backfillTelemetryFromWorkspacesOnce,
+  inspectAdminSessionTree,
+  inspectAdminUserProfile,
+  listAdminUserWorkspaceSessions,
+  runAdminGlobalSearch,
+} from "./admin-inspector.js";
+import type {
+  AdminTimeGranularity,
+  AdminTimeRangePreset,
+  AdminUsageCallFamily,
+  TelemetryAnomalyFlag,
+  TelemetryFundingSource,
+  TelemetryTurnStatus,
+} from "@clew/capture-contracts";
 
 export interface PublicRoutePolicy {
   readonly method: "GET" | "POST";
@@ -75,10 +89,22 @@ const AUTH_ALLOWED_POST_PATHS = new Set(
 
 export function validateWebsiteRequest(request: IncomingMessage, origin: string): void {
   const expected = new URL(origin);
+  const method = request.method ?? "GET";
   if (request.headers.host?.toLowerCase() !== expected.host.toLowerCase()) throw new WebsiteError(403, "invalid_host", "请求域名不匹配。");
   if (request.headers.origin && request.headers.origin !== origin) throw new WebsiteError(403, "invalid_origin", "不允许跨站请求。");
-  if (!["GET", "HEAD", "OPTIONS"].includes(request.method ?? "GET") && request.headers.origin !== origin) throw new WebsiteError(403, "invalid_origin", "写入请求必须来自本站。");
-  if (request.headers["sec-fetch-site"] === "cross-site") throw new WebsiteError(403, "invalid_origin", "不允许跨站请求。");
+  if (!["GET", "HEAD", "OPTIONS"].includes(method) && request.headers.origin !== origin) throw new WebsiteError(403, "invalid_origin", "写入请求必须来自本站。");
+  if (request.headers["sec-fetch-site"] === "cross-site") {
+    const pathname = (request.url ?? "/").split("?", 1)[0] ?? "/";
+    const isApiOrHealth = pathname === "/health" || pathname === "/v1" || pathname.startsWith("/v1/");
+    const isTopLevelNavigation =
+      (method === "GET" || method === "HEAD")
+      && !isApiOrHealth
+      && request.headers["sec-fetch-mode"] === "navigate"
+      && request.headers["sec-fetch-dest"] === "document";
+    if (!isTopLevelNavigation) {
+      throw new WebsiteError(403, "invalid_origin", "不允许跨站请求。");
+    }
+  }
 }
 
 export async function createWebsiteServer(config: WebsiteConfig, options: {
@@ -98,6 +124,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
   antiAbuseDefaults?: Partial<WebsiteAntiAbuseConfig>;
   challengeRateLimit?: ChallengeRateLimitOptions;
   inviteRateLimit?: ChallengeRateLimitOptions;
+  emailAuthRateLimit?: ChallengeRateLimitOptions;
+  emailOtpCooldownMs?: number;
   telemetryOptions?: WebsiteTelemetryOptions;
 } = {}) {
   for (const entry of config.trustedProxies ?? []) {
@@ -128,6 +156,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     const antiAbuse = new WebsiteAntiAbuse(database, secrets, options.challengeVerifier, {
       challengeRateLimit: options.challengeRateLimit,
       inviteRateLimit: options.inviteRateLimit,
+      emailAuthRateLimit: options.emailAuthRateLimit,
+      emailOtpCooldownMs: options.emailOtpCooldownMs,
     });
     const billing = new WebsiteBilling(database, accounts, { auditPath: process.env.CLEW_USAGE_AUDIT_DB ?? join(config.dataRoot, "usage-audit.sqlite"),
       environment: config.production ? "production" : "development", testRunId: options.testRunId, antiAbuseDefaults: options.antiAbuseDefaults });
@@ -195,6 +225,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (staticWeb && await staticWeb.tryServe(request, response, url)) return;
         if (url.pathname === "/v1/site" && request.method === "GET") {
           const cfg = billing.config();
+          const platformAvailable = cfg.enabled && billing.globalAvailable() > 0;
           const trialActive = cfg.enabled && cfg.trialCny > 0;
           const trialAntiAbuseEnabled = trialActive && cfg.antiAbuse.enabled;
           const trialChallengeRequired = trialAntiAbuseEnabled && cfg.antiAbuse.requirePow;
@@ -203,10 +234,11 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             authentication: "guest",
             guestAccessEnabled: cfg.guestAccessEnabled,
             emailAvailable,
+            platformAvailable,
             ...(trialAntiAbuseEnabled ? { trialAntiAbuseEnabled: true } : {}),
             ...(trialChallengeRequired ? { trialChallengeRequired: true } : {}),
             ...(trialFingerprintEnabled ? { trialFingerprintEnabled: true } : {}),
-            ...(cfg.emailBindBonusCny > 0 ? { emailBindBonusCny: cfg.emailBindBonusCny } : {}),
+            ...(platformAvailable && cfg.emailBindBonusCny > 0 ? { emailBindBonusCny: cfg.emailBindBonusCny } : {}),
             ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
             ...(icpNumber ? { icpNumber } : {}),
             ...(psbRecord ? { psbRecord } : {}),
@@ -231,7 +263,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             await readBody(request);
             const cfg = billing.config();
             if (!cfg.guestAccessEnabled) {
-              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册。");
             }
             const challenge = antiAbuse.issueChallenge({
               clientIp,
@@ -242,6 +274,10 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             return json(response, 200, challenge);
           }
           const current = await getSession(request, response);
+          // 同步 getSession 迁移历史 better-auth.session_token 后的命名空间 Cookie 到后续 auth.handler 请求头。
+          if (request.headers.cookie) {
+            headers.set("cookie", request.headers.cookie);
+          }
           const starting = url.pathname.endsWith("/sign-in/anonymous");
           if (current) {
             accounts.ensure(current.user);
@@ -254,18 +290,40 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           const antiAbuseInput = starting ? parseAnonymousAntiAbuseInput(input) : undefined;
           // Bootstrap is idempotent and never accepts a client-selected owner or role.
           if (starting && current) return json(response, 200, { success: true });
+          if (starting && !current && inviteCode) {
+            antiAbuse.enforceInviteRateLimit({ clientIp });
+          }
           if (starting && !current && !billing.config().guestAccessEnabled) {
             if (!inviteCode) {
-              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册。");
             }
-            antiAbuse.enforceInviteRateLimit({ clientIp });
-            const gate = billing.inspectInviteForGuestGate(inviteCode, secrets, antiAbuseInput?.deviceNonce);
+            const gate = billing.inspectInviteForGuestGate(
+              inviteCode,
+              secrets,
+              antiAbuseInput?.deviceNonce,
+              undefined,
+              antiAbuseInput?.fingerprint,
+            );
             if (!gate.active) {
-              throw new WebsiteError(403, "guest_access_disabled", gate.reason ?? "当前暂未开放访客体验，请使用邮箱登录。");
+              throw new WebsiteError(403, "guest_access_disabled", gate.reason ?? "当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册。");
             }
           }
-          const binding = url.pathname.endsWith("/request-email-change") || url.pathname.endsWith("/change-email");
+          const isEmailOtpSend = url.pathname.endsWith("/email-otp/send-verification-otp");
+          const isEmailOtpSignIn = url.pathname.endsWith("/sign-in/email-otp");
+          const isEmailChangeRequest = url.pathname.endsWith("/request-email-change");
+          const isEmailChange = url.pathname.endsWith("/change-email");
+          const binding = isEmailChangeRequest || isEmailChange;
           if (!starting && !url.pathname.endsWith("/sign-out") && !emailAvailable) throw new WebsiteError(503, "email_unavailable", "邮箱服务暂未开放，可以继续以访客身份体验。");
+          const emailAuthFingerprint = (isEmailOtpSignIn || isEmailChange) && typeof input.fingerprint === "string" && input.fingerprint.trim()
+            ? input.fingerprint.trim()
+            : undefined;
+          if (isEmailOtpSignIn || isEmailChange) {
+            delete input.fingerprint;
+          }
+          // 在触碰 SQLite `"user"` 存在性查询与早退 404/409 前先执行内存按 IP 滑动窗口限流，防无上限静默邮箱枚举。
+          if ((isEmailOtpSend || isEmailOtpSignIn || binding) && (config.production || options.emailAuthRateLimit)) {
+            antiAbuse.enforceEmailAuthRateLimit({ clientIp });
+          }
           if (binding) {
             if (!current) throw new WebsiteError(401, "unauthorized", "请先打开网站建立访客身份。");
             if (current.user.emailVerified) throw new WebsiteError(409, "email_already_bound", "当前记录已绑定邮箱。");
@@ -276,18 +334,49 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             }
           }
           if (typeof input.email === "string") input.email = input.email.trim().toLowerCase();
-          if (url.pathname.endsWith("send-verification-otp") && input.type !== "sign-in") throw new WebsiteError(400, "invalid_request", "请使用邮箱登录。");
+          if (isEmailOtpSend && input.type !== "sign-in") throw new WebsiteError(400, "invalid_request", "请使用邮箱登录。");
+          // 严格区分服务端意图：已登录匿名访客态调「登录已有账号」仅允许切换至已注册邮箱账号，
+          // 未注册邮箱立即拒绝并提示切回「绑定邮箱保存当前记录」，严禁静默建空白新号销毁原访客会话。
+          if (current && !current.user.emailVerified && (isEmailOtpSend || isEmailOtpSignIn)) {
+            const targetEmail = typeof input.email === "string" ? input.email : "";
+            const existingEmailUser = targetEmail
+              ? database.prepare('SELECT id FROM "user" WHERE email=? AND emailVerified != 0').get(targetEmail) as { id: string } | undefined
+              : undefined;
+            if (!existingEmailUser) {
+              throw new WebsiteError(
+                404,
+                "email_not_registered",
+                "该邮箱尚未注册账号。如需保留当前访客记录，请切换至「绑定邮箱保存当前记录」。",
+              );
+            }
+          }
+          let otpCooldownLease: { key: string; timestamp: number } | undefined;
+          const otpCooldownTarget = isEmailOtpSend && typeof input.email === "string"
+            ? input.email
+            : isEmailChangeRequest && typeof input.newEmail === "string"
+              ? input.newEmail
+              : "";
+          if (otpCooldownTarget) {
+            otpCooldownLease = antiAbuse.acquireEmailOtpCooldown(otpCooldownTarget);
+          }
           const verifierResult = starting && antiAbuseInput
             ? await antiAbuse.verifyExternalChallenge({ clientIp, antiAbuseInput })
             : { ok: true };
           const body = JSON.stringify(starting ? {} : input);
           headers.delete("content-length");
-          const result = await auth.handler(new Request(url, { method: request.method, headers, body }));
+          let result: Response;
+          try {
+            result = await auth.handler(new Request(url, { method: request.method, headers, body }));
+          } catch (error) {
+            antiAbuse.releaseEmailOtpCooldown(otpCooldownLease);
+            throw error;
+          }
           if (!result.ok) {
+            antiAbuse.releaseEmailOtpCooldown(otpCooldownLease);
             forwardCookies(result.headers, response);
             return json(response, result.status, { error: { code: "authentication_failed", message: result.status === 429
               ? "请求较频繁，请稍后再试。" : result.status >= 500 ? "邮件服务暂时不可用，请稍后重试。"
-                : "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } });
+                : "邮箱或验证码无效或已过期，请核对后重试或重新获取验证码。" } });
           }
           let trialGrantResponse: { grantedCny: number; decision: string; reason?: string } | undefined;
           let inviteRedeemResponse: import("@clew/capture-contracts").WebsiteInviteRedeemResult | undefined;
@@ -349,11 +438,55 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
                 };
               }
             } else if (!billing.config().guestAccessEnabled) {
-              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客体验，请使用邮箱登录。");
+              throw new WebsiteError(403, "guest_access_disabled", "当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册。");
             }
           }
           let emailBindBonusGrantedCny = 0;
-          if (url.pathname.endsWith("/change-email") && current) {
+          if (isEmailOtpSignIn) {
+            let signedInUserId: string | undefined;
+            try {
+              const authPayload = await result.clone().json() as { user?: { id?: unknown } };
+              if (typeof authPayload?.user?.id === "string") {
+                signedInUserId = authPayload.user.id;
+              }
+            } catch { /* Fallback to newly issued session cookie below. */ }
+            if (!signedInUserId) {
+              const issuedCookies = result.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+              if (issuedCookies) {
+                const probeHeaders = new Headers();
+                probeHeaders.set("cookie", issuedCookies);
+                const createdSession = await auth.getSession(probeHeaders);
+                if (createdSession.response?.user?.id) {
+                  signedInUserId = createdSession.response.user.id;
+                }
+              }
+            }
+            if (signedInUserId) {
+              const committed = database.prepare('SELECT id, email, emailVerified FROM "user" WHERE id=?').get(signedInUserId) as { id: string; email?: string | null; emailVerified?: number } | undefined;
+              const committedUser = {
+                id: signedInUserId,
+                email: typeof committed?.email === "string" ? committed.email : "",
+                emailVerified: Boolean(committed?.emailVerified),
+              };
+              try {
+                const provisioned = billing.provisionEmailAccount({
+                  user: committedUser,
+                  secrets,
+                  fingerprint: emailAuthFingerprint,
+                  antiAbuse,
+                  clientIp,
+                });
+                emailBindBonusGrantedCny = provisioned.grantedCny;
+              } catch (error) {
+                if (error instanceof WebsiteError && error.code === "account_unavailable") {
+                  // 被停用或正在注销的账号：立即删除 Better Auth 刚建的 "session" 行，不下发 Set-Cookie，且保留调用方原会话。
+                  accounts.revokeSessions(signedInUserId);
+                }
+                throw error;
+              }
+            }
+          }
+          if (isEmailChange && current) {
             // 严格从已提交的 "user" 表读取真实 email 与 emailVerified=1，绝不盲信客户端请求体 input.newEmail。
             const committedUser = database.prepare('SELECT email, emailVerified FROM "user" WHERE id=?').get(current.user.id) as { email?: string | null; emailVerified?: number } | undefined;
             const boundEmail = committedUser?.emailVerified && typeof committedUser.email === "string"
@@ -362,15 +495,20 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             if (boundEmail) {
               const bonus = billing.grantEmailBindBonus({
                 userId: current.user.id,
-                emailHmac: hmacEmail(secrets, boundEmail),
+                email: boundEmail,
+                secrets,
+                fingerprint: emailAuthFingerprint,
+                antiAbuse,
+                clientIp,
                 markNonAnonymous: true,
+                auditReason: "首次绑定邮箱奖励",
               });
               emailBindBonusGrantedCny = bonus.grantedCny;
             } else {
               database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(current.user.id);
             }
           }
-          if (current && (url.pathname.endsWith("/sign-out") || url.pathname.endsWith("/sign-in/email-otp"))) {
+          if (current && (url.pathname.endsWith("/sign-out") || isEmailOtpSignIn)) {
             database.prepare('DELETE FROM "session" WHERE id=?').run(current.session.id);
             const loaded = runtimes.getLoaded(current.user.id);
             if (loaded) {
@@ -420,18 +558,29 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         if (url.pathname === "/v1/admin/accounts") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           if (request.method === "GET") {
-            const hasPaginationOrFilter = ["limit", "cursor", "status", "query", "activity", "accountType", "paginated"].some((key) => url.searchParams.has(key));
+            const hasPaginationOrFilter = [
+              "limit", "cursor", "page", "pageSize", "status", "query", "activity",
+              "accountType", "hasPersonalProvider", "trialDecision", "sortBy", "sortDir", "paginated",
+            ].some((key) => url.searchParams.has(key));
             let limit = hasPaginationOrFilter ? 50 : 200;
-            if (url.searchParams.has("limit")) {
-              const rawLimit = url.searchParams.get("limit")!;
-              if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
-              limit = Number(rawLimit);
+            const rawLimitParam = url.searchParams.get("pageSize") ?? url.searchParams.get("limit");
+            if (rawLimitParam !== null) {
+              if (!/^\d+$/.test(rawLimitParam)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+              limit = Number(rawLimitParam);
               if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 200 之间。");
             }
+            let pageNum: number | undefined;
+            if (url.searchParams.has("page")) {
+              const rawPage = url.searchParams.get("page")!;
+              if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) throw new WebsiteError(400, "invalid_request", "page 参数无效。");
+              pageNum = Number(rawPage);
+            }
             const rawStatus = url.searchParams.get("status")?.trim();
-            let status: "active" | "disabled" | undefined;
+            let status: "active" | "disabled" | "deleted" | "deleting" | undefined;
             if (rawStatus) {
-              if (rawStatus !== "active" && rawStatus !== "disabled") throw new WebsiteError(400, "invalid_request", "status 参数无效。");
+              if (rawStatus !== "active" && rawStatus !== "disabled" && rawStatus !== "deleted" && rawStatus !== "deleting") {
+                throw new WebsiteError(400, "invalid_request", "status 参数无效。");
+              }
               status = rawStatus;
             }
             const rawActivity = url.searchParams.get("activity")?.trim();
@@ -443,29 +592,62 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
               activity = rawActivity;
             }
             const rawAccountType = url.searchParams.get("accountType")?.trim();
-            let accountType: "all" | "guest" | "email" | undefined;
+            let accountType: "all" | "guest" | "email" | "deleted" | undefined;
             if (rawAccountType) {
-              if (rawAccountType !== "all" && rawAccountType !== "guest" && rawAccountType !== "email") {
+              if (rawAccountType !== "all" && rawAccountType !== "guest" && rawAccountType !== "email" && rawAccountType !== "deleted") {
                 throw new WebsiteError(400, "invalid_request", "accountType 参数无效。");
               }
               accountType = rawAccountType;
             }
+            const rawPersonal = url.searchParams.get("hasPersonalProvider")?.trim();
+            let hasPersonalProvider: "all" | "yes" | "no" | undefined;
+            if (rawPersonal) {
+              if (rawPersonal !== "all" && rawPersonal !== "yes" && rawPersonal !== "no") {
+                throw new WebsiteError(400, "invalid_request", "hasPersonalProvider 参数无效。");
+              }
+              hasPersonalProvider = rawPersonal;
+            }
+            const trialDecision = url.searchParams.get("trialDecision")?.trim() || undefined;
+            const sortBy = (url.searchParams.get("sortBy")?.trim() || undefined) as
+              | "createdAt" | "lastActiveAt" | "requestCount" | "spentCny" | "availableCny" | undefined;
+            const sortDir = (url.searchParams.get("sortDir")?.trim() || undefined) as "asc" | "desc" | undefined;
             const cursor = url.searchParams.get("cursor")?.trim() || undefined;
             const query = url.searchParams.get("query")?.trim() || undefined;
+            // 跨 ID 联动搜索：在账号管理中输入 taskId / requestId / sessionId 时自动反查所属 userId。
+            const matchedUserIds = query && query.length >= 3
+              ? [...new Set([
+                  ...billing.findUserIdsByTaskOrRequest(query, 100),
+                  ...telemetry.findUserIdsByTaskOrSession(query, 100),
+                ])]
+              : undefined;
             const page = accounts.listPage({
               limit,
+              page: pageNum,
               cursor,
               status,
               query,
+              matchedUserIds,
               activity,
               accountType,
+              hasPersonalProvider,
+              trialDecision,
+              sortBy,
+              sortDir,
               platformAvailable: billing.config().enabled && billing.globalAvailable() > 0,
             });
             const items = page.accounts.map(({ dataKey: _dataKey, ...item }) => item);
             response.setHeader("X-Total-Count", String(page.total));
             if (page.nextCursor) response.setHeader("X-Next-Cursor", page.nextCursor);
             return json(response, 200, hasPaginationOrFilter
-              ? { accounts: items, total: page.total, nextCursor: page.nextCursor, hasMore: page.hasMore }
+              ? {
+                  accounts: items,
+                  total: page.total,
+                  nextCursor: page.nextCursor,
+                  hasMore: page.hasMore,
+                  page: page.page,
+                  pageSize: page.pageSize,
+                  totalPages: page.totalPages,
+                }
               : items);
           }
           if (request.method === "PUT") {
@@ -571,24 +753,6 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           });
           return;
         }
-        if (url.pathname === "/v1/invites/redeem" && request.method === "POST") {
-          const forwardedFor = typeof request.headers["x-forwarded-for"] === "string"
-            ? request.headers["x-forwarded-for"].trim()
-            : undefined;
-          const redeemClientIp = resolveClientIp(request.socket.remoteAddress, forwardedFor, config.trustedProxies);
-          antiAbuse.enforceInviteRateLimit({ clientIp: redeemClientIp, userId: account.userId });
-          const body = await readBody(request);
-          const code = typeof body.code === "string" ? body.code.trim() : "";
-          const deviceNonce = typeof body.deviceNonce === "string" ? body.deviceNonce.trim() : undefined;
-          if (!code) throw new WebsiteError(400, "invalid_request", "缺少邀请口令。");
-          const redeemed = billing.redeemInvite({
-            userId: account.userId,
-            inviteCode: code,
-            deviceNonce,
-            secrets,
-          });
-          return json(response, 200, redeemed);
-        }
         if (url.pathname === "/v1/admin/invites") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           if (request.method === "GET") {
@@ -613,6 +777,14 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             });
             return json(response, 201, created);
           }
+        }
+        const adminInviteClaimsMatch = url.pathname.match(/^\/v1\/admin\/invites\/([^/]+)\/claims$/);
+        if (adminInviteClaimsMatch && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let inviteId: string;
+          try { inviteId = decodeURIComponent(adminInviteClaimsMatch[1]); }
+          catch { throw new WebsiteError(400, "invalid_request", "邀请链接 ID 格式无效。"); }
+          return json(response, 200, { claims: billing.listInviteClaims(inviteId) });
         }
         const adminInviteMatch = url.pathname.match(/^\/v1\/admin\/invites\/([^/]+)$/);
         if (adminInviteMatch && request.method === "PATCH") {
@@ -694,69 +866,178 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           if (!prices) throw new WebsiteError(404, "price_unknown", "尚无这个模型和时段的已核实价格，请核对官方账单后配置。");
           return json(response, 200, prices);
         }
+        if (url.pathname === "/v1/admin/billing/adjustments" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const userId = url.searchParams.get("userId")?.trim() || undefined;
+          const kind = url.searchParams.get("kind")?.trim() || undefined;
+          const rawPage = url.searchParams.get("page");
+          const rawPageSize = url.searchParams.get("pageSize");
+          const page = rawPage && /^\d+$/.test(rawPage) ? Math.max(1, Number(rawPage)) : 1;
+          const pageSize = rawPageSize && /^\d+$/.test(rawPageSize) ? Math.min(100, Math.max(1, Number(rawPageSize))) : 30;
+          return json(response, 200, billing.listBillingAdjustments({ userId, kind, page, pageSize }));
+        }
+        if (url.pathname === "/v1/admin/search" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const q = url.searchParams.get("q") ?? "";
+          return json(response, 200, runAdminGlobalSearch({ accounts, billing, telemetry, query: q }));
+        }
+        const adminUserProfileMatch = url.pathname.match(/^\/v1\/admin\/users\/([^/]+)\/profile$/);
+        if (adminUserProfileMatch && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let targetUserId: string;
+          try { targetUserId = decodeURIComponent(adminUserProfileMatch[1]); }
+          catch { throw new WebsiteError(400, "invalid_request", "userId 格式无效。"); }
+          return json(response, 200, await inspectAdminUserProfile({ accounts, billing, telemetry, runtimes, userId: targetUserId }));
+        }
+        const adminUserSessionsMatch = url.pathname.match(/^\/v1\/admin\/users\/([^/]+)\/sessions$/);
+        if (adminUserSessionsMatch && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          let targetUserId: string;
+          try { targetUserId = decodeURIComponent(adminUserSessionsMatch[1]); }
+          catch { throw new WebsiteError(400, "invalid_request", "userId 格式无效。"); }
+          const sessions = await listAdminUserWorkspaceSessions({ accounts, telemetry, runtimes, userId: targetUserId });
+          return json(response, 200, { sessions });
+        }
+        if (url.pathname === "/v1/admin/sessions/tree" && request.method === "GET") {
+          if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
+          const userId = url.searchParams.get("userId")?.trim() ?? "";
+          const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+          return json(response, 200, await inspectAdminSessionTree({ accounts, billing, telemetry, runtimes, userId, sessionId }));
+        }
         if (url.pathname === "/v1/admin/usage" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          const filterKeys = ["instanceId", "userId", "taskId", "model", "testRunId", "from", "to", "status", "purpose", "fundingSource", "testOnly"] as const;
-          const filters = Object.fromEntries(
+          const filterKeys = ["instanceId", "userId", "taskId", "requestId", "model", "testRunId", "from", "to", "status", "purpose", "fundingSource", "testOnly", "q"] as const;
+          const filters: Record<string, any> = Object.fromEntries(
             filterKeys.flatMap((key) => {
               const val = url.searchParams.get(key)?.trim();
               return val ? [[key, val]] : [];
             }),
           );
+          const rawCategory = url.searchParams.get("category")?.trim();
+          if (rawCategory) {
+            if (!["all", "foreground_qa", "document_ops", "background_aux", "pending", "test"].includes(rawCategory)) {
+              throw new WebsiteError(400, "invalid_request", "category 参数无效。");
+            }
+            filters.category = rawCategory as AdminUsageCallFamily;
+          } else if (filters.testOnly !== "1" && !filters.testRunId) {
+            filters.category = "all";
+          }
+          if (typeof filters.q === "string" && filters.q) {
+            const matchedEmailUsers = accounts.findUserIdsByQuery(filters.q, 200);
+            if (matchedEmailUsers.length > 0) filters.resolvedUserIds = matchedEmailUsers;
+          }
           let limit = 100;
-          if (url.searchParams.has("limit")) {
-            const rawLimit = url.searchParams.get("limit")!;
-            if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
-            limit = Number(rawLimit);
+          const rawLimitParam = url.searchParams.get("pageSize") ?? url.searchParams.get("limit");
+          if (rawLimitParam !== null) {
+            if (!/^\d+$/.test(rawLimitParam)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+            limit = Number(rawLimitParam);
             if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 500 之间。");
           }
-          const cursor = url.searchParams.get("cursor")?.trim() || undefined;
-          const page = billing.requestsPage(filters, { limit, cursor });
-          const rawRows = page.requests as Array<Record<string, any>>;
-          const userIds = [...new Set(rawRows.map((row) => (typeof row.userId === "string" ? row.userId : "")).filter(Boolean))];
-          const emailByUserId = new Map<string, string>();
-          if (userIds.length > 0) {
-            const placeholders = userIds.map(() => "?").join(", ");
-            const emailRows = database.prepare(
-              `SELECT id, email FROM "user" WHERE emailVerified != 0 AND id IN (${placeholders})`,
-            ).all(...userIds) as Array<{ id: string; email: string }>;
-            for (const er of emailRows) emailByUserId.set(er.id, er.email);
+          let pageNum: number | undefined;
+          if (url.searchParams.has("page")) {
+            const rawPage = url.searchParams.get("page")!;
+            if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) throw new WebsiteError(400, "invalid_request", "page 参数无效。");
+            pageNum = Number(rawPage);
           }
-          const rows = rawRows.map((row) => {
-            const frozen = row.price as FrozenPrice | undefined;
-            const breakdown = row.usage && frozen?.prices ? explainUsagePricing(row.usage, frozen.prices) : undefined;
-            const startMs = typeof row.createdAt === "string" ? Date.parse(row.createdAt) : Number.NaN;
-            const endMs = typeof row.completedAt === "string" ? Date.parse(row.completedAt) : Number.NaN;
-            const latencyMs = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
-            const inputTokens = typeof row.usage?.inputTokens === "number" ? row.usage.inputTokens : 0;
-            const cacheHitTokens = typeof row.usage?.inputCacheHitTokens === "number" ? row.usage.inputCacheHitTokens : 0;
-            const cacheHitRate = inputTokens > 0 ? cacheHitTokens / inputTokens : null;
-            const accountEmail = typeof row.userId === "string" ? (emailByUserId.get(row.userId) ?? null) : null;
-            return {
-              ...row,
-              accountEmail,
-              latencyMs,
-              cacheHitRate,
-              ...(breakdown ? { pricingBreakdown: breakdown } : {}),
-            };
-          });
+          const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+          const groupBy = url.searchParams.get("groupBy")?.trim() || "request";
+
+          const enrichRows = <T extends Record<string, any>>(rawRows: T[]) => {
+            const userIds = [...new Set(rawRows.map((row) => (typeof row.userId === "string" ? row.userId : "")).filter(Boolean))];
+            const emailByUserId = new Map<string, string>();
+            if (userIds.length > 0) {
+              const placeholders = userIds.map(() => "?").join(", ");
+              const emailRows = database.prepare(
+                `SELECT u.id, u.email
+                 FROM "user" u
+                 JOIN website_accounts a ON a.user_id = u.id
+                 WHERE a.status NOT IN ('deleted', 'deleting') AND u.emailVerified != 0 AND u.id IN (${placeholders})`,
+              ).all(...userIds) as Array<{ id: string; email: string }>;
+              for (const er of emailRows) emailByUserId.set(er.id, er.email);
+            }
+            return rawRows.map((row) => {
+              const frozen = row.price as FrozenPrice | undefined;
+              const breakdown = row.usage && frozen?.prices ? explainUsagePricing(row.usage, frozen.prices) : undefined;
+              const startMs = typeof row.createdAt === "string" ? Date.parse(row.createdAt) : Number.NaN;
+              const endMs = typeof row.completedAt === "string" ? Date.parse(row.completedAt) : Number.NaN;
+              const firstByteMs = typeof row.firstByteAt === "string" ? Date.parse(row.firstByteAt) : Number.NaN;
+              const latencyMs = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
+              const ttftMs = Number.isFinite(startMs) && Number.isFinite(firstByteMs) && firstByteMs >= startMs ? firstByteMs - startMs : null;
+              const inputTokens = typeof row.usage?.inputTokens === "number" ? row.usage.inputTokens : 0;
+              const cacheHitTokens = typeof row.usage?.inputCacheHitTokens === "number" ? row.usage.inputCacheHitTokens : 0;
+              const cacheHitRate = inputTokens > 0 ? cacheHitTokens / inputTokens : null;
+              const accountEmail = typeof row.userId === "string" ? (emailByUserId.get(row.userId) ?? null) : null;
+              return {
+                ...row,
+                accountEmail,
+                latencyMs,
+                ttftMs,
+                cacheHitRate,
+                ...(breakdown ? { pricingBreakdown: breakdown } : {}),
+              };
+            });
+          };
+
+          if (groupBy === "task") {
+            const grouped = billing.requestsGroupedByTask(filters, { page: pageNum ?? 1, pageSize: Math.min(100, limit) });
+            const allRaw = grouped.groups.flatMap((g) => g.requests);
+            const enrichedAll = enrichRows(allRaw);
+            const byId = new Map(enrichedAll.map((r) => [String(r.physicalRequestId), r]));
+            const emailByUser = new Map<string, string | null>();
+            for (const r of enrichedAll) {
+              if (typeof r.userId === "string") emailByUser.set(r.userId, (r.accountEmail as string | null) ?? null);
+            }
+            const groups = grouped.groups.map((g) => ({
+              ...g,
+              accountEmail: emailByUser.get(g.userId) ?? null,
+              requests: g.requests.map((r) => byId.get(String(r.physicalRequestId)) ?? r),
+            }));
+            return json(response, 200, {
+              groupBy: "task",
+              groups,
+              total: grouped.total,
+              page: grouped.page,
+              pageSize: grouped.pageSize,
+              totalPages: grouped.totalPages,
+              summary: grouped.summary,
+            });
+          }
+
+          const page = billing.requestsPage(filters, { limit, cursor, page: pageNum });
+          const rows = enrichRows(page.requests as Array<Record<string, any>>);
           return json(response, 200, {
             requests: rows,
             total: page.total,
             nextCursor: page.nextCursor,
             hasMore: page.hasMore,
+            page: page.page,
+            pageSize: page.pageSize,
+            totalPages: page.totalPages,
+            summary: page.summary,
           });
         }
         if (url.pathname === "/v1/admin/metrics/cost" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          let days = 7;
+          let days: number | undefined;
           if (url.searchParams.has("days")) {
             const rawDays = url.searchParams.get("days")!;
-            if (!/^\d+$/.test(rawDays)) throw new WebsiteError(400, "invalid_request", "days 仅支持 1、7 或 30。");
+            if (!/^\d+$/.test(rawDays)) throw new WebsiteError(400, "invalid_request", "days 参数无效。");
             days = Number(rawDays);
           }
+          const rawRange = url.searchParams.get("range")?.trim() as AdminTimeRangePreset | undefined;
+          if (rawRange && !["1d", "7d", "30d", "90d", "180d", "1y", "all", "custom"].includes(rawRange)) {
+            throw new WebsiteError(400, "invalid_request", "range 参数无效。");
+          }
+          const rawGran = url.searchParams.get("granularity")?.trim() as AdminTimeGranularity | undefined;
+          if (rawGran && !["auto", "day", "week", "month"].includes(rawGran)) {
+            throw new WebsiteError(400, "invalid_request", "granularity 参数无效。");
+          }
+          const from = url.searchParams.get("from")?.trim() || undefined;
+          const to = url.searchParams.get("to")?.trim() || undefined;
+          if (from && !parseStrictUtcDay(from)) throw new WebsiteError(400, "invalid_request", "from 日期格式无效，应为有效的 YYYY-MM-DD。");
+          if (to && !parseStrictUtcDay(to)) throw new WebsiteError(400, "invalid_request", "to 日期格式无效，应为有效的 YYYY-MM-DD。");
           const source = url.searchParams.get("source")?.trim() || "platform";
-          return json(response, 200, billing.costMetrics({ days, source }));
+          return json(response, 200, billing.costMetrics({ days, range: rawRange, from, to, granularity: rawGran, source }));
         }
         if (url.pathname === "/v1/admin/system/health" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
@@ -777,41 +1058,93 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
         }
         if (url.pathname === "/v1/admin/analytics" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
-          let days: 7 | 30 = 7;
+          let days: number | undefined;
           if (url.searchParams.has("days")) {
             const rawDays = url.searchParams.get("days")!;
-            if (rawDays !== "7" && rawDays !== "30") {
-              throw new WebsiteError(400, "invalid_request", "days 仅支持 7 或 30。");
+            if (!["7", "30", "90", "180", "365"].includes(rawDays)) {
+              throw new WebsiteError(400, "invalid_request", "days 仅支持 7、30、90、180 或 365。");
             }
-            days = Number(rawDays) as 7 | 30;
+            days = Number(rawDays);
           }
-          return json(response, 200, telemetry.analytics(database, { days }));
+          const rawRange = url.searchParams.get("range")?.trim() as AdminTimeRangePreset | undefined;
+          if (rawRange && !["7d", "30d", "90d", "180d", "1y", "all", "custom"].includes(rawRange)) {
+            throw new WebsiteError(400, "invalid_request", "range 参数无效。");
+          }
+          const rawGran = url.searchParams.get("granularity")?.trim() as AdminTimeGranularity | undefined;
+          if (rawGran && !["auto", "day", "week", "month"].includes(rawGran)) {
+            throw new WebsiteError(400, "invalid_request", "granularity 参数无效。");
+          }
+          const from = url.searchParams.get("from")?.trim() || undefined;
+          const to = url.searchParams.get("to")?.trim() || undefined;
+          if (from && !parseStrictUtcDay(from)) throw new WebsiteError(400, "invalid_request", "from 日期格式无效，应为有效的 YYYY-MM-DD。");
+          if (to && !parseStrictUtcDay(to)) throw new WebsiteError(400, "invalid_request", "to 日期格式无效，应为有效的 YYYY-MM-DD。");
+          const report = telemetry.analytics(database, {
+            days,
+            range: rawRange,
+            from,
+            to,
+            granularity: rawGran,
+            historicalUsageActivity: (fDay, tDay) => billing.historicalDailyUsageActivity(fDay, tDay),
+            historicalQuestionCountsByUser: (fIso, tIso) => billing.historicalForegroundQuestionCountsByUser(fIso, tIso),
+            firstUsageDayByUser: (tIso) => billing.firstUsageDayByUser(tIso),
+          });
+          report.antiAbuseDecisions = billing.antiAbuseDecisionStats(report.from, report.to);
+          report.callStatusBreakdown = billing.callStatusBreakdown(report.from, report.to);
+          return json(response, 200, report);
         }
         if (url.pathname === "/v1/admin/conversations" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
           let limit = 30;
-          if (url.searchParams.has("limit")) {
-            const rawLimit = url.searchParams.get("limit")!;
-            if (!/^\d+$/.test(rawLimit)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
-            limit = Number(rawLimit);
+          const rawLimitParam = url.searchParams.get("pageSize") ?? url.searchParams.get("limit");
+          if (rawLimitParam !== null) {
+            if (!/^\d+$/.test(rawLimitParam)) throw new WebsiteError(400, "invalid_request", "limit 参数无效。");
+            limit = Number(rawLimitParam);
+          }
+          let pageNum: number | undefined;
+          if (url.searchParams.has("page")) {
+            const rawPage = url.searchParams.get("page")!;
+            if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) throw new WebsiteError(400, "invalid_request", "page 参数无效。");
+            pageNum = Number(rawPage);
           }
           const cursor = url.searchParams.get("cursor")?.trim() || undefined;
           const from = url.searchParams.get("from")?.trim() || undefined;
           const to = url.searchParams.get("to")?.trim() || undefined;
           const userId = url.searchParams.get("userId")?.trim() || undefined;
+          const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
+          const nodeId = url.searchParams.get("nodeId")?.trim() || undefined;
+          const taskId = url.searchParams.get("taskId")?.trim() || undefined;
+          const purpose = url.searchParams.get("purpose")?.trim() || undefined;
+          const status = (url.searchParams.get("status")?.trim() || undefined) as TelemetryTurnStatus | undefined;
           const query = url.searchParams.get("query")?.trim() || undefined;
           const fundingSource = (url.searchParams.get("fundingSource")?.trim() || undefined) as TelemetryFundingSource | undefined;
           const anomaly = (url.searchParams.get("anomaly")?.trim() || undefined) as ("any" | TelemetryAnomalyFlag) | undefined;
-          return json(response, 200, telemetry.listConversations(database, {
+          const mode = url.searchParams.get("mode")?.trim() || "turns";
+
+          // 跨 ID 联动搜索：在问答审计中支持直接输入邮箱、requestId（physicalRequestId）、taskId、userId、sessionId 或关键词。
+          const resolvedUserIds = query ? accounts.findUserIdsByQuery(query, 200) : undefined;
+          const resolvedTaskIds = query && query.length >= 3 ? billing.findTaskIdsByRequestId(query, 200) : undefined;
+          const listOptions = {
             limit,
+            page: pageNum,
             cursor,
             from,
             to,
             userId,
+            sessionId,
+            nodeId,
+            taskId,
+            purpose,
+            status,
             query,
+            resolvedUserIds,
+            resolvedTaskIds,
             fundingSource,
             anomaly,
-          }));
+          };
+          if (mode === "sessions") {
+            return json(response, 200, telemetry.listSessions(database, listOptions));
+          }
+          return json(response, 200, telemetry.listConversations(database, listOptions));
         }
         if (url.pathname === "/v1/admin/diagnostics/export" && request.method === "GET") {
           if (account.role !== "admin") throw new WebsiteError(403, "forbidden", "需要管理员权限。");
@@ -841,8 +1174,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           throw new WebsiteError(404, "not_found", "管理接口不存在。");
         }
         if (url.pathname === "/v1/account/provider") {
-          const runtime = await runtimes.get(account.userId);
           if (request.method === "GET") {
+            const runtime = await runtimes.get(account.userId);
             const payload = await runtime.manage(async () => {
               const ai = runtime.service.getAiConfiguration();
               const hasPersonalProfile = runtime.store.listProviderProfiles().some((profile) => !connections.get(profile.id) && profile.credentialConfigured);
@@ -857,6 +1190,7 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             return json(response, 200, { configured: true });
           }
           if (request.method === "DELETE") {
+            const runtime = await runtimes.get(account.userId);
             await runtime.manage(async () => {
               const profile = runtime.store.getProviderProfile("website-personal");
               if (profile) runtime.store.replaceProviderCredential({ ...profile, enabled: false, credentialConfigured: false, configurationVersion: profile.configurationVersion + 1 }, undefined);
@@ -866,8 +1200,8 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
             return json(response, 200, { configured: false });
           }
         }
-        // Old instance-wide administration and full-key endpoints are never public website APIs.
-        if (/^\/v1\/(?:launcher|run-records)(?:\/|$)/.test(url.pathname)
+        // Old instance-wide administration, retired invite-stacking, and full-key endpoints are never public website APIs.
+        if (/^\/v1\/(?:launcher|run-records|invites)(?:\/|$)/.test(url.pathname)
           || /^\/v1\/provider-profiles\/[^/]+\/credential$/.test(url.pathname)) throw new WebsiteError(404, "not_found", "网站不提供此接口。");
         await (await runtimes.get(account.userId)).request(request, response);
       } catch (error) {
@@ -888,7 +1222,13 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
           json(response, status, { error: { code: "codex_authorization_error", message: error.message } });
         }
         else if (error instanceof ChatGptPlanConnectionError) json(response, 400, { error: { code: "chatgpt_authorization_error", message: error.message } });
-        else if (error instanceof WebsiteError) json(response, error.status, { error: { code: error.code, message: error.message } });
+        else if (error instanceof WebsiteError) {
+          const retryAfterSec = (error as WebsiteError & { retryAfterSec?: number }).retryAfterSec;
+          if (typeof retryAfterSec === "number" && retryAfterSec > 0) {
+            response.setHeader("Retry-After", String(retryAfterSec));
+          }
+          json(response, error.status, { error: { code: error.code, message: error.message } });
+        }
         else {
           if (!recordedHealthError) {
             recordedHealthError = true;
@@ -952,22 +1292,59 @@ export async function createWebsiteServer(config: WebsiteConfig, options: {
     }, trashCleanupIntervalMs);
     trashCleanupTimer.unref?.();
 
-    return { server, auth, accounts, runtimes, database, billing, antiAbuse, healthMonitor, telemetry, close() {
-      return closingPromise ??= (async () => {
-      closing = true;
-      healthMonitor.recordEvent({ category: "lifecycle", code: "server_closing", message: "Website server shutting down" });
-      clearInterval(trashCleanupTimer);
-      await activeTrashSweep;
-      await deletions.close();
-      await runtimes.close();
-      server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      await waitForIdle(() => requests > 0);
-      telemetry.close();
-      billing.close();
-      database.close();
-      })();
-    } };
+    const backfillAbort = new AbortController();
+    let backfillPromise: Promise<unknown> | undefined;
+    // 一次性历史工作区回填严格延后到端口就绪（listening）且启动阶段 WAL/挂起任务恢复完成后后台异步执行，
+    // 绝不阻塞 /health 就绪探针；关闭服务时通过 AbortSignal 优雅中断并等待其安全收尾后再关闭 SQLite。
+    server.once("listening", () => {
+      if (closing) return;
+      backfillPromise = backfillTelemetryFromWorkspacesOnce({
+        accounts,
+        billing,
+        telemetry,
+        runtimes,
+        signal: backfillAbort.signal,
+      }).catch((err) => {
+        if (!closing && !backfillAbort.signal.aborted) {
+          console.warn("Background workspace telemetry backfill failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    });
+
+    return {
+      server,
+      auth,
+      accounts,
+      runtimes,
+      database,
+      billing,
+      antiAbuse,
+      healthMonitor,
+      telemetry,
+      waitForBackgroundBackfill() {
+        return backfillPromise ? backfillPromise.then(() => undefined) : Promise.resolve();
+      },
+      close() {
+        return closingPromise ??= (async () => {
+          closing = true;
+          backfillAbort.abort();
+          healthMonitor.recordEvent({ category: "lifecycle", code: "server_closing", message: "Website server shutting down" });
+          clearInterval(trashCleanupTimer);
+          await backfillPromise?.catch(() => undefined);
+          await activeTrashSweep;
+          await deletions.close();
+          await runtimes.close();
+          server.closeAllConnections();
+          await new Promise<void>(resolve => server.close(() => resolve()));
+          await waitForIdle(() => requests > 0);
+          telemetry.close();
+          billing.close();
+          database.close();
+        })();
+      },
+    };
   } catch (error) {
     await startupRuntimes?.close();
     startupTelemetry?.close();

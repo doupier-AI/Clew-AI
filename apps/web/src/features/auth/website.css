@@ -12,4 +12,3 @@
 .website-settings button { justify-self: start; }
 .website-settings table { width: 100%; text-align: left; border-collapse: collapse; }
 .website-settings th, .website-settings td { padding: 8px; border-bottom: 1px solid var(--line); }
-.website-usage { padding: 10px 20px; font-size: 13px; background: var(--surface-subtle); }

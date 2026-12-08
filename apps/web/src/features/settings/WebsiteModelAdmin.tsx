@@ -22,6 +22,37 @@ interface Connection {
   models: Array<{ modelId: string; prices: Prices }>;
 }
 
+interface DraftModel {
+  rowKey: string;
+  modelId: string;
+  prices: Prices;
+  tiersText: string;
+  toolsText: string;
+}
+
+interface DraftConnection extends Omit<Connection, "models"> {
+  models: DraftModel[];
+}
+
+let draftModelKeyCounter = 1;
+function createDraftModel(model: { modelId: string; prices: Prices }): DraftModel {
+  const prices = structuredClone(model.prices);
+  return {
+    rowKey: `model-row-${draftModelKeyCounter++}`,
+    modelId: model.modelId,
+    prices,
+    tiersText: prices.tiers !== undefined ? JSON.stringify(prices.tiers) : "",
+    toolsText: prices.tools !== undefined ? JSON.stringify(prices.tools) : "",
+  };
+}
+
+function toDraftConnection(value: Connection): DraftConnection {
+  return {
+    ...structuredClone(value),
+    models: value.models.map((item) => createDraftModel(item)),
+  };
+}
+
 interface OfficialPriceEntry {
   providerId: string;
   modelId: string;
@@ -47,18 +78,18 @@ const ADVANCED_PRICE_FIELDS = [
   ["cacheWrite1h", "1 小时缓存写入"],
 ] as const;
 
-export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void> }) {
+export function WebsiteModelAdmin({ onChanged, refreshSignal }: { onChanged: () => Promise<void>; refreshSignal?: number }) {
   const { api } = useServices();
   const [connections, setConnections] = useState<Connection[]>([]);
   const [catalog, setCatalog] = useState<ProviderDefinition[]>([]);
   const [priceCatalog, setPriceCatalog] = useState<OfficialPriceEntry[]>([]);
-  const [draft, setDraft] = useState<Connection>();
+  const [draft, setDraft] = useState<DraftConnection>();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Connection | null>(null);
-  const [appliedCatalogMeta, setAppliedCatalogMeta] = useState<Record<number, OfficialPriceEntry>>({});
+  const [appliedCatalogMeta, setAppliedCatalogMeta] = useState<Record<string, OfficialPriceEntry>>({});
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -72,10 +103,10 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
       api.getProviderCatalog().then((all) => setCatalog(all.filter((item) => item.authMode !== "chatgpt_oauth"))),
       websiteApi<OfficialPriceEntry[]>("/v1/admin/model-prices/catalog").then(setPriceCatalog).catch(() => []),
     ]).catch((cause) => setError(cause instanceof Error ? cause.message : "加载平台连接失败。"));
-  }, [api]);
+  }, [api, refreshSignal]);
 
   const edit = (value: Connection) => {
-    setDraft(structuredClone(value));
+    setDraft(toDraftConnection(value));
     setKey("");
     setMessage("");
     setError("");
@@ -83,7 +114,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
     setTestResult(null);
   };
 
-  async function testConnection(target: Connection) {
+  async function testConnection(target: DraftConnection) {
     const model = target.defaultModel || target.models.find((item) => item.modelId.trim())?.modelId.trim() || "";
     setTesting(true);
     setTestResult(null);
@@ -103,12 +134,12 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
     }
   }
 
-  function updatePrice(index: number, name: string, value: unknown) {
+  function updatePrice(rowKey: string, name: string, value: unknown) {
     setDraft((current) =>
       current && {
         ...current,
-        models: current.models.map((model, i) =>
-          i !== index
+        models: current.models.map((model) =>
+          model.rowKey !== rowKey
             ? model
             : {
                 ...model,
@@ -122,25 +153,41 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
     );
   }
 
-  function applyCatalogEntry(index: number, entry: OfficialPriceEntry) {
+  function updateDraftModelText(rowKey: string, field: "tiersText" | "toolsText", value: string) {
+    setDraft((current) =>
+      current && {
+        ...current,
+        models: current.models.map((model) =>
+          model.rowKey !== rowKey ? model : { ...model, [field]: value },
+        ),
+      },
+    );
+  }
+
+  function applyCatalogEntry(rowKey: string, entry: OfficialPriceEntry) {
     setDraft((current) => {
       if (!current) return current;
-      const prevModelId = current.models[index]?.modelId ?? "";
+      const target = current.models.find((item) => item.rowKey === rowKey);
+      const prevModelId = target?.modelId ?? "";
       const nextModelId = prevModelId.trim() || entry.modelId;
+      const clonedPrices = structuredClone(entry.prices);
       return {
         ...current,
         defaultModel: current.defaultModel || nextModelId,
-        models: current.models.map((model, i) =>
-          i === index
+        models: current.models.map((model) =>
+          model.rowKey === rowKey
             ? {
+                ...model,
                 modelId: nextModelId,
-                prices: structuredClone(entry.prices),
+                prices: clonedPrices,
+                tiersText: clonedPrices.tiers !== undefined ? JSON.stringify(clonedPrices.tiers) : "",
+                toolsText: clonedPrices.tools !== undefined ? JSON.stringify(clonedPrices.tools) : "",
               }
             : model,
         ),
       };
     });
-    setAppliedCatalogMeta((curr) => ({ ...curr, [index]: entry }));
+    setAppliedCatalogMeta((curr) => ({ ...curr, [rowKey]: entry }));
   }
 
   const handleDelete = async (target: Connection) => {
@@ -242,12 +289,47 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
           className="settings-stack"
           onSubmit={(event) => {
             event.preventDefault();
+            const normalizedModels: Array<{ modelId: string; prices: Prices }> = [];
+            for (const model of draft.models) {
+              const nextPrices: Prices = { ...model.prices };
+              const trimmedTiers = model.tiersText.trim();
+              if (!trimmedTiers) {
+                delete nextPrices.tiers;
+              } else {
+                try {
+                  const parsed = JSON.parse(trimmedTiers);
+                  if (!Array.isArray(parsed)) throw new Error("not array");
+                  nextPrices.tiers = parsed;
+                } catch {
+                  setError(`模型「${model.modelId || "未命名"}」的长上下文阶梯价必须是有效的 JSON 数组。`);
+                  return;
+                }
+              }
+              const trimmedTools = model.toolsText.trim();
+              if (!trimmedTools) {
+                delete nextPrices.tools;
+              } else {
+                try {
+                  const parsed = JSON.parse(trimmedTools);
+                  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+                  nextPrices.tools = parsed;
+                } catch {
+                  setError(`模型「${model.modelId || "未命名"}」的独立工具费用必须是有效的 JSON 对象。`);
+                  return;
+                }
+              }
+              normalizedModels.push({ modelId: model.modelId, prices: nextPrices });
+            }
             setBusy(true);
             setMessage("");
             setError("");
             void (async () => {
               try {
-                await websiteApi("/v1/admin/model-connections", "POST", { ...draft, apiKey: key || undefined });
+                await websiteApi("/v1/admin/model-connections", "POST", {
+                  ...draft,
+                  models: normalizedModels,
+                  apiKey: key || undefined,
+                });
                 setKey("");
                 setDraft(undefined);
                 await refresh();
@@ -329,19 +411,26 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
           {draft.models.map((model, index) => {
             const providerCatalog = priceCatalog.filter((entry) => entry.providerId === draft.providerId);
             const selectableCatalog = providerCatalog.length > 0 ? providerCatalog : priceCatalog;
-            const appliedMeta = appliedCatalogMeta[index]
+            const appliedMeta = appliedCatalogMeta[model.rowKey]
               ?? priceCatalog.find((entry) => entry.providerId === draft.providerId && entry.modelId === model.modelId);
             const currency = String(model.prices.currency ?? "CNY");
 
             return (
-              <div key={index} className="admin-model-fieldset">
+              <div key={model.rowKey} className="admin-model-fieldset">
                 <div className="admin-model-fieldset__head">
                   <h3 className="admin-model-fieldset__title">开放模型 {index + 1}</h3>
                   <button
                     type="button"
                     className="clew-ui-btn clew-ui-btn--ghost"
                     disabled={draft.models.length === 1}
-                    onClick={() => setDraft({ ...draft, models: draft.models.filter((_, i) => i !== index) })}
+                    onClick={() => {
+                      setDraft({ ...draft, models: draft.models.filter((item) => item.rowKey !== model.rowKey) });
+                      setAppliedCatalogMeta((curr) => {
+                        const next = { ...curr };
+                        delete next[model.rowKey];
+                        return next;
+                      });
+                    }}
                   >
                     移除此模型
                   </button>
@@ -364,7 +453,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                           const picked = selectableCatalog.find(
                             (entry) => `${entry.providerId}:${entry.modelId}` === next,
                           );
-                          if (picked) applyCatalogEntry(index, picked);
+                          if (picked) applyCatalogEntry(model.rowKey, picked);
                         }}
                       />
                     </div>
@@ -391,7 +480,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                         setDraft({
                           ...draft,
                           defaultModel: draft.defaultModel === model.modelId ? event.target.value : draft.defaultModel,
-                          models: draft.models.map((item, i) => (i === index ? { ...item, modelId: event.target.value } : item)),
+                          models: draft.models.map((item) => (item.rowKey === model.rowKey ? { ...item, modelId: event.target.value } : item)),
                         })
                       }
                     />
@@ -406,7 +495,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                         step="any"
                         required
                         value={String(model.prices[name] ?? "")}
-                        onChange={(event) => updatePrice(index, name, event.target.value)}
+                        onChange={(event) => updatePrice(model.rowKey, name, event.target.value)}
                       />
                     </label>
                   ))}
@@ -420,9 +509,9 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                         { value: "USD", label: "USD（美元）" },
                       ]}
                       onChange={(nextCurrency) => {
-                        updatePrice(index, "currency", nextCurrency);
+                        updatePrice(model.rowKey, "currency", nextCurrency);
                         if (nextCurrency !== "CNY" && !model.prices.cnyPerUnit) {
-                          updatePrice(index, "cnyPerUnit", "7.25");
+                          updatePrice(model.rowKey, "cnyPerUnit", "7.25");
                         }
                       }}
                     />
@@ -437,7 +526,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                         step="any"
                         required
                         value={String(model.prices.cnyPerUnit ?? "")}
-                        onChange={(event) => updatePrice(index, "cnyPerUnit", event.target.value)}
+                        onChange={(event) => updatePrice(model.rowKey, "cnyPerUnit", event.target.value)}
                       />
                     </label>
                   ) : null}
@@ -464,7 +553,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                           min="0"
                           step="any"
                           value={String(model.prices[name] ?? "")}
-                          onChange={(event) => updatePrice(index, name, event.target.value)}
+                          onChange={(event) => updatePrice(model.rowKey, name, event.target.value)}
                         />
                       </label>
                     ))}
@@ -474,7 +563,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                         className="settings-input settings-input--mono"
                         placeholder="留空立即生效"
                         value={String(model.prices.effectiveFrom ?? "")}
-                        onChange={(event) => updatePrice(index, "effectiveFrom", event.target.value)}
+                        onChange={(event) => updatePrice(model.rowKey, "effectiveFrom", event.target.value)}
                       />
                     </label>
                     <label className="admin-field">
@@ -482,17 +571,18 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                       <input
                         className="settings-input settings-input--mono"
                         placeholder='[{"aboveInputTokens":200000,"input":"2.5","cachedInput":"0.625","output":"15"}]'
-                        defaultValue={model.prices.tiers ? JSON.stringify(model.prices.tiers) : ""}
+                        value={model.tiersText}
+                        onChange={(event) => updateDraftModelText(model.rowKey, "tiersText", event.target.value)}
                         onBlur={(event) => {
                           const trimmed = event.target.value.trim();
                           if (!trimmed) {
-                            updatePrice(index, "tiers", undefined);
+                            updatePrice(model.rowKey, "tiers", undefined);
                             return;
                           }
                           try {
                             const parsed = JSON.parse(trimmed);
                             if (!Array.isArray(parsed)) throw new Error("not array");
-                            updatePrice(index, "tiers", parsed);
+                            updatePrice(model.rowKey, "tiers", parsed);
                             setError("");
                           } catch {
                             setError("长上下文阶梯价必须是有效的 JSON 数组。");
@@ -504,16 +594,19 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
                       <span className="admin-field__label">独立工具费用（JSON 对象）</span>
                       <input
                         className="settings-input settings-input--mono"
-                        defaultValue={model.prices.tools ? JSON.stringify(model.prices.tools) : ""}
+                        value={model.toolsText}
                         placeholder='{"web_search":"0.01"}'
+                        onChange={(event) => updateDraftModelText(model.rowKey, "toolsText", event.target.value)}
                         onBlur={(event) => {
                           const trimmed = event.target.value.trim();
                           if (!trimmed) {
-                            updatePrice(index, "tools", undefined);
+                            updatePrice(model.rowKey, "tools", undefined);
                             return;
                           }
                           try {
-                            updatePrice(index, "tools", JSON.parse(trimmed));
+                            const parsed = JSON.parse(trimmed);
+                            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+                            updatePrice(model.rowKey, "tools", parsed);
                             setError("");
                           } catch {
                             setError("独立工具费用必须是有效的 JSON 对象。");
@@ -531,7 +624,7 @@ export function WebsiteModelAdmin({ onChanged }: { onChanged: () => Promise<void
             <button
               type="button"
               className="clew-ui-btn clew-ui-btn--secondary"
-              onClick={() => setDraft({ ...draft, models: [...draft.models, { modelId: "", prices: emptyPrices() }] })}
+              onClick={() => setDraft({ ...draft, models: [...draft.models, createDraftModel({ modelId: "", prices: emptyPrices() })] })}
             >
               <Icon name="plus" size={14} />
               <span>添加开放模型</span>

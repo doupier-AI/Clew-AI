@@ -304,19 +304,24 @@ export async function prepareAnonymousSignInPayload(options: {
   const inviteCode = typeof options.inviteCode === "string" && options.inviteCode.trim()
     ? options.inviteCode.trim()
     : undefined;
+  const fpCollector = options.collectFingerprintImpl ?? collectBrowserFingerprint;
   if (inviteCode) {
-    // 专属邀请链接快速通道：免算 PoW 与慢指纹，仅收集轻量 L1 设备标识用于同设备去重。
-    const deviceNonce = await getOrCreateDeviceNonce().catch(() => undefined);
+    // 专属邀请链接通道：彻底解耦公网 trialAntiAbuseEnabled / trialFingerprintEnabled（避免 trialCny=0 时静默失效），
+    // 无条件并行采集 L1 deviceNonce 与 L2 浏览器指纹用于同设备/同环境去重；免算 PoW、不启用 IP 限额。
+    const [deviceNonce, fingerprint] = await Promise.all([
+      getOrCreateDeviceNonce().catch(() => undefined),
+      fpCollector().catch(() => undefined),
+    ]);
     return {
       inviteCode,
       ...(deviceNonce ? { deviceNonce } : {}),
+      ...(fingerprint ? { fingerprint } : {}),
     };
   }
   if (!options.antiAbuseEnabled) {
     return {};
   }
   const shouldCollectFingerprint = options.fingerprintEnabled === true;
-  const fpCollector = options.collectFingerprintImpl ?? collectBrowserFingerprint;
   const [deviceNonce, fingerprint] = await Promise.all([
     getOrCreateDeviceNonce().catch(() => undefined),
     shouldCollectFingerprint ? fpCollector().catch(() => undefined) : Promise.resolve(undefined),

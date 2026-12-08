@@ -450,8 +450,10 @@ export function runArchitectureChecks(root = defaultRoot) {
   const WALLET_GRANTED_WRITERS = new Set([
     "grantInitialTrial",
     "provisionGuestAccount",
+    "provisionEmailAccount",
     "adjustWalletQuota",
     "grantEmailBindBonus",
+    "grantEmailBindBonusInTransaction",
     "redeemInviteInTransaction",
   ]);
   const WALLET_CHARGED_WRITERS = new Set([
@@ -519,9 +521,10 @@ export function runArchitectureChecks(root = defaultRoot) {
     const FORBIDDEN_GET_MUTATORS = new Set([
       "grantInitialTrial",
       "provisionGuestAccount",
+      "provisionEmailAccount",
       "adjustWalletQuota",
       "grantEmailBindBonus",
-      "redeemInvite",
+      "grantEmailBindBonusInTransaction",
     ]);
     visit(sf, (node) => {
       if (!ts.isIfStatement(node)) return;

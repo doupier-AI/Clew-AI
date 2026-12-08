@@ -20,6 +20,7 @@ const app = await createWebsiteServer({ origin: `http://127.0.0.1:${port}`, data
     ] }] }, "application/pdf", async () => Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII=", "base64")), parser: { provider: "mineru-local", adapterVersion: 3 } };
   } },
   sendOtp: async (email, otp) => { await writeFile(join(root, `${email}.otp`), otp, { mode: 0o600 }); },
+  emailOtpCooldownMs: 0,
   physicalProvider: profile => ({ name: "deepseek", defaultModel: profile.model,
     async complete() { throw new Error("Expected metered streaming"); },
     async *completeStream(request) {

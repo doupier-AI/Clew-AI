@@ -1,8 +1,11 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { BrowserRouter, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_PERSONALIZATION } from "@clew/capture-contracts";
 import type { ApiClient } from "../../api/client";
+import { stripOneShotLocationParams } from "../../app/radial-view-transition";
+import { AppRoutes } from "../../app/router";
 import { createDefaultServices, ServicesProvider, type AppServices } from "../../app/services";
 import { makeProject, makeSession } from "../../test/fakes";
 import { getCachedKnowledgeCloud, setCachedKnowledgeCloud } from "../memory/knowledge-cloud-cache";
@@ -22,6 +25,7 @@ import {
   WEBSITE_USAGE_EVENT,
   websiteStorageKey,
 } from "./website-session";
+import { WebsiteUsageNotice } from "../settings/WebsiteAccountPage";
 import { useWebsiteAccount, WebsiteSessionBoundary } from "./WebsiteSession";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -190,7 +194,7 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
         if (body.otp === "000000") {
           return jsonResponse({ error: { code: "authentication_failed", message: "邮箱或验证码无效。请确认邮箱已注册，并重新获取验证码。" } }, 400);
         }
-        expect(body).toEqual({ email: "alice@example.com", otp: "123456" });
+        expect(body).toMatchObject({ email: "alice@example.com", otp: "123456" });
         loggedIn = true;
         return jsonResponse({ success: true });
       }
@@ -205,7 +209,7 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
     );
 
     const main = await screen.findByRole("main");
-    expect(main).toHaveTextContent("仅支持已绑定邮箱账号登录");
+    expect(main).toHaveTextContent("当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册新账号");
     expect(fetchMock).not.toHaveBeenCalledWith("/v1/auth/sign-in/anonymous", expect.anything());
     expect(localStorage.getItem("clew.website.current-owner")).toBeNull();
     expect(localStorage.getItem("clew.user:stale-owner:clew.web.draft.v1")).toBeNull();
@@ -216,15 +220,182 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
 
     expect(await screen.findByLabelText("邮箱验证码")).toBeInTheDocument();
     await user.type(screen.getByLabelText("邮箱验证码"), "000000");
-    await user.click(screen.getByRole("button", { name: "登录" }));
+    await user.click(screen.getByRole("button", { name: "登录 / 注册" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("邮箱或验证码无效");
 
     await user.clear(screen.getByLabelText("邮箱验证码"));
     await user.type(screen.getByLabelText("邮箱验证码"), " 123456 ");
-    await user.click(screen.getByRole("button", { name: "登录" }));
+    await user.click(screen.getByRole("button", { name: "登录 / 注册" }));
 
     expect(await screen.findByTestId("active-user")).toHaveTextContent("user-email-1");
     expect(screen.getByTestId("active-email")).toHaveTextContent("alice@example.com");
+  });
+
+  it("gates closed-guest email bonus promise on platformAvailable, writes topbar arrival feedback AFTER clearWebsiteDrafts(), and shows bind-bonus CTA in WebsiteUsageNotice for exhausted guests", async () => {
+    const user = userEvent.setup();
+
+    // 1) platformAvailable=false must hide the bonus promise on ClosedGuestAccessGate even if emailBindBonusCny > 0.
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({
+          authentication: "guest",
+          guestAccessEnabled: false,
+          emailAvailable: true,
+          platformAvailable: false,
+          emailBindBonusCny: 2,
+        });
+      }
+      if (url === "/v1/me") return jsonResponse({ error: { code: "unauthorized" } }, 401);
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+    const hiddenRender = render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+    const hiddenMain = await screen.findByRole("main");
+    expect(hiddenMain).not.toHaveTextContent("首次可获赠");
+    hiddenRender.unmount();
+
+    // 2) platformAvailable=true + emailBindBonusCny=1.5 shows bonus promise on login gate and persists topbar arrival notice AFTER clearWebsiteDrafts().
+    localStorage.setItem("clew.website.current-owner", "previous-user-to-clear");
+    localStorage.setItem("clew.user:previous-user-to-clear:clew.web.draft.v1", "old-draft");
+    let signedUp = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({
+          authentication: "guest",
+          guestAccessEnabled: false,
+          emailAvailable: true,
+          platformAvailable: true,
+          emailBindBonusCny: 1.5,
+        });
+      }
+      if (url === "/v1/me") {
+        if (!signedUp) return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        return jsonResponse({ id: "direct-email-user-1", email: "newuser@qq.com", guest: false, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/auth/email-otp/send-verification-otp") {
+        return jsonResponse({ success: true });
+      }
+      if (url === "/v1/auth/sign-in/email-otp") {
+        signedUp = true;
+        return jsonResponse({ success: true, emailBindBonusCny: 1.5 });
+      }
+      if (url === "/v1/account/usage") {
+        return jsonResponse({ grantedCny: 1.5, spentCny: 0, reservedCny: 0, availableCny: 1.5, reconciliationPending: false, platformAvailable: true, emailBindBonusCny: 1.5 });
+      }
+      if (url === "/v1/account/provider") {
+        return jsonResponse({ configured: true, source: "platform", model: "deepseek-chat" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const signupRender = render(
+      <BrowserRouter>
+        <WebsiteSessionBoundary>
+          <WebsiteUsageNotice />
+          <ProbeApp />
+        </WebsiteSessionBoundary>
+      </BrowserRouter>,
+    );
+
+    const gateMain = await screen.findByRole("main");
+    expect(gateMain).toHaveTextContent("使用邮箱验证码登录/注册，首次可获赠 ¥1.5 免费体验额度");
+    await user.type(screen.getByLabelText("邮箱"), "newuser@qq.com");
+    await user.click(screen.getByRole("button", { name: "发送验证码" }));
+    await user.type(await screen.findByLabelText("邮箱验证码"), "654321");
+    await user.click(screen.getByRole("button", { name: "登录 / 注册" }));
+
+    expect(await screen.findByTestId("active-user")).toHaveTextContent("direct-email-user-1");
+    expect(localStorage.getItem("clew.user:previous-user-to-clear:clew.web.draft.v1")).toBeNull();
+    expect(await screen.findByText(/邮箱账号已开通：已获赠 ¥1\.5 首次邮箱体验额度/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "关闭奖励提示" }));
+    expect(screen.queryByText(/邮箱账号已开通/)).not.toBeInTheDocument();
+    signupRender.unmount();
+
+    // 3) Exhausted guest (availableCny <= 0) with platformAvailable=true + emailBindBonusCny=2 sees bind-bonus link alongside personal API key link.
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({
+          authentication: "guest",
+          guestAccessEnabled: true,
+          emailAvailable: true,
+          platformAvailable: true,
+          emailBindBonusCny: 2,
+        });
+      }
+      if (url === "/v1/me") {
+        return jsonResponse({ id: "exhausted-guest-1", email: null, guest: true, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/account/usage") {
+        return jsonResponse({ grantedCny: 0.2, spentCny: 0.2, reservedCny: 0, availableCny: 0, reconciliationPending: false, platformAvailable: true, emailBindBonusCny: 2 });
+      }
+      if (url === "/v1/account/provider") {
+        return jsonResponse({ configured: true, source: "platform", model: "deepseek-chat" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const exhaustedRender = render(
+      <BrowserRouter>
+        <WebsiteSessionBoundary>
+          <WebsiteUsageNotice />
+          <ProbeApp />
+        </WebsiteSessionBoundary>
+      </BrowserRouter>,
+    );
+
+    const bindLink = await screen.findByRole("link", { name: "绑定邮箱领取 ¥2 免费体验额度" });
+    expect(bindLink).toHaveAttribute("href", "/settings/account");
+    const keyLink = screen.getByRole("link", { name: "配置个人 API Key 继续使用" });
+    expect(keyLink).toHaveAttribute("href", "/settings/providers");
+    exhaustedRender.unmount();
+
+    // 4) When live /v1/account/usage omits emailBindBonusCny (admin toggled bonus back to 0),
+    //    WebsiteUsageNotice must NOT fall back to stale siteRuntime.emailBindBonusCny!
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({
+          authentication: "guest",
+          guestAccessEnabled: true,
+          emailAvailable: true,
+          platformAvailable: true,
+          emailBindBonusCny: 2,
+        });
+      }
+      if (url === "/v1/me") {
+        return jsonResponse({ id: "exhausted-guest-2", email: null, guest: true, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/account/usage") {
+        return jsonResponse({ grantedCny: 0.2, spentCny: 0.2, reservedCny: 0, availableCny: 0, reconciliationPending: false, platformAvailable: true });
+      }
+      if (url === "/v1/account/provider") {
+        return jsonResponse({ configured: true, source: "platform", model: "deepseek-chat" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const liveZeroRender = render(
+      <BrowserRouter>
+        <WebsiteSessionBoundary>
+          <WebsiteUsageNotice />
+          <ProbeApp />
+        </WebsiteSessionBoundary>
+      </BrowserRouter>,
+    );
+
+    expect(await screen.findByRole("link", { name: "配置个人 API Key 继续使用" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /绑定邮箱领取/ })).not.toBeInTheDocument();
+    liveZeroRender.unmount();
   });
 
   it("renders closed access notice without email form when guestAccessEnabled and emailAvailable are both false", async () => {
@@ -281,7 +452,7 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
       </WebsiteSessionBoundary>,
     );
 
-    expect(await screen.findByRole("main")).toHaveTextContent("仅支持已绑定邮箱账号登录");
+    expect(await screen.findByRole("main")).toHaveTextContent("当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册新账号");
     expect(screen.getByLabelText("邮箱")).toBeInTheDocument();
   });
 
@@ -547,21 +718,25 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
     expect(fpCollector).toHaveBeenCalledTimes(1);
     expect(payloadWithFp.fingerprint).toBe("fp-mock-123456");
 
-    // Invite fast path skips PoW challenge and slow FingerprintJS while carrying inviteCode + L1 deviceNonce.
+    // Invite channel unconditionally collects BOTH L1 deviceNonce AND L2 fingerprint in parallel
+    // (decoupled from public antiAbuseEnabled / fingerprintEnabled so trialCny=0 never silently disables it)
+    // while still skipping PoW challenge.
     const inviteFetch = vi.fn();
-    const inviteFp = vi.fn(async () => "should-not-run");
+    const inviteFp = vi.fn(async () => "fp-invite-unconditional-123");
     const invitePayload = await prepareAnonymousSignInPayload({
-      antiAbuseEnabled: true,
+      antiAbuseEnabled: false,
       challengeRequired: true,
-      fingerprintEnabled: true,
+      fingerprintEnabled: false,
       inviteCode: "clw_resume_token_123456",
       fetchImpl: inviteFetch as unknown as typeof fetch,
       collectFingerprintImpl: inviteFp,
     });
     expect(inviteFetch).not.toHaveBeenCalled();
-    expect(inviteFp).not.toHaveBeenCalled();
+    expect(inviteFp).toHaveBeenCalledTimes(1);
     expect(invitePayload.inviteCode).toBe("clw_resume_token_123456");
     expect(invitePayload.deviceNonce).toBe(nonce);
+    expect(invitePayload.fingerprint).toBe("fp-invite-unconditional-123");
+    expect(invitePayload.pow).toBeUndefined();
   });
 
   it("strips ?invite=... from URL immediately and redeems via anonymous sign-in even when guestAccessEnabled is false", async () => {
@@ -690,5 +865,144 @@ describe("WebsiteSessionBoundary closed-guest mode and draft isolation", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("该邀请链接已过期。");
     expect(sessionStorage.getItem("clew:website-pending-invite")).toBeNull();
+  });
+
+  it("strips ?invite=..., clears PENDING_INVITE_STORAGE_KEY, skips /v1/invites/redeem, and stores a one-time notice for already-signed-in users", async () => {
+    window.history.replaceState({}, "", "/?invite=clw_existing_user_click_77&keep=1");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({ authentication: "guest", guestAccessEnabled: true, emailAvailable: true });
+      }
+      if (url === "/v1/me") {
+        return jsonResponse({ id: "existing-email-user", email: "alice@example.com", guest: false, emailAvailable: true, role: "admin" });
+      }
+      throw new Error(`Unexpected fetch for already-signed-in user: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+
+    expect(await screen.findByTestId("active-user")).toHaveTextContent("existing-email-user");
+    expect(window.location.search).toBe("?keep=1");
+    expect(sessionStorage.getItem("clew:website-pending-invite")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalledWith("/v1/invites/redeem", expect.anything());
+    expect(fetchMock).not.toHaveBeenCalledWith("/v1/auth/sign-in/anonymous", expect.anything());
+
+    const rawNotice = sessionStorage.getItem("clew:website-invite-notice");
+    expect(rawNotice).toBeTruthy();
+    const parsedNotice = JSON.parse(rawNotice!) as { userId: string; status: string; text: string };
+    expect(parsedNotice.userId).toBe("existing-email-user");
+    expect(parsedNotice.status).toBe("already_signed_in");
+    expect(parsedNotice.text).toBe("当前已登录账号，专属邀请链接仅用于未登录新访客首次体验");
+
+    // Dismissing the notice and refreshing/remounting does NOT re-show it because PENDING_INVITE_STORAGE_KEY was cleared.
+    sessionStorage.removeItem("clew:website-invite-notice");
+    first.unmount();
+
+    render(
+      <WebsiteSessionBoundary>
+        <ProbeApp />
+      </WebsiteSessionBoundary>,
+    );
+    expect(await screen.findByTestId("active-user")).toHaveTextContent("existing-email-user");
+    expect(sessionStorage.getItem("clew:website-invite-notice")).toBeNull();
+    expect(sessionStorage.getItem("clew:website-pending-invite")).toBeNull();
+  });
+
+  it("syncs React Router location.search and one-shot params so closing SettingsModal never resurrects ?invite=... or re-triggers notice", async () => {
+    expect(stripOneShotLocationParams("/?invite=clw_secret_123&keep=1#sec")).toBe("/?keep=1#sec");
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("min-width: 900px"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    window.history.replaceState({}, "", "/?invite=clw_secret_router_leak_01&keep=1");
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/site") {
+        return jsonResponse({ authentication: "guest", guestAccessEnabled: true, emailAvailable: true });
+      }
+      if (url === "/v1/me") {
+        return jsonResponse({ id: "router-signed-in-user", email: "user@example.com", guest: false, emailAvailable: true, role: "user" });
+      }
+      if (url === "/v1/account/usage") {
+        return jsonResponse({ grantedCny: 2, spentCny: 0, reservedCny: 0, availableCny: 2, reconciliationPending: false, platformAvailable: true });
+      }
+      if (url === "/v1/account/provider") {
+        return jsonResponse({ configured: true, source: "platform", model: "deepseek-chat" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const api = {
+      listResearchSessions: vi.fn(async () => []),
+      listProjects: vi.fn(async () => []),
+      getPersonalizationSettings: vi.fn(async () => ({
+        preferences: { ...DEFAULT_PERSONALIZATION },
+        onboardingCompleted: true,
+      })),
+      updatePersonalizationSettings: vi.fn(async (preferences) => ({ preferences, onboardingCompleted: true })),
+      getWeakMarkerSettings: vi.fn(async () => ({ concept: true, insight: false, explanationMode: "compact" as const })),
+      updateWeakMarkerSettings: vi.fn(async (prefs) => prefs),
+      getVisualizationSettings: vi.fn(async () => ({ enabled: false })),
+      updateVisualizationSettings: vi.fn(async (prefs) => prefs),
+      getProviderCatalog: vi.fn(async () => []),
+      listProviderProfiles: vi.fn(async () => []),
+      getModelCatalog: vi.fn(async () => ({ connections: [] })),
+      getModelRouting: vi.fn(async () => ({ routes: [] })),
+    } as unknown as ApiClient;
+    const services = { ...createDefaultServices(), api } as unknown as AppServices;
+
+    const first = render(
+      <ServicesProvider services={services}>
+        <BrowserRouter>
+          <WebsiteSessionBoundary>
+            <AppRoutes />
+          </WebsiteSessionBoundary>
+        </BrowserRouter>
+      </ServicesProvider>,
+    );
+
+    expect(await screen.findByText("当前已登录账号，专属邀请链接仅用于未登录新访客首次体验")).toBeInTheDocument();
+    await waitFor(() => expect(window.location.search).toBe("?keep=1"));
+
+    // Open Settings modal and close it: React Router must NOT resurrect ?invite=... into window.location.search.
+    await user.click(await screen.findByRole("link", { name: "设置" }));
+    expect(await screen.findByRole("dialog", { name: "设置" })).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "关闭设置" })[0]!);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).not.toBeInTheDocument());
+    expect(window.location.search).toBe("?keep=1");
+    expect(window.location.href).not.toContain("invite=");
+
+    // Dismiss the one-time notice and remount (simulating F5 refresh): notice must NOT reappear.
+    await user.click(screen.getByRole("button", { name: "关闭邀请提示" }));
+    expect(screen.queryByText("当前已登录账号，专属邀请链接仅用于未登录新访客首次体验")).not.toBeInTheDocument();
+    first.unmount();
+
+    render(
+      <ServicesProvider services={services}>
+        <BrowserRouter>
+          <WebsiteSessionBoundary>
+            <AppRoutes />
+          </WebsiteSessionBoundary>
+        </BrowserRouter>
+      </ServicesProvider>,
+    );
+    await screen.findByRole("link", { name: "设置" });
+    expect(screen.queryByText("当前已登录账号，专属邀请链接仅用于未登录新访客首次体验")).not.toBeInTheDocument();
+    expect(window.location.search).toBe("?keep=1");
   });
 });

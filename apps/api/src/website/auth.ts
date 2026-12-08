@@ -45,7 +45,7 @@ export async function createWebsiteAuth(database: DatabaseSync, config: WebsiteC
     },
     logger: { disabled: true },
     plugins: [anonymous({ disableDeleteAnonymousUser: true }), emailOTP({
-      storeOTP: "hashed", disableSignUp: true, changeEmail: { enabled: true },
+      storeOTP: "hashed", disableSignUp: false, changeEmail: { enabled: true },
       async sendVerificationOTP({ email, otp }) {
         try {
           if (sendOtp) { await sendOtp(email, otp); return; }

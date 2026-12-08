@@ -1586,14 +1586,35 @@ export const TELEMETRY_TURN_STATUSES = [
 
 export type TelemetryTurnStatus = (typeof TELEMETRY_TURN_STATUSES)[number];
 
+export type AdminTimeRangePreset = "1d" | "7d" | "30d" | "90d" | "180d" | "1y" | "all" | "custom";
+export type AdminTimeGranularity = "auto" | "day" | "week" | "month";
+export type AdminResolvedGranularity = "day" | "week" | "month";
+export type AdminUsageCallFamily = "all" | "foreground_qa" | "document_ops" | "background_aux" | "pending" | "test";
+
 export interface AdminRetentionMetric {
   cohortUsers: number;
   retainedUsers: number;
   rate: number | null;
 }
 
+export interface AdminAnalyticsSeriesPoint {
+  bucket: string;
+  label: string;
+  dau: number;
+  newAccounts: number;
+  newEmailAccounts: number;
+  newGuestAccounts: number;
+  turns: number;
+  anomalyTurns: number;
+  d1Rate: number | null;
+  d7Rate: number | null;
+}
+
 export interface AdminAnalyticsReport {
-  days: 7 | 30;
+  days: number;
+  range?: AdminTimeRangePreset;
+  granularity?: AdminResolvedGranularity;
+  earliestDataDate?: string | null;
   from: string;
   to: string;
   funnel: {
@@ -1608,12 +1629,15 @@ export interface AdminAnalyticsReport {
   engagement: {
     dau: number;
     wau: number;
+    mau?: number;
+    dauMauRatio?: number | null;
     windowActiveUsers: number;
     singleTurnUsers: number;
     totalQuestionUsersInWindow: number;
     singleTurnBounceRate: number | null;
     nextDayRetention: AdminRetentionMetric;
     day7Retention: AdminRetentionMetric;
+    day30Retention?: AdminRetentionMetric;
     exhaustedToPersonalKey: {
       exhaustedUsers: number;
       convertedUsers: number;
@@ -1626,12 +1650,40 @@ export interface AdminAnalyticsReport {
     newAccounts: number;
     turns: number;
   }>;
+  series?: AdminAnalyticsSeriesPoint[];
   featureAdoption: Array<{
     eventType: TelemetryFeatureEventType;
     users: number;
     events: number;
     adoptionRate: number;
   }>;
+  antiAbuseDecisions?: Array<{
+    decision: string;
+    count: number;
+    grantedCny: number;
+  }>;
+  callStatusBreakdown?: Array<{
+    status: string;
+    reasonCode: string | null;
+    count: number;
+  }>;
+}
+
+export interface AdminCostTrendPoint {
+  bucket: string;
+  label: string;
+  requests: number;
+  completedRequests: number;
+  failedRequests: number;
+  spendCny: number;
+  userChargedCny: number;
+  inputTokens: number;
+  cacheHitTokens: number;
+  outputTokens: number;
+  cacheHitRate: number;
+  estimatedSavingsCny: number;
+  avgLatencyMs: number | null;
+  avgTtftMs: number | null;
 }
 
 export interface AdminConversationItem {
@@ -1657,6 +1709,14 @@ export interface AdminConversationItem {
   responseText: string;
   responseTruncated: boolean;
   anomalies: TelemetryAnomalyFlag[];
+  sessionTitle?: string | null;
+  nodeTitle?: string | null;
+  nodeKind?: string | null;
+  parentNodeId?: string | null;
+  sourceMessageId?: string | null;
+  markerText?: string | null;
+  isBackfilled?: boolean;
+  bodyPruned?: boolean;
 }
 
 export interface AdminConversationsPage {
@@ -1664,6 +1724,376 @@ export interface AdminConversationsPage {
   total: number;
   nextCursor: string | null;
   hasMore: boolean;
+  page?: number;
+  pageSize?: number;
+  totalPages?: number;
+}
+
+export interface AdminAuditSessionSummary {
+  sessionId: string;
+  userId: string;
+  accountLabel: string;
+  accountType: "email" | "guest" | "deleted";
+  title: string;
+  turnCount: number;
+  directChatCount: number;
+  explanationCount: number;
+  nodeCount: number;
+  anomalyCount: number;
+  anomalies: TelemetryAnomalyFlag[];
+  models: string[];
+  fundingSources: TelemetryFundingSource[];
+  firstSubmittedAt: string;
+  lastSubmittedAt: string;
+  latestPromptPreview: string;
+  hasLiveWorkspace: boolean;
+  source: "telemetry" | "workspace";
+}
+
+export interface AdminAuditSessionsPage {
+  items: AdminAuditSessionSummary[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface AdminSessionTreeNode {
+  nodeId: string;
+  parentNodeId: string | null;
+  nodeKind: "root" | "focus" | "fork" | "divergent";
+  title: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  forkOrigin?: { sourceNodeId: string; anchorMessageId?: string } | null;
+  originSelectionText?: string | null;
+  turnCount: number;
+  explanationCount: number;
+  anomalyCount: number;
+  anomalies: TelemetryAnomalyFlag[];
+}
+
+export interface AdminSessionTreeExplanation {
+  id: string;
+  taskId: string;
+  generationAttempt?: number;
+  kind: "term_preview" | "document_explanation";
+  nodeId: string;
+  messageId: string | null;
+  markerText: string;
+  questionText: string | null;
+  content: string;
+  contentTruncated: boolean;
+  status: string;
+  model: string | null;
+  fundingSource: TelemetryFundingSource;
+  submittedAt: string;
+  completedAt: string | null;
+  ttftMs: number | null;
+  latencyMs: number | null;
+  grownNodeId: string | null;
+  anomalies: TelemetryAnomalyFlag[];
+  physicalRequestIds: string[];
+}
+
+export interface AdminSessionTreeTurn {
+  id: string;
+  taskId: string | null;
+  nodeId: string;
+  inputMessageId: string | null;
+  outputMessageId: string | null;
+  generationAttempt: number;
+  purpose: string;
+  fundingSource: TelemetryFundingSource;
+  model: string | null;
+  status: string;
+  submittedAt: string;
+  completedAt: string | null;
+  ttftMs: number | null;
+  latencyMs: number | null;
+  promptText: string;
+  promptTruncated: boolean;
+  responseText: string;
+  responseTruncated: boolean;
+  isInheritedPrefix?: boolean;
+  toolsDegradedNotice?: string | null;
+  error?: { code: string; message: string } | null;
+  anomalies: TelemetryAnomalyFlag[];
+  physicalRequestIds: string[];
+  tokenSummary?: {
+    inputTokens: number;
+    cacheHitTokens: number;
+    outputTokens: number;
+    userChargedCny: number;
+    supplierSpendCny: number;
+  } | null;
+  explanations: AdminSessionTreeExplanation[];
+}
+
+export interface AdminSessionTreeResponse {
+  sessionId: string;
+  userId: string;
+  accountLabel: string;
+  accountType: "email" | "guest" | "deleted";
+  title: string;
+  sessionStatus: "active" | "archived" | "trashed" | "deleted_from_workspace";
+  source: "workspace_live" | "telemetry_fallback";
+  hasDocument: boolean;
+  documentTitle?: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  nodes: AdminSessionTreeNode[];
+  turnsByNode: Record<string, AdminSessionTreeTurn[]>;
+  nodeExplanationsByNode: Record<string, AdminSessionTreeExplanation[]>;
+  truncated?: boolean;
+}
+
+export interface AdminGlobalSearchResult {
+  query: string;
+  accounts: Array<{
+    userId: string;
+    email: string | null;
+    accountLabel: string;
+    accountType: "email" | "guest" | "deleted";
+    status: string;
+    requestCount: number;
+    spentCny: number;
+    createdAt: string;
+    matchedBy: string;
+  }>;
+  sessions: Array<{
+    sessionId: string;
+    userId: string;
+    accountLabel: string;
+    title: string;
+    turnCount: number;
+    lastSubmittedAt: string;
+    matchedBy: string;
+  }>;
+  tasks: Array<{
+    taskId: string;
+    userId: string;
+    accountLabel: string;
+    sessionId: string;
+    nodeId: string;
+    purpose: string;
+    model: string;
+    status: string;
+    submittedAt: string;
+    promptSummary: string;
+    matchedBy: string;
+  }>;
+  requests: Array<{
+    physicalRequestId: string;
+    userId: string;
+    accountEmail: string | null;
+    taskId: string | null;
+    model: string;
+    purpose: string | null;
+    fundingSource: string | null;
+    status: string;
+    userChargedCny: number;
+    createdAt: string | null;
+    matchedBy: string;
+  }>;
+}
+
+export interface AdminUserProfileResponse {
+  account: {
+    userId: string;
+    email: string | null;
+    accountLabel: string;
+    accountType: "email" | "guest" | "deleted";
+    role: "user" | "admin";
+    status: "active" | "disabled" | "deleting" | "deleted";
+    createdAt: string;
+    lastActiveAt: string | null;
+    hasPersonalProvider: boolean;
+    activeSessionsCount: number;
+    latestSessionUpdatedAt: string | null;
+    deletion: { createdAt: string; completedAt: string | null } | null;
+  };
+  wallet: {
+    grantedCny: number;
+    spentCny: number;
+    reservedCny: number;
+    availableCny: number;
+    reconciliationPending: boolean;
+    platformAvailable: boolean;
+  };
+  antiAbuse: {
+    decision: string;
+    grantedCny: number;
+    powDifficulty: number;
+    deviceTag: string | null;
+    fingerprintTag: string | null;
+    createdAt: string;
+  } | null;
+  inviteClaim: {
+    inviteId: string;
+    inviteLabel: string;
+    codePrefix: string;
+    grantedCny: number;
+    claimedAt: string;
+  } | null;
+  emailBonus: {
+    grantedCny: number;
+    claimedAt: string;
+  } | null;
+  relatedAccounts: Array<{
+    userId: string;
+    email: string | null;
+    accountLabel: string;
+    accountType: "email" | "guest" | "deleted";
+    status: string;
+    createdAt: string;
+    matchType: "device" | "fingerprint" | "both";
+    spentCny: number;
+    requestCount: number;
+  }>;
+  usageSummary: {
+    totalRequests: number;
+    completedRequests: number;
+    failedRequests: number;
+    platformRequests: number;
+    personalRequests: number;
+    subscriptionRequests: number;
+    infraRequests: number;
+    totalSupplierSpendCny: number;
+    totalUserChargedCny: number;
+    totalInputTokens: number;
+    totalCacheHitTokens: number;
+    totalOutputTokens: number;
+    weightedCacheHitRate: number;
+    byPurpose: Array<{
+      purpose: string;
+      requests: number;
+      spendCny: number;
+      inputTokens: number;
+      outputTokens: number;
+    }>;
+    byModel: Array<{
+      model: string;
+      requests: number;
+      spendCny: number;
+    }>;
+  };
+  workspaceSummary: {
+    available: boolean;
+    sessionsTotal: number;
+    sessionsActive: number;
+    sessionsArchived: number;
+    sessionsTrashed: number;
+    nodesTotal: number;
+    nodesByKind: Record<string, number>;
+    messagesTotal: number;
+    documentsCount: number;
+    attachmentsCount: number;
+    marksCount: number;
+    knowledgeUnitsCount: number;
+    personalProviders: Array<{
+      id: string;
+      providerId: string;
+      displayName: string;
+      model: string;
+      enabled: boolean;
+    }>;
+    routes: Array<{
+      purpose: string;
+      profileId: string;
+      modelId: string;
+    }>;
+  } | null;
+  recentAdjustments: Array<{
+    id: string;
+    adminUserId: string;
+    deltaCny: number;
+    beforeGrantedCny: number;
+    afterGrantedCny: number;
+    reason: string;
+    createdAt: string;
+  }>;
+  recentBillingAdjustments: Array<{
+    id: string;
+    requestId: string;
+    kind: string;
+    reference: string;
+    amountCny: string;
+    createdAt: string;
+  }>;
+  featureAdoption: Array<{
+    eventType: TelemetryFeatureEventType;
+    events: number;
+    lastAt: string | null;
+  }>;
+  activitySeries: Array<{
+    date: string;
+    requests: number;
+    turns: number;
+    spendCny: number;
+  }>;
+}
+
+export interface AdminBillingAdjustmentRow {
+  id: string;
+  requestId: string;
+  userId: string | null;
+  accountEmail: string | null;
+  model: string | null;
+  kind: string;
+  reference: string;
+  amountCny: string;
+  createdAt: string;
+}
+
+export interface AdminInviteClaimRow {
+  id: string;
+  inviteId: string;
+  userId: string;
+  email: string | null;
+  accountLabel: string;
+  accountType: "email" | "guest" | "deleted";
+  status: string;
+  grantedCny: number;
+  spentCny: number;
+  requestCount: number;
+  claimedAt: string;
+}
+
+export interface AdminUsageSummary {
+  requests: number;
+  completedRequests: number;
+  supplierSpendCny: number;
+  userChargedCny: number;
+  platformDifferenceCny: number;
+  inputTokens: number;
+  cacheHitTokens: number;
+  outputTokens: number;
+  pendingCount: number;
+}
+
+export interface AdminUsageTaskGroupRow<TReq = Record<string, unknown>> {
+  groupKey: string;
+  taskId: string | null;
+  userId: string;
+  accountEmail?: string | null;
+  startedAt: string;
+  lastCreatedAt: string;
+  requestCount: number;
+  completedCount: number;
+  failedCount: number;
+  purposes: string[];
+  models: string[];
+  fundingSources: string[];
+  statuses: string[];
+  totalInputTokens: number;
+  totalCacheHitTokens: number;
+  totalOutputTokens: number;
+  totalSpendCny: number;
+  totalUserChargedCny: number;
+  hasAnomalyStatus: boolean;
+  requests: TReq[];
 }
 
 export interface AdminDiagnosticBundle {

@@ -2,11 +2,18 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type F
 import { SiteFooter } from "../../components/SiteFooter";
 import { Button } from "../../components/ui";
 import { LocalSessionBoundary } from "./LocalSession";
-import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT, WEBSITE_USAGE_EVENT } from "./website-session";
-import { getOrCreateDeviceNonce, prepareAnonymousSignInPayload } from "./anti-abuse-client";
+import { clearWebsiteDrafts, setWebsiteOwner, WEBSITE_SESSION_EVENT } from "./website-session";
+import { collectBrowserFingerprint, prepareAnonymousSignInPayload } from "./anti-abuse-client";
 
 export interface WebsiteUser { id: string; email: string | null; guest: boolean; emailAvailable: boolean; role: "user" | "admin" }
-export interface SiteRuntime { onboardingMediaBaseUrl?: string; icpNumber?: string; psbRecord?: string; emailBindBonusCny?: number }
+export interface SiteRuntime {
+  onboardingMediaBaseUrl?: string;
+  icpNumber?: string;
+  psbRecord?: string;
+  platformAvailable?: boolean;
+  guestAccessEnabled?: boolean;
+  emailBindBonusCny?: number;
+}
 const AccountContext = createContext<{ user: WebsiteUser; leave: () => void; refresh: () => void } | undefined>(undefined);
 const SiteRuntimeContext = createContext<SiteRuntime>({});
 export const useWebsiteAccount = () => useContext(AccountContext);
@@ -17,12 +24,16 @@ export function SiteRuntimeProvider({
   onboardingMediaBaseUrl,
   icpNumber,
   psbRecord,
+  platformAvailable,
+  guestAccessEnabled,
   emailBindBonusCny,
   children,
 }: {
   onboardingMediaBaseUrl?: string;
   icpNumber?: string;
   psbRecord?: string;
+  platformAvailable?: boolean;
+  guestAccessEnabled?: boolean;
   emailBindBonusCny?: number;
   children: ReactNode;
 }) {
@@ -31,9 +42,11 @@ export function SiteRuntimeProvider({
       ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
       ...(icpNumber ? { icpNumber } : {}),
       ...(psbRecord ? { psbRecord } : {}),
-      ...(typeof emailBindBonusCny === "number" && Number.isFinite(emailBindBonusCny) && emailBindBonusCny > 0 ? { emailBindBonusCny } : {}),
+      ...(platformAvailable !== undefined ? { platformAvailable } : {}),
+      ...(guestAccessEnabled !== undefined ? { guestAccessEnabled } : {}),
+      ...(platformAvailable === true && typeof emailBindBonusCny === "number" && Number.isFinite(emailBindBonusCny) && emailBindBonusCny > 0 ? { emailBindBonusCny } : {}),
     }),
-    [emailBindBonusCny, icpNumber, onboardingMediaBaseUrl, psbRecord],
+    [emailBindBonusCny, guestAccessEnabled, icpNumber, onboardingMediaBaseUrl, platformAvailable, psbRecord],
   );
   return <SiteRuntimeContext.Provider value={value}>{children}</SiteRuntimeContext.Provider>;
 }
@@ -54,6 +67,7 @@ const CHANNEL = "clew.website.session-change";
 const OWNER = "clew.website.current-owner";
 const PENDING_INVITE_STORAGE_KEY = "clew:website-pending-invite";
 export const WEBSITE_INVITE_NOTICE_KEY = "clew:website-invite-notice";
+export const WEBSITE_EMAIL_BONUS_TOPBAR_NOTICE_KEY = "clew:website-email-bonus-topbar-notice";
 
 /**
  * 捕获 URL 中的 `?invite=<口令>` 并立即从地址栏抹除（防截屏或复制 URL 泄露口令）。
@@ -111,6 +125,15 @@ function storeInviteNoticeForUser(userId: string, notice: InviteNoticePayload | 
   }
 }
 
+function storeEmailBonusTopbarNoticeForUser(userId: string, text: string): void {
+  if (!text.trim()) return;
+  try {
+    sessionStorage.setItem(WEBSITE_EMAIL_BONUS_TOPBAR_NOTICE_KEY, JSON.stringify({ userId, text: text.trim() }));
+  } catch {
+    // ignore
+  }
+}
+
 function isNonRetryableClientError(status: number): boolean {
   return status >= 400 && status < 500 && status !== 429;
 }
@@ -141,6 +164,7 @@ function connectWebsite(): Promise<ConnectResult> {
       authentication: string;
       guestAccessEnabled?: boolean;
       emailAvailable?: boolean;
+      platformAvailable?: boolean;
       trialAntiAbuseEnabled?: boolean;
       trialChallengeRequired?: boolean;
       trialFingerprintEnabled?: boolean;
@@ -152,13 +176,20 @@ function connectWebsite(): Promise<ConnectResult> {
     const onboardingMediaBaseUrl = normalizeOnboardingMediaBaseUrl(mode.onboardingMediaBaseUrl);
     const icpNumber = normalizeOptionalString(mode.icpNumber);
     const psbRecord = normalizeOptionalString(mode.psbRecord);
-    const emailBindBonusCny = typeof mode.emailBindBonusCny === "number" && Number.isFinite(mode.emailBindBonusCny) && mode.emailBindBonusCny > 0
+    const platformAvailable = mode.platformAvailable === true;
+    const guestAccessEnabled = mode.guestAccessEnabled !== false;
+    const emailBindBonusCny = platformAvailable
+      && typeof mode.emailBindBonusCny === "number"
+      && Number.isFinite(mode.emailBindBonusCny)
+      && mode.emailBindBonusCny > 0
       ? mode.emailBindBonusCny
       : undefined;
     const runtime: SiteRuntime = {
       ...(onboardingMediaBaseUrl ? { onboardingMediaBaseUrl } : {}),
       ...(icpNumber ? { icpNumber } : {}),
       ...(psbRecord ? { psbRecord } : {}),
+      platformAvailable,
+      guestAccessEnabled,
       ...(emailBindBonusCny !== undefined ? { emailBindBonusCny } : {}),
     };
     if (mode.authentication === "local") return { kind: "legacy", runtime };
@@ -200,27 +231,14 @@ function connectWebsite(): Promise<ConnectResult> {
       me = await fetch("/v1/me", { credentials: "same-origin" });
       if (me.status === 401) throw new Error("无法保存访客身份，请允许本站使用 Cookie 后重试。");
     } else if (me.ok && pendingInviteCode) {
-      try {
-        const deviceNonce = await getOrCreateDeviceNonce().catch(() => undefined);
-        const redeemRes = await fetch("/v1/invites/redeem", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: pendingInviteCode, ...(deviceNonce ? { deviceNonce } : {}) }),
-        });
-        if (redeemRes.ok) {
-          clearPendingInviteCode();
-          const redeemBody = await redeemRes.json().catch(() => undefined) as Record<string, unknown> | undefined;
-          inviteNotice = buildInviteNotice(redeemBody);
-          window.dispatchEvent(new Event(WEBSITE_USAGE_EVENT));
-        } else if (isNonRetryableClientError(redeemRes.status)) {
-          clearPendingInviteCode();
-          const payload = await redeemRes.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
-          inviteNotice = { status: "error", text: payload?.error?.message?.trim() || "邀请链接未能生效，请确认链接是否有效。" };
-        }
-      } catch {
-        // 网络/临时故障保留 pendingInviteCode，且不阻断已登录用户进入
-      }
+      // 专属邀请链接仅用于未登录新访客首次建号核销：已登录账号（老访客/已绑邮箱/管理员）立即清除暂存口令并弹一次性克制提示，绝不叠充、绝不消耗名额。
+      clearPendingInviteCode();
+      inviteNotice = {
+        status: "already_signed_in",
+        text: "当前已登录账号，专属邀请链接仅用于未登录新访客首次体验",
+      };
+    } else if (me.status === 403 && pendingInviteCode) {
+      clearPendingInviteCode();
     }
     if (me.status === 403) throw new Error("当前身份已停用，无法访问这些记录。");
     if (!me.ok) throw new Error("暂时无法读取身份信息。");
@@ -231,17 +249,18 @@ function connectWebsite(): Promise<ConnectResult> {
   return connecting;
 }
 
-async function postWebsiteAuth(path: string, body: Record<string, unknown>): Promise<void> {
+async function postWebsiteAuth(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const response = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const payload = await response.json().catch(() => undefined) as { error?: { message?: string }; message?: string } | undefined;
+  const payload = await response.json().catch(() => undefined) as ({ error?: { message?: string }; message?: string } & Record<string, unknown>) | undefined;
   if (!response.ok) {
     throw new Error(payload?.error?.message ?? payload?.message ?? "操作失败，请稍后重试。");
   }
+  return payload ?? {};
 }
 
 function ClosedGuestAccessGate({
@@ -254,7 +273,7 @@ function ClosedGuestAccessGate({
   emailAvailable: boolean;
   runtime: SiteRuntime;
   inviteError?: string;
-  onAuthenticated: () => void;
+  onAuthenticated: (emailBindBonusCny?: number) => void;
   onRetry: () => void;
 }) {
   const [email, setEmail] = useState("");
@@ -262,6 +281,10 @@ function ClosedGuestAccessGate({
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const bonusCny = emailAvailable && runtime.platformAvailable && typeof runtime.emailBindBonusCny === "number" && runtime.emailBindBonusCny > 0
+    ? runtime.emailBindBonusCny
+    : 0;
+  const bonusText = bonusCny > 0 ? bonusCny.toLocaleString("zh-CN", { maximumFractionDigits: 6 }) : "";
 
   if (!emailAvailable) {
     return (
@@ -269,7 +292,7 @@ function ClosedGuestAccessGate({
         <div className="status-view__card">
           <p className="status-view__eyebrow">CLEW</p>
           <h1 className="page__title">当前暂未开放访问</h1>
-          <p className="page__lead">当前暂未开放访客体验，且尚未配置邮箱登录服务，请稍后再试。</p>
+          <p className="page__lead">当前暂未开放访客匿名入口，且尚未配置邮箱登录服务，请稍后再试。</p>
           {inviteError ? <p className="form-error" role="alert">{inviteError}</p> : null}
           <div className="status-view__actions">
             <Button variant="primary" onClick={onRetry}>重试</Button>
@@ -295,8 +318,17 @@ function ClosedGuestAccessGate({
         setEmail(normalizedEmail);
         setSent(true);
       } else {
-        await postWebsiteAuth("/v1/auth/sign-in/email-otp", { email: normalizedEmail, otp: otp.trim() });
-        onAuthenticated();
+        // 邮箱登录/直注提交为低频一次性操作：无条件懒加载采集 L2 指纹（受 3s withTimeout 兜底），避免管理台热开启首奖后陈旧 runtime 漏传指纹。
+        const fingerprint = await collectBrowserFingerprint().catch(() => undefined);
+        const result = await postWebsiteAuth("/v1/auth/sign-in/email-otp", {
+          email: normalizedEmail,
+          otp: otp.trim(),
+          ...(fingerprint ? { fingerprint } : {}),
+        });
+        const grantedBonus = typeof result.emailBindBonusCny === "number" && Number.isFinite(result.emailBindBonusCny) && result.emailBindBonusCny > 0
+          ? result.emailBindBonusCny
+          : undefined;
+        onAuthenticated(grantedBonus);
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "操作失败，请稍后重试。");
@@ -309,8 +341,12 @@ function ClosedGuestAccessGate({
     <main className="website-login status-view">
       <div className="status-view__card">
         <p className="status-view__eyebrow">CLEW</p>
-        <h1 className="page__title">账号登录</h1>
-        <p className="page__lead">当前暂未开放访客体验，仅支持已绑定邮箱账号登录。</p>
+        <h1 className="page__title">邮箱登录 / 注册</h1>
+        <p className="page__lead">
+          {bonusCny > 0
+            ? `当前暂未开放访客匿名入口。使用邮箱验证码登录/注册，首次可获赠 ¥${bonusText} 免费体验额度。`
+            : "当前暂未开放访客匿名入口，请使用邮箱验证码登录或注册新账号。"}
+        </p>
         {inviteError ? <p className="form-error" role="alert">{inviteError}</p> : null}
         <form onSubmit={(event) => void submit(event)}>
           <label htmlFor="website-closed-guest-email">
@@ -339,7 +375,7 @@ function ClosedGuestAccessGate({
                   onChange={(event) => setOtp(event.target.value)}
                 />
               </label>
-              <p role="status">如果该邮箱已绑定账号，验证码已发送至该邮箱。</p>
+              <p role="status">验证码已发送至该邮箱，请输入验证码完成登录或注册。</p>
             </>
           ) : null}
           {error ? <p className="form-error" role="alert">{error}</p> : null}
@@ -359,7 +395,7 @@ function ClosedGuestAccessGate({
               </Button>
             ) : null}
             <Button type="submit" variant="primary" disabled={busy}>
-              {busy ? "请稍候……" : sent ? "登录" : "发送验证码"}
+              {busy ? "请稍候……" : sent ? "登录 / 注册" : "发送验证码"}
             </Button>
           </div>
         </form>
@@ -374,6 +410,7 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<WebsiteUser>();
   const [revision, setRevision] = useState(0);
   const tabOwnerRef = useRef<string | null>(null);
+  const pendingEmailBonusRef = useRef<number | undefined>(undefined);
 
   function refresh() {
     setWebsiteOwner(undefined);
@@ -383,8 +420,18 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
     try { localStorage.setItem(CHANNEL, crypto.randomUUID()); } catch { /* ignore */ }
   }
 
+  function handleEmailAuthenticated(emailBindBonusCny?: number) {
+    if (typeof emailBindBonusCny === "number" && Number.isFinite(emailBindBonusCny) && emailBindBonusCny > 0) {
+      pendingEmailBonusRef.current = emailBindBonusCny;
+    } else {
+      pendingEmailBonusRef.current = undefined;
+    }
+    refresh();
+  }
+
   function leave() {
     tabOwnerRef.current = null;
+    pendingEmailBonusRef.current = undefined;
     try { localStorage.removeItem(OWNER); } catch { /* ignore */ }
     clearPendingInviteCode();
     clearWebsiteDrafts();
@@ -413,10 +460,13 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         return;
       }
       if (account.kind === "auth_required") {
+        let previousStorageOwner: string | null = null;
+        try { previousStorageOwner = localStorage.getItem(OWNER); } catch { /* ignore */ }
+        const outgoingOwner = previousStorageOwner ?? tabOwnerRef.current ?? undefined;
         tabOwnerRef.current = null;
         try { localStorage.removeItem(OWNER); } catch { /* ignore */ }
-        clearWebsiteDrafts();
         setWebsiteOwner(undefined);
+        clearWebsiteDrafts(outgoingOwner);
         setUser(undefined);
         setState({
           kind: "auth_required",
@@ -432,11 +482,23 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         previousStorageOwner !== account.user.id
         || (tabOwnerRef.current !== null && tabOwnerRef.current !== account.user.id)
       ) {
-        clearWebsiteDrafts();
+        const outgoingOwner = (previousStorageOwner && previousStorageOwner !== account.user.id)
+          ? previousStorageOwner
+          : (tabOwnerRef.current && tabOwnerRef.current !== account.user.id ? tabOwnerRef.current : undefined);
+        setWebsiteOwner(account.user.id);
+        clearWebsiteDrafts(outgoingOwner);
       }
-      // 必须在 clearWebsiteDrafts() 之后再按当前 userId 落盘邀请提示，确保首次进站不被立即清空且绝不跨账号串显。
+      // 必须在 clearWebsiteDrafts() 之后再按当前 userId 落盘邀请提示或首次邮箱奖励提示，确保首次进站不被立即清空且绝不跨账号串显。
+      const pendingBonus = pendingEmailBonusRef.current;
+      pendingEmailBonusRef.current = undefined;
       if (account.inviteNotice) {
         storeInviteNoticeForUser(account.user.id, account.inviteNotice);
+      } else if (typeof pendingBonus === "number" && pendingBonus > 0) {
+        const amountText = pendingBonus.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+        storeEmailBonusTopbarNoticeForUser(
+          account.user.id,
+          `邮箱账号已开通：已获赠 ¥${amountText} 首次邮箱体验额度，可直接开始体验。`,
+        );
       }
       tabOwnerRef.current = account.user.id;
       try { localStorage.setItem(OWNER, account.user.id); } catch { /* ignore */ }
@@ -468,6 +530,8 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         onboardingMediaBaseUrl={state.runtime.onboardingMediaBaseUrl}
         icpNumber={state.runtime.icpNumber}
         psbRecord={state.runtime.psbRecord}
+        platformAvailable={state.runtime.platformAvailable}
+        guestAccessEnabled={state.runtime.guestAccessEnabled}
         emailBindBonusCny={state.runtime.emailBindBonusCny}
       >
         <AccountContext.Provider value={{ user, leave, refresh }}>
@@ -482,7 +546,7 @@ export function WebsiteSessionBoundary({ children }: { children: ReactNode }) {
         emailAvailable={state.emailAvailable}
         runtime={state.runtime}
         inviteError={state.inviteError}
-        onAuthenticated={refresh}
+        onAuthenticated={handleEmailAuthenticated}
         onRetry={refresh}
       />
     );

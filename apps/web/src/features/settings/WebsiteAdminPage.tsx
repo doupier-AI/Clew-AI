@@ -1,395 +1,145 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
-import type { WebsiteInviteCreateResult, WebsiteInviteRecord } from "@clew/capture-contracts";
+import type {
+  AdminCostTrendPoint,
+  AdminUsageCallFamily,
+  WebsiteInviteRecord,
+} from "@clew/capture-contracts";
+import type { EChartsCoreOption } from "echarts/core";
 import { useWebsiteAccount } from "../auth/WebsiteSession";
 import { websiteApi } from "../auth/website-session";
-import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, Switch } from "../../components/ui";
+import { ConfirmDialog, Icon, SegmentedControl, StatusBadge, type IconName } from "../../components/ui";
 import { WebsiteModelAdmin } from "./WebsiteModelAdmin";
-import { WebsiteUsageAdmin, type UnknownBillingCall } from "./WebsiteUsageAdmin";
+import { WebsiteUsageAdmin } from "./WebsiteUsageAdmin";
 import { WebsiteAnalyticsAdmin } from "./WebsiteAnalyticsAdmin";
 import { WebsiteConversationsAdmin } from "./WebsiteConversationsAdmin";
-import { formatCallPurpose, getTrialGrantDecisionMeta } from "./usage-labels";
+import { formatCallPurpose } from "./usage-labels";
+import { ADMIN_CHART_PALETTE, AdminEChart } from "../admin/AdminEChart";
+import { AdminGlobalSearch } from "../admin/AdminGlobalSearch";
+import {
+  AdminTimeRangeBar,
+  buildTimeRangeQuery,
+  type AdminTimeRangeValue,
+} from "../admin/AdminTimeRangeBar";
+import { AdminPolicyPage } from "../admin/AdminPolicyPage";
+import { AdminHealthPage } from "../admin/AdminHealthPage";
+import { AdminAccountsSection } from "../admin/AdminAccountsSection";
+import { AdminUserProfilePage } from "../admin/AdminUserProfilePage";
+import {
+  formatCny,
+  formatCompactNumber,
+  formatDateShort,
+  formatMs,
+  formatPercent,
+  type AdminAccountRow,
+  type AdminBillingOverview,
+  type AdminNavParams,
+  type AdminTabId,
+  type CostMetricsReportData,
+  type SystemHealthSnapshot,
+  type WalletAdjustmentRow,
+} from "../admin/admin-types";
+import "../admin/admin.css";
 
-interface DailyTrendPoint {
-  date: string;
-  requests: number;
-  spentCny: number;
-  userChargedCny: number;
-}
-
-interface CostMetricsReport {
-  days: 1 | 7 | 30;
-  source: "platform" | "personal" | "all";
-  from: string;
-  to: string;
-  summary: {
-    requests: number;
-    completedRequests: number;
-    totalSpendCny: number;
-    totalUserChargedCny: number;
-    inputTokens: number;
-    cacheHitTokens: number;
-    cacheMissTokens: number;
-    cacheWriteTokens: number;
-    outputTokens: number;
-    weightedCacheHitRate: number;
-    estimatedCacheSavingsCny: number;
-  };
-  byPurpose: Array<{
-    purpose: string;
-    requests: number;
-    inputTokens: number;
-    cacheHitTokens: number;
-    cacheMissTokens: number;
-    cacheWriteTokens: number;
-    outputTokens: number;
-    cacheHitRate: number;
-    spendCny: number;
-    estimatedSavingsCny: number;
-  }>;
-  byModel: Array<{
-    model: string;
-    requests: number;
-    inputTokens: number;
-    cacheHitTokens: number;
-    outputTokens: number;
-    cacheHitRate: number;
-    spendCny: number;
-  }>;
-  daily: Array<{
-    date: string;
-    requests: number;
-    spendCny: number;
-    userChargedCny: number;
-    inputTokens: number;
-    cacheHitTokens: number;
-    outputTokens: number;
-    cacheHitRate: number;
-  }>;
-  topAccounts: Array<{
-    userId: string;
-    email: string | null;
-    requests: number;
-    inputTokens: number;
-    cacheHitTokens: number;
-    outputTokens: number;
-    spendCny: number;
-    userChargedCny: number;
-  }>;
-}
-
-interface SystemHealthSnapshot {
-  generatedAt: string;
-  process: {
-    uptimeSec: number;
-    nodeVersion: string;
-    pid: number;
-    releaseSha: string;
-  };
-  memory: {
-    rssMb: number;
-    heapUsedMb: number;
-    heapTotalMb: number;
-    externalMb: number;
-  };
-  runtimes: {
-    active: number;
-    max: number;
-  };
-  disk: {
-    totalBytes: number;
-    availableBytes: number;
-    freeBytes: number;
-    usedPercent: number;
-  } | null;
-  backup: {
-    version: number;
-    mode: string;
-    name: string;
-    createdAt: string;
-    durationMs: number;
-    ok: boolean;
-    release: string;
-    databaseCount: number;
-    ageHours: number | null;
-    sizeBytes?: number;
-    skipped?: boolean;
-    errorCode?: string;
-    error?: string;
-    availableBytes?: number;
-    requiredBytes?: number;
-  } | null;
-  proxyHealth?: {
-    trustedProxiesConfigured: boolean;
-    untrustedForwardedCount: number;
-    lastUntrustedForwardedAt?: string;
-  };
-  billing: {
-    enabled: boolean;
-    configured: boolean;
-    globalAvailableCny: number;
-    spentCny: number;
-    estimatedSettledCny: number;
-    unknownCount: number;
-  };
-  eventStats: {
-    totalEvents: number;
-    bufferSize: number;
-    maxBufferSize: number;
-    byCategory: Record<string, number>;
-  };
-  recentEvents: Array<{
-    id: number;
-    at: string;
-    category: string;
-    code: string;
-    message: string;
-    route?: string;
-    statusCode?: number;
-  }>;
-  checkupBundle: Record<string, unknown>;
-}
-
-interface AntiAbuseConfig {
-  enabled: boolean;
-  requirePow: boolean;
-  powBaseDifficulty: number;
-  powMaxDifficulty: number;
-  dedupeDeviceNonce: boolean;
-  dedupeFingerprint: boolean;
-  maxGrantsPerIp: number;
-  maxGrantsPerSubnet: number;
-  windowHours: number;
-}
-
-const DEFAULT_ADMIN_ANTI_ABUSE: AntiAbuseConfig = {
-  enabled: true,
-  requirePow: false,
-  powBaseDifficulty: 10,
-  powMaxDifficulty: 14,
-  dedupeDeviceNonce: true,
-  dedupeFingerprint: true,
-  maxGrantsPerIp: 0,
-  maxGrantsPerSubnet: 0,
-  windowHours: 24,
-};
-
-interface AdminData {
-  configured: boolean;
-  model?: string;
-  connections?: Array<{ id: string; enabled: boolean; models: Array<{ modelId: string }> }>;
-  config: {
-    trialCny: number;
-    totalBudgetCny: number;
-    enabled: boolean;
-    allowOverrunLastTask?: boolean;
-    guestAccessEnabled?: boolean;
-    antiAbuse?: AntiAbuseConfig;
-    emailBindBonusCny?: number;
-  };
-  availableCny: number;
-  spentCny?: number;
-  estimatedSettledCny?: number;
-  dailyTrend?: DailyTrendPoint[];
-  accountSummary?: { total: number; active: number; disabled: number };
-  unknown: UnknownBillingCall[];
-}
-
-interface PolicyNumericDraft {
-  trialCny: string;
-  totalBudgetCny: string;
-  emailBindBonusCny: string;
-  powBaseDifficulty: string;
-  powMaxDifficulty: string;
-  maxGrantsPerIp: string;
-  maxGrantsPerSubnet: string;
-  windowHours: string;
-}
-
-function buildPolicyNumericDraft(config: AdminData["config"]): PolicyNumericDraft {
-  const aa = config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
-  return {
-    trialCny: String(config.trialCny ?? 0),
-    totalBudgetCny: String(config.totalBudgetCny ?? 0),
-    emailBindBonusCny: String(config.emailBindBonusCny ?? 0),
-    powBaseDifficulty: String(aa.powBaseDifficulty),
-    powMaxDifficulty: String(aa.powMaxDifficulty),
-    maxGrantsPerIp: String(aa.maxGrantsPerIp),
-    maxGrantsPerSubnet: String(aa.maxGrantsPerSubnet),
-    windowHours: String(aa.windowHours),
-  };
-}
-
-function parseDraftNumber(raw: string, label: string, options: { min: number; max?: number; integer?: boolean }): number {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error(`请填写「${label}」，不可留空。`);
-  }
-  const value = Number(trimmed);
-  if (!Number.isFinite(value)) {
-    throw new Error(`「${label}」必须是有效数字。`);
-  }
-  if (options.integer && !Number.isInteger(value)) {
-    throw new Error(`「${label}」必须是整数。`);
-  }
-  if (value < options.min || (options.max !== undefined && value > options.max)) {
-    throw new Error(
-      options.max !== undefined
-        ? `「${label}」必须在 ${options.min} 到 ${options.max} 之间。`
-        : `「${label}」不能小于 ${options.min}。`,
-    );
-  }
-  return value;
-}
-
-interface WalletAdjustmentRow {
-  id: string;
-  userId: string;
-  adminUserId: string;
-  deltaCny: number;
-  beforeGrantedCny: number;
-  afterGrantedCny: number;
-  reason: string;
-  createdAt: string;
-}
-
-interface AdminUserRow {
-  userId: string;
-  email: string | null;
-  status: string;
-  role: string;
-  createdAt?: string;
-  lastActiveAt?: string | null;
-  requestCount?: number;
-  accountType?: "guest" | "email";
-  hasPersonalProvider?: boolean;
-  trialGrantDecision?: string | null;
-  deviceTag?: string | null;
-  fingerprintTag?: string | null;
-  wallet?: {
-    grantedCny: number;
-    spentCny: number;
-    reservedCny: number;
-    availableCny: number;
-  };
-}
-
-type AdminTabId = "overview" | "analytics" | "conversations" | "models" | "usage" | "accounts";
-
-const ADMIN_TABS: Array<{ id: AdminTabId; label: string; icon: "bar-chart" | "layers" | "file-text" | "server" | "receipt" | "users" }> = [
-  { id: "overview", label: "概览与预算", icon: "bar-chart" },
-  { id: "analytics", label: "运营分析", icon: "layers" },
-  { id: "conversations", label: "问答审计", icon: "file-text" },
-  { id: "models", label: "平台模型与定价", icon: "server" },
-  { id: "usage", label: "费用与对账", icon: "receipt" },
-  { id: "accounts", label: "账号管理", icon: "users" },
+const VALID_TABS: readonly AdminTabId[] = [
+  "overview",
+  "analytics",
+  "conversations",
+  "usage",
+  "accounts",
+  "user",
+  "policy",
+  "models",
+  "health",
 ];
 
-const TREND_RANGE_OPTIONS = [
-  { value: "7", label: "近 7 天" },
-  { value: "30", label: "近 30 天" },
-] as const;
+const NAV_GROUPS: Array<{
+  title: string;
+  items: Array<{ id: AdminTabId; label: string; icon: IconName }>;
+}> = [
+  {
+    title: "监控与洞察",
+    items: [
+      { id: "overview", label: "概览看板", icon: "bar-chart" },
+      { id: "analytics", label: "运营分析", icon: "layers" },
+    ],
+  },
+  {
+    title: "业务审计",
+    items: [
+      { id: "conversations", label: "问答审计", icon: "quote" },
+      { id: "usage", label: "费用与对账", icon: "receipt" },
+      { id: "accounts", label: "账号管理", icon: "users" },
+      { id: "user", label: "用户档案", icon: "user" },
+    ],
+  },
+  {
+    title: "配置与运维",
+    items: [
+      { id: "policy", label: "策略与邀请", icon: "sliders" },
+      { id: "models", label: "平台模型与定价", icon: "server" },
+      { id: "health", label: "系统健康", icon: "shield" },
+    ],
+  },
+];
 
-const COST_DAYS_OPTIONS = [
-  { value: "1", label: "近 1 天" },
-  { value: "7", label: "近 7 天" },
-  { value: "30", label: "近 30 天" },
-] as const;
-
-const COST_SOURCE_OPTIONS = [
-  { value: "platform", label: "仅平台免费额度" },
-  { value: "personal", label: "仅个人 Key / 订阅" },
-  { value: "all", label: "全部来源" },
-] as const;
-
-const ACCOUNT_FILTER_OPTIONS = [
-  { value: "all", label: "全部" },
-  { value: "active", label: "正常" },
-  { value: "disabled", label: "已停用" },
-] as const;
-
-const ACCOUNT_ACTIVITY_OPTIONS = [
-  { value: "all", label: "全部活跃度" },
-  { value: "active_only", label: "隐藏 0 调用" },
-  { value: "zero_only", label: "仅 0 调用僵尸号" },
-] as const;
-
-const ACCOUNT_TYPE_OPTIONS = [
-  { value: "all", label: "全部类型" },
-  { value: "email", label: "仅邮箱" },
-  { value: "guest", label: "仅访客" },
-] as const;
-
-const formatDateShort = (iso?: string | null) => {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
-  return d.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+const TAB_TITLES: Record<AdminTabId, string> = {
+  overview: "概览与预算看板",
+  analytics: "运营分析",
+  conversations: "问答审计",
+  usage: "费用与对账",
+  accounts: "账号管理",
+  user: "单用户 360° 档案",
+  policy: "策略配置与专属邀请",
+  models: "平台模型与定价",
+  health: "系统健康与体检",
 };
 
-const amount = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+const COST_SOURCE_OPTIONS: ReadonlyArray<{ value: "platform" | "personal" | "all"; label: string }> = [
+  { value: "platform", label: "平台" },
+  { value: "personal", label: "个人" },
+  { value: "all", label: "全部" },
+];
 
-function isAdminTab(value: string | null): value is AdminTabId {
-  return value === "overview"
-    || value === "analytics"
-    || value === "conversations"
-    || value === "models"
-    || value === "usage"
-    || value === "accounts";
-}
-
-/**
- * 独立管理员全屏工作台（/admin，无左侧聊天栏）：
- * 普通用户与本地模式不可见，直接重定向首页。
- */
 export function WebsiteAdminPage() {
   const account = useWebsiteAccount();
-  const isAdmin = account?.user.role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab: AdminTabId = isAdminTab(searchParams.get("tab")) ? (searchParams.get("tab") as AdminTabId) : "overview";
+  const rawTab = searchParams.get("tab") as AdminTabId | null;
+  const activeTab: AdminTabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : "overview";
 
-  const [data, setData] = useState<AdminData>();
-  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const urlUserId = searchParams.get("userId") ?? "";
+  const urlSessionId = searchParams.get("sessionId") ?? "";
+  const urlNodeId = searchParams.get("nodeId") ?? "";
+  const urlTaskId = searchParams.get("taskId") ?? "";
+  const urlRequestId = searchParams.get("requestId") ?? "";
+  const urlCategory = (searchParams.get("category") as AdminUsageCallFamily | null) ?? undefined;
+  const urlQuery = searchParams.get("q") ?? "";
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [data, setData] = useState<AdminBillingOverview>();
+  const [costMetrics, setCostMetrics] = useState<CostMetricsReportData>();
+  const [costRange, setCostRange] = useState<AdminTimeRangeValue>({
+    range: "30d",
+    granularity: "auto",
+    from: "",
+    to: "",
+  });
+  const [costSource, setCostSource] = useState<"platform" | "personal" | "all">("platform");
+  const [topAccountsLimit, setTopAccountsLimit] = useState<5 | 10>(5);
+
+  const [systemHealth, setSystemHealth] = useState<SystemHealthSnapshot>();
+  const [healthError, setHealthError] = useState("");
+  const [costError, setCostError] = useState("");
+  const [invites, setInvites] = useState<WebsiteInviteRecord[]>([]);
+
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refreshSignal, setRefreshSignal] = useState(0);
 
-  // Tab 1: 趋势天数切换 & 成本/缓存看板 & 系统健康
-  const [trendRange, setTrendRange] = useState<"7" | "30">("7");
-  const [costDays, setCostDays] = useState<"1" | "7" | "30">("7");
-  const [costSource, setCostSource] = useState<"platform" | "personal" | "all">("platform");
-  const [costMetrics, setCostMetrics] = useState<CostMetricsReport>();
-  const [systemHealth, setSystemHealth] = useState<SystemHealthSnapshot>();
-  const [invites, setInvites] = useState<WebsiteInviteRecord[]>([]);
-  const [inviteLabel, setInviteLabel] = useState("");
-  const [inviteGrantCny, setInviteGrantCny] = useState("2");
-  const [inviteMaxUses, setInviteMaxUses] = useState("30");
-  const [inviteExpireDays, setInviteExpireDays] = useState("30");
-  const [createdInvite, setCreatedInvite] = useState<WebsiteInviteCreateResult | null>(null);
-  const [inviteBusy, setInviteBusy] = useState(false);
-  const [inviteFeedback, setInviteFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  // Tab 3: 从概览 KPI 快捷跳转至「待核对」筛选
-  const [usageInitialMode, setUsageInitialMode] = useState<"all" | "pending">("all");
-  // Tab 4: 账号搜索与筛选 + 游标分页
-  const [accountQuery, setAccountQuery] = useState("");
-  const [debouncedAccountQuery, setDebouncedAccountQuery] = useState("");
-  const [accountFilter, setAccountFilter] = useState<"all" | "active" | "disabled">("all");
-  const [accountActivity, setAccountActivity] = useState<"all" | "active_only" | "zero_only">("all");
-  const [accountTypeFilter, setAccountTypeFilter] = useState<"all" | "email" | "guest">("all");
-  const [accountsTotal, setAccountsTotal] = useState<number>();
-  const [accountsNextCursor, setAccountsNextCursor] = useState<string | null>(null);
-  const [accountsHasMore, setAccountsHasMore] = useState(false);
-  const [accountsLoadingMore, setAccountsLoadingMore] = useState(false);
-  const accountsSeqRef = useRef(0);
-  const [toggleUserTarget, setToggleUserTarget] = useState<AdminUserRow | null>(null);
-  // Tab 4: 单账号手动调额弹窗与审计流水
-  const [quotaTarget, setQuotaTarget] = useState<AdminUserRow | null>(null);
+  // Global action modals (shared across Accounts & User Profile)
+  const [toggleUserTarget, setToggleUserTarget] = useState<AdminAccountRow | null>(null);
+  const [quotaTarget, setQuotaTarget] = useState<AdminAccountRow | null>(null);
   const [quotaDelta, setQuotaDelta] = useState("");
   const [quotaReason, setQuotaReason] = useState("");
   const [quotaEventId, setQuotaEventId] = useState("");
@@ -397,213 +147,144 @@ export function WebsiteAdminPage() {
   const [quotaLoadingHistory, setQuotaLoadingHistory] = useState(false);
   const [quotaError, setQuotaError] = useState("");
   const [quotaSuccess, setQuotaSuccess] = useState("");
+  const costSeqRef = useRef(0);
   const quotaHistorySeqRef = useRef(0);
-  // Tab 1: 策略配置数字草稿态（避免退格清空瞬间变 0 误关防护）
-  const [policyDraft, setPolicyDraft] = useState<PolicyNumericDraft>(() =>
-    buildPolicyNumericDraft({ trialCny: 0, totalBudgetCny: 0, enabled: false, emailBindBonusCny: 0, antiAbuse: DEFAULT_ADMIN_ANTI_ABUSE }),
+
+  const navigateAdmin = useCallback(
+    (target: AdminNavParams) => {
+      const next = new URLSearchParams();
+      if (target.tab !== "overview") next.set("tab", target.tab);
+      if (target.userId) next.set("userId", target.userId);
+      if (target.sessionId) next.set("sessionId", target.sessionId);
+      if (target.nodeId) next.set("nodeId", target.nodeId);
+      if (target.taskId) next.set("taskId", target.taskId);
+      if (target.requestId) next.set("requestId", target.requestId);
+      if (target.category) next.set("category", target.category);
+      if (target.q) next.set("q", target.q);
+      setSearchParams(next, { replace: false });
+      setSidebarOpen(false);
+    },
+    [setSearchParams],
   );
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedAccountQuery(accountQuery.trim());
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [accountQuery]);
-
-  const selectTab = (tab: AdminTabId) => {
-    setSearchParams(tab === "overview" ? {} : { tab }, { replace: true });
-    setMessage("");
-    setError("");
-  };
-
-  const loadAccounts = useCallback(async (options: { append?: boolean; cursor?: string | null } = {}) => {
-    if (!isAdmin) return;
-    const seq = ++accountsSeqRef.current;
-    const params = new URLSearchParams({ paginated: "1", limit: "50" });
-    if (accountFilter !== "all") params.set("status", accountFilter);
-    if (accountActivity !== "all") params.set("activity", accountActivity);
-    if (accountTypeFilter !== "all") params.set("accountType", accountTypeFilter);
-    if (debouncedAccountQuery) params.set("query", debouncedAccountQuery);
-    if (options.cursor) params.set("cursor", options.cursor);
-    setAccountsLoadingMore(Boolean(options.append));
+  const refreshInvites = useCallback(async () => {
     try {
-      const page = await websiteApi<{
-        accounts: AdminUserRow[];
-        total: number;
-        nextCursor: string | null;
-        hasMore: boolean;
-      }>(`/v1/admin/accounts?${params}`);
-      if (accountsSeqRef.current !== seq) return;
-      setUsers((prev) => {
-        if (!options.append) return page.accounts;
-        const seen = new Set(prev.map((item) => item.userId));
-        return [...prev, ...page.accounts.filter((item) => !seen.has(item.userId))];
-      });
-      setAccountsTotal(page.total);
-      setAccountsNextCursor(page.nextCursor);
-      setAccountsHasMore(page.hasMore);
-      setError("");
-    } catch (cause) {
-      if (accountsSeqRef.current !== seq) return;
-      setError(cause instanceof Error ? cause.message : "读取账号列表失败。");
-    } finally {
-      if (accountsSeqRef.current === seq) {
-        setAccountsLoadingMore(false);
-      }
+      const res = await websiteApi<{ invites: WebsiteInviteRecord[] }>("/v1/admin/invites");
+      setInvites(Array.isArray(res?.invites) ? res.invites : []);
+    } catch {
+      /* optional in minimal test mocks */
     }
-  }, [isAdmin, accountFilter, accountActivity, accountTypeFilter, debouncedAccountQuery]);
+  }, []);
 
-  const refreshBilling = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const billing = await websiteApi<AdminData>("/v1/admin/billing");
-      setData(billing);
-      setPolicyDraft(buildPolicyNumericDraft(billing.config));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "读取管理数据失败。");
-    }
-  }, [isAdmin]);
-
-  const refreshCostMetrics = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const report = await websiteApi<CostMetricsReport>(`/v1/admin/metrics/cost?days=${costDays}&source=${costSource}`);
-      setCostMetrics(report);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "读取成本与缓存指标失败。");
-    }
-  }, [isAdmin, costDays, costSource]);
-
-  const refreshSystemHealth = useCallback(async () => {
-    if (!isAdmin) return;
+  const refreshHealth = useCallback(async () => {
     try {
       const health = await websiteApi<SystemHealthSnapshot>("/v1/admin/system/health");
       setSystemHealth(health);
+      setHealthError("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "读取系统健康指标失败。");
+      setHealthError(cause instanceof Error ? cause.message : "读取系统健康数据失败。");
     }
-  }, [isAdmin]);
+  }, []);
 
-  const refreshInvites = useCallback(async () => {
-    if (!isAdmin) return;
+  const refreshCostMetrics = useCallback(async () => {
+    if (costRange.range === "custom" && (!costRange.from || !costRange.to)) return;
+    const seq = ++costSeqRef.current;
     try {
-      const res = await websiteApi<{ invites: WebsiteInviteRecord[] }>("/v1/admin/invites");
-      setInvites(res.invites);
-    } catch {
-      // 忽略首次读取邀请列表时的非关键异常
+      const qs = buildTimeRangeQuery(costRange);
+      qs.set("source", costSource);
+      const report = await websiteApi<CostMetricsReportData>(`/v1/admin/metrics/cost?${qs.toString()}`);
+      if (costSeqRef.current !== seq) return;
+      setCostMetrics(report);
+      setCostError("");
+    } catch (cause) {
+      if (costSeqRef.current !== seq) return;
+      setCostError(cause instanceof Error ? cause.message : "读取成本与缓存趋势失败。");
     }
-  }, [isAdmin]);
+  }, [costRange, costSource]);
 
-  const refresh = useCallback(async () => {
-    if (!isAdmin) return;
-    setError("");
-    await Promise.all([refreshBilling(), refreshCostMetrics(), refreshSystemHealth(), refreshInvites(), loadAccounts({ append: false })]);
-  }, [isAdmin, refreshBilling, refreshCostMetrics, refreshSystemHealth, refreshInvites, loadAccounts]);
+  const refreshCore = useCallback(async () => {
+    try {
+      const overview = await websiteApi<AdminBillingOverview>("/v1/admin/billing");
+      setData(overview);
+      setError("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法读取网站管理数据。");
+    }
+  }, []);
 
-  useEffect(() => {
-    if (isAdmin) void refreshBilling();
-  }, [isAdmin, refreshBilling]);
-
-  useEffect(() => {
-    if (isAdmin) void refreshCostMetrics();
-  }, [isAdmin, refreshCostMetrics]);
-
-  useEffect(() => {
-    if (isAdmin) void refreshSystemHealth();
-  }, [isAdmin, refreshSystemHealth]);
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshCore(), refreshCostMetrics(), refreshHealth(), refreshInvites()]);
+    setRefreshSignal((s) => s + 1);
+  }, [refreshCore, refreshCostMetrics, refreshHealth, refreshInvites]);
 
   useEffect(() => {
-    if (isAdmin) void refreshInvites();
-  }, [isAdmin, refreshInvites]);
+    if (!sidebarOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
 
   useEffect(() => {
-    if (isAdmin) void loadAccounts({ append: false });
-  }, [isAdmin, loadAccounts]);
+    if (account?.user.role !== "admin") return;
+    void refreshCore();
+    void refreshHealth();
+    void refreshInvites();
+  }, [account?.user.role, refreshCore, refreshHealth, refreshInvites]);
 
-  const loadQuotaHistory = useCallback(async (userId: string) => {
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    if (account?.user.role !== "admin") return;
+    void refreshCostMetrics();
+  }, [account?.user.role, refreshCostMetrics]);
+
+  async function loadQuotaHistory(userId: string) {
     const seq = ++quotaHistorySeqRef.current;
     setQuotaLoadingHistory(true);
     try {
       const res = await websiteApi<{ adjustments: WalletAdjustmentRow[] }>(
-        `/v1/admin/accounts/quota?userId=${encodeURIComponent(userId)}&limit=20`,
+        `/v1/admin/accounts/quota?userId=${encodeURIComponent(userId)}&limit=30`,
       );
       if (quotaHistorySeqRef.current !== seq) return;
       setQuotaHistory(res.adjustments);
     } catch (cause) {
       if (quotaHistorySeqRef.current !== seq) return;
-      setQuotaError(cause instanceof Error ? cause.message : "读取调额记录失败。");
+      setQuotaHistory([]);
+      setQuotaError(cause instanceof Error ? cause.message : "读取调额流水失败。");
     } finally {
-      if (quotaHistorySeqRef.current === seq) {
-        setQuotaLoadingHistory(false);
-      }
+      if (quotaHistorySeqRef.current === seq) setQuotaLoadingHistory(false);
     }
-  }, []);
-
-  const openQuotaModal = (target: AdminUserRow) => {
-    setQuotaTarget(target);
-    setQuotaDelta("");
-    setQuotaReason("");
-    setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
-    setQuotaError("");
-    setQuotaSuccess("");
-    setQuotaHistory([]);
-    void loadQuotaHistory(target.userId);
-  };
-
-  useEffect(() => {
-    if (!quotaTarget) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) setQuotaTarget(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [quotaTarget, busy]);
-
-  const trendPoints = useMemo(() => {
-    const all = data?.dailyTrend ?? [];
-    const count = trendRange === "7" ? 7 : 30;
-    return all.slice(-count);
-  }, [data?.dailyTrend, trendRange]);
-
-  const trendSummary = useMemo(() => {
-    let requests = 0;
-    let spentCny = 0;
-    let userChargedCny = 0;
-    let maxSpent = 0;
-    for (const point of trendPoints) {
-      requests += point.requests;
-      spentCny += point.spentCny;
-      userChargedCny += point.userChargedCny;
-      if (point.spentCny > maxSpent) maxSpent = point.spentCny;
-    }
-    return { requests, spentCny, userChargedCny, maxSpent };
-  }, [trendPoints]);
-
-  const filteredUsers = useMemo(() => {
-    const q = accountQuery.trim().toLowerCase();
-    return users.filter((u) => {
-      if (accountFilter === "active" && u.status !== "active") return false;
-      if (accountFilter === "disabled" && u.status === "active") return false;
-      if (accountActivity === "active_only" && (u.requestCount ?? 0) <= 0) return false;
-      if (accountActivity === "zero_only" && (u.requestCount ?? 0) > 0) return false;
-      if (accountTypeFilter === "email" && u.accountType !== "email") return false;
-      if (accountTypeFilter === "guest" && u.accountType !== "guest") return false;
-      if (!q) return true;
-      return `${u.email ?? ""} ${u.userId}`.toLowerCase().includes(q);
-    });
-  }, [users, accountFilter, accountActivity, accountTypeFilter, accountQuery]);
-
-  if (!isAdmin) {
-    return <Navigate to="/" replace />;
   }
 
-  async function run(operation: () => Promise<unknown>, okText = "已保存。") {
+  function openQuotaModal(user: AdminAccountRow) {
+    setQuotaTarget(user);
+    setQuotaDelta("");
+    setQuotaReason("");
+    setQuotaHistory([]);
+    setQuotaError("");
+    setQuotaSuccess("");
+    setQuotaEventId(
+      `admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`,
+    );
+    void loadQuotaHistory(user.userId);
+  }
+
+  async function runAction(operation: () => Promise<unknown>, okText = "已保存。") {
     setBusy(true);
     setMessage("");
     setError("");
     try {
       await operation();
-      await refresh();
+      await refreshAll();
       setMessage(okText);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "操作失败。");
@@ -612,6 +293,199 @@ export function WebsiteAdminPage() {
     }
   }
 
+  const costSeries: AdminCostTrendPoint[] = useMemo(() => {
+    if (!costMetrics) return [];
+    if (costMetrics.series && costMetrics.series.length > 0) return costMetrics.series;
+    return costMetrics.daily.map((d) => ({
+      bucket: d.date,
+      label: d.date,
+      requests: d.requests,
+      completedRequests: d.requests,
+      failedRequests: 0,
+      spendCny: d.spendCny,
+      userChargedCny: d.userChargedCny,
+      inputTokens: d.inputTokens,
+      cacheHitTokens: d.cacheHitTokens,
+      outputTokens: d.outputTokens,
+      cacheHitRate: d.cacheHitRate,
+      estimatedSavingsCny: 0,
+      avgLatencyMs: null,
+      avgTtftMs: null,
+    }));
+  }, [costMetrics]);
+
+  const spendAndCacheOption: EChartsCoreOption = useMemo(() => {
+    const showZoom = costSeries.length > 24;
+    return {
+      animationDuration: 280,
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "#202426",
+        borderColor: "#333637",
+        textStyle: { color: "#eceff1", fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        left: 0,
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11.5 },
+      },
+      grid: {
+        top: 56,
+        left: 52,
+        right: 48,
+        bottom: showZoom ? 54 : 26,
+      },
+      xAxis: {
+        type: "category",
+        data: costSeries.map((p) => p.label),
+        axisLine: { lineStyle: { color: ADMIN_CHART_PALETTE.line } },
+        axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: "金额 ¥",
+          nameGap: 14,
+          nameTextStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+          splitLine: { lineStyle: { color: ADMIN_CHART_PALETTE.line, type: "dashed" } },
+          axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11, formatter: "¥{value}" },
+        },
+        {
+          type: "value",
+          name: "缓存命中 %",
+          nameGap: 14,
+          min: 0,
+          max: 100,
+          nameTextStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+          splitLine: { show: false },
+          axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11, formatter: "{value}%" },
+        },
+      ],
+      dataZoom: showZoom
+        ? [
+            { type: "inside", start: Math.max(0, 100 - Math.round((30 / costSeries.length) * 100)), end: 100 },
+            { type: "slider", height: 18, bottom: 6, borderColor: ADMIN_CHART_PALETTE.line },
+          ]
+        : [],
+      series: [
+        {
+          name: "供应商支出 (¥)",
+          type: "bar",
+          barMaxWidth: 20,
+          itemStyle: { color: ADMIN_CHART_PALETTE.accent, borderRadius: [3, 3, 0, 0] },
+          data: costSeries.map((p) => Number(p.spendCny.toFixed(4))),
+        },
+        {
+          name: "用户扣减 (¥)",
+          type: "bar",
+          barMaxWidth: 18,
+          itemStyle: { color: ADMIN_CHART_PALETTE.forkSoft, borderColor: ADMIN_CHART_PALETTE.fork, borderWidth: 1, borderRadius: [3, 3, 0, 0] },
+          data: costSeries.map((p) => Number(p.userChargedCny.toFixed(4))),
+        },
+        {
+          name: "缓存命中率 (%)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: 0.2,
+          symbolSize: 5,
+          lineStyle: { width: 2.2, color: ADMIN_CHART_PALETTE.success },
+          itemStyle: { color: ADMIN_CHART_PALETTE.success },
+          data: costSeries.map((p) => Number((p.cacheHitRate * 100).toFixed(1))),
+        },
+      ],
+    };
+  }, [costSeries]);
+
+  const volumeAndTokensOption: EChartsCoreOption = useMemo(() => {
+    const showZoom = costSeries.length > 24;
+    return {
+      animationDuration: 280,
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "#202426",
+        borderColor: "#333637",
+        textStyle: { color: "#eceff1", fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        left: 0,
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11.5 },
+      },
+      grid: {
+        top: 56,
+        left: 46,
+        right: 52,
+        bottom: showZoom ? 54 : 26,
+      },
+      xAxis: {
+        type: "category",
+        data: costSeries.map((p) => p.label),
+        axisLine: { lineStyle: { color: ADMIN_CHART_PALETTE.line } },
+        axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: "请求次",
+          nameGap: 14,
+          nameTextStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+          splitLine: { lineStyle: { color: ADMIN_CHART_PALETTE.line, type: "dashed" } },
+          axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+        },
+        {
+          type: "value",
+          name: "Token (K)",
+          nameGap: 14,
+          nameTextStyle: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11 },
+          splitLine: { show: false },
+          axisLabel: { color: ADMIN_CHART_PALETTE.muted, fontSize: 11, formatter: "{value}K" },
+        },
+      ],
+      dataZoom: showZoom
+        ? [
+            { type: "inside", start: Math.max(0, 100 - Math.round((30 / costSeries.length) * 100)), end: 100 },
+            { type: "slider", height: 18, bottom: 6, borderColor: ADMIN_CHART_PALETTE.line },
+          ]
+        : [],
+      series: [
+        {
+          name: "请求次数",
+          type: "bar",
+          barMaxWidth: 20,
+          itemStyle: { color: ADMIN_CHART_PALETTE.fork, borderRadius: [3, 3, 0, 0] },
+          data: costSeries.map((p) => p.requests),
+        },
+        {
+          name: "总输入 (K)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: 0.2,
+          symbolSize: 5,
+          lineStyle: { width: 2, color: ADMIN_CHART_PALETTE.ink },
+          itemStyle: { color: ADMIN_CHART_PALETTE.ink },
+          data: costSeries.map((p) => Number((p.inputTokens / 1000).toFixed(2))),
+        },
+        {
+          name: "总输出 (K)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: 0.2,
+          symbolSize: 5,
+          lineStyle: { width: 2, color: ADMIN_CHART_PALETTE.accent, type: "dashed" },
+          itemStyle: { color: ADMIN_CHART_PALETTE.accent },
+          data: costSeries.map((p) => Number((p.outputTokens / 1000).toFixed(2))),
+        },
+      ],
+    };
+  }, [costSeries]);
+
+  if (!account) return <Navigate to="/" replace />;
+  if (account.user.role !== "admin") return <Navigate to="/settings/account" replace />;
+
   const openConnectionsCount = (data?.connections ?? []).filter((c) => c.enabled).length;
   const openModelsCount = (data?.connections ?? [])
     .filter((c) => c.enabled)
@@ -619,136 +493,241 @@ export function WebsiteAdminPage() {
   const totalBudget = Math.max(data?.config.totalBudgetCny ?? 0, 0.000001);
   const spentCny = data?.spentCny ?? Math.max(0, (data?.config.totalBudgetCny ?? 0) - (data?.availableCny ?? 0));
   const spentPct = data ? Math.min(100, (spentCny / totalBudget) * 100) : 0;
-  const activeCount = data?.accountSummary?.active ?? users.filter((u) => u.status === "active").length;
-  const disabledCount = data?.accountSummary?.disabled ?? users.filter((u) => u.status !== "active").length;
+
+  const activeCount = data?.accountSummary?.active ?? 0;
+  const disabledCount = data?.accountSummary?.disabled ?? 0;
+  const deletedCount = data?.accountSummary?.deleted ?? 0;
+  const totalAccounts = data?.accountSummary?.total ?? (activeCount + disabledCount + deletedCount);
+  const breakdown = data?.accountBreakdown;
+
+  const hasHealthWarn = Boolean(
+    (systemHealth?.backup && !systemHealth.backup.ok) ||
+      (systemHealth?.proxyHealth && systemHealth.proxyHealth.untrustedForwardedCount > 0) ||
+      (systemHealth?.eventStats.byCategory.http_5xx ?? 0) > 0,
+  );
 
   return (
-    <div className="admin-shell">
-      <header className="admin-topbar">
-        <div className="admin-topbar__inner">
-          <div className="admin-topbar__brand">
-            <Link to="/" className="admin-topbar__wordmark">Clew</Link>
-            <StatusBadge tone="accent">网站管理</StatusBadge>
+    <div className="adm-shell">
+      {sidebarOpen ? (
+        <div className="adm-sidebar-backdrop" role="presentation" onClick={() => setSidebarOpen(false)} />
+      ) : null}
+
+      {/* 左侧深石墨侧栏（Graphite Newsroom） */}
+      <aside className={`adm-sidebar${sidebarOpen ? " is-open" : ""}`} aria-label="管理台侧栏导航">
+        <div className="adm-sidebar__brand">
+          <Link to="/" className="adm-sidebar__wordmark">
+            <span className="adm-sidebar__logo">Clew</span>
+            <span className="adm-sidebar__tag">管理台</span>
+          </Link>
+          <button
+            type="button"
+            className="adm-sidebar__close"
+            aria-label="关闭导航菜单"
+            onClick={() => setSidebarOpen(false)}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+
+        <nav className="adm-sidebar__nav" aria-label="管理员工作台导航">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.title} className="adm-nav-group">
+              <div className="adm-nav-group__label">{group.title}</div>
+              {group.items.map((item) => {
+                const isActive = activeTab === item.id;
+                const badgeCount = item.id === "usage" ? (data?.unknown.length ?? 0) : 0;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`adm-nav-item${isActive ? " is-active" : ""}`}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => navigateAdmin({ tab: item.id })}
+                  >
+                    <span className="adm-nav-item__left">
+                      <Icon name={item.icon} size={15} />
+                      <span>{item.label}</span>
+                    </span>
+                    {badgeCount > 0 ? <span className="adm-nav-badge">{badgeCount}</span> : null}
+                    {item.id === "health" && hasHealthWarn ? (
+                      <span className="adm-nav-badge">!</span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        <div className="adm-sidebar__foot">
+          <Link to="/" className="adm-sidebar__back">
+            <Icon name="arrow-left" size={14} />
+            <span>返回 Clew 主站</span>
+          </Link>
+        </div>
+      </aside>
+
+      {/* 右侧主工作区 */}
+      <div className="adm-workspace">
+        <header className="adm-topbar">
+          <div className="adm-topbar__left">
+            <button
+              type="button"
+              className="clew-ui-btn clew-ui-btn--ghost adm-menu-btn"
+              aria-label="打开导航菜单"
+              onClick={() => setSidebarOpen((v) => !v)}
+            >
+              <Icon name="list" size={16} />
+            </button>
+            <h1 className="adm-topbar__title">{TAB_TITLES[activeTab]}</h1>
           </div>
 
-          <nav className="admin-tabs" aria-label="管理员工作台导航">
-            {ADMIN_TABS.map((tab) => {
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  className={`admin-tab${isActive ? " is-active" : ""}`}
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={() => selectTab(tab.id)}
-                >
-                  <Icon name={tab.icon} size={14} />
-                  <span>{tab.label}</span>
-                  {tab.id === "usage" && (data?.unknown.length ?? 0) > 0 ? (
-                    <span className="admin-tab__badge">{data!.unknown.length}</span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="admin-topbar__actions">
+          <div className="adm-topbar__right">
+            <AdminGlobalSearch onNavigate={navigateAdmin} />
             <button
               type="button"
               className="clew-ui-btn clew-ui-btn--ghost"
               disabled={busy}
-              onClick={() => void refresh()}
+              onClick={() => void refreshAll()}
             >
               <Icon name="refresh" size={14} />
               <span>刷新</span>
             </button>
-            <Link to="/" className="clew-ui-btn clew-ui-btn--secondary">
-              <Icon name="arrow-left" size={14} />
-              <span>返回 Clew</span>
-            </Link>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="admin-main">
-        {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
-        {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
+        <main className="adm-main">
+          {message ? <p className="settings-banner settings-banner--ok" role="status">{message}</p> : null}
+          {error ? <p className="settings-banner settings-banner--error" role="alert">{error}</p> : null}
 
-        {activeTab === "overview" ? (
-          data ? (
-            <>
-              {/* KPI 概览 */}
-              <div className="admin-kpi-grid">
-                <div className="admin-kpi-card">
-                  <span className="admin-kpi-card__label">平台免费服务</span>
-                  <div>
-                    <StatusBadge
-                      tone={data.config.enabled && data.configured ? "success" : "muted"}
-                      dot={data.config.enabled && data.configured}
+          {/* 1. 概览与预算看板 */}
+          {activeTab === "overview" ? (
+            data ? (
+              <>
+                {/* 零滚动顶部快捷控制与实时状态条 */}
+                <section className="adm-status-strip" aria-label="关键运行开关与实时状态">
+                  <div className="adm-status-strip__items">
+                    <span className="adm-status-chip">
+                      <span>平台免费调用</span>
+                      <StatusBadge
+                        tone={data.config.enabled && data.configured ? "success" : "muted"}
+                        dot={data.config.enabled && data.configured}
+                      >
+                        {data.config.enabled && data.configured ? "已开放" : "已关闭"}
+                      </StatusBadge>
+                    </span>
+
+                    <span className="adm-status-chip">
+                      <span>访客匿名入口</span>
+                      <StatusBadge tone={data.config.guestAccessEnabled !== false ? "success" : "neutral"}>
+                        {data.config.guestAccessEnabled !== false ? "开放" : "仅邮箱/邀请"}
+                      </StatusBadge>
+                    </span>
+
+                    <span className="adm-status-chip">
+                      <span>单访客额 ¥{formatCny(data.config.trialCny, 2)} · 邮箱首奖 ¥{formatCny(data.config.emailBindBonusCny ?? 0, 2)}</span>
+                    </span>
+
+                    {typeof data.inFlightCallsCount === "number" && data.inFlightCallsCount > 0 ? (
+                      <span className="adm-status-chip">
+                        进行中调用 <strong>{data.inFlightCallsCount}</strong>
+                      </span>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className={`adm-status-chip adm-status-chip--action${hasHealthWarn ? " adm-status-chip--warn" : ""}`}
+                      onClick={() => navigateAdmin({ tab: "health" })}
                     >
-                      {data.config.enabled && data.configured ? "已开放" : "未开放"}
-                    </StatusBadge>
+                      <Icon name="shield" size={13} />
+                      <span>{hasHealthWarn ? "系统健康存在告警 →" : "系统运行正常 →"}</span>
+                    </button>
                   </div>
-                  <span className="admin-kpi-card__sub">
-                    开放连接 {openConnectionsCount} 个 · 模型 {openModelsCount} 个
-                  </span>
+
+                  <button
+                    type="button"
+                    className="clew-ui-btn clew-ui-btn--primary"
+                    onClick={() => navigateAdmin({ tab: "policy" })}
+                  >
+                    <Icon name="sliders" size={14} />
+                    <span>调整策略与邀请 →</span>
+                  </button>
+                </section>
+
+                {/* 4 张核心资产 KPI 卡 */}
+                <div className="adm-kpi-grid">
+                  <button
+                    type="button"
+                    className="adm-kpi-card adm-kpi-card--action"
+                    onClick={() => navigateAdmin({ tab: "models" })}
+                  >
+                    <span className="adm-kpi-card__label">平台免费服务</span>
+                    <div>
+                      <StatusBadge
+                        tone={data.config.enabled && data.configured ? "success" : "muted"}
+                        dot={data.config.enabled && data.configured}
+                      >
+                        {data.config.enabled && data.configured ? "已开放" : "未开放"}
+                      </StatusBadge>
+                    </div>
+                    <span className="adm-kpi-card__sub">
+                      开放连接 {openConnectionsCount} 个 · 开放模型 {openModelsCount} 个
+                    </span>
+                  </button>
+
+                  <div className="adm-kpi-card">
+                    <span className="adm-kpi-card__label">全站免费预算剩余</span>
+                    <span className="adm-kpi-card__value">¥{formatCny(data.availableCny, 4)}</span>
+                    <div className="settings-quota-track" aria-hidden="true">
+                      <span className="settings-quota-track__spent" style={{ width: `${spentPct}%` }} />
+                    </div>
+                    <span className="adm-kpi-card__sub">
+                      已耗 ¥{formatCny(spentCny, 4)} / 总额 ¥{formatCny(data.config.totalBudgetCny, 2)}
+                      {data.estimatedSettledCny ? ` · 估算结清 ¥${formatCny(data.estimatedSettledCny, 4)}` : ""}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="adm-kpi-card adm-kpi-card--action"
+                    onClick={() =>
+                      navigateAdmin({ tab: "usage", category: data.unknown.length > 0 ? "pending" : "all" })
+                    }
+                  >
+                    <span className="adm-kpi-card__label">待核对异常</span>
+                    <span className="adm-kpi-card__value">{data.unknown.length} 笔</span>
+                    <span className="adm-kpi-card__sub">
+                      {data.unknown.length > 0 ? "点击前往费用工作台核销" : "当前无挂账异常"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="adm-kpi-card adm-kpi-card--action"
+                    onClick={() => navigateAdmin({ tab: "accounts" })}
+                  >
+                    <span className="adm-kpi-card__label">网站账号（全状态平账）</span>
+                    <span className="adm-kpi-card__value">{totalAccounts}</span>
+                    <span className="adm-kpi-card__sub">
+                      正常 {activeCount} · 已停用 {disabledCount} · 已注销 {deletedCount}
+                    </span>
+                    {breakdown ? (
+                      <span className="adm-kpi-card__sub">
+                        邮箱 {breakdown.email} · 访客 {breakdown.guest} · 个人 Key {breakdown.withPersonalKey}
+                      </span>
+                    ) : null}
+                  </button>
                 </div>
 
-                <div className="admin-kpi-card">
-                  <span className="admin-kpi-card__label">全站免费预算剩余</span>
-                  <span className="admin-kpi-card__value">¥{amount(data.availableCny)}</span>
-                  <div className="settings-quota-track" aria-hidden="true">
-                    <span className="settings-quota-track__spent" style={{ width: `${spentPct}%` }} />
-                  </div>
-                  <span className="admin-kpi-card__sub">
-                    已消耗 ¥{amount(spentCny)} / 总额 ¥{amount(data.config.totalBudgetCny)}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  className="admin-kpi-card admin-kpi-card--action"
-                  onClick={() => {
-                    setUsageInitialMode(data.unknown.length > 0 ? "pending" : "all");
-                    selectTab("usage");
-                  }}
-                >
-                  <span className="admin-kpi-card__label">待核对异常</span>
-                  <span className="admin-kpi-card__value">{data.unknown.length} 笔</span>
-                  <span className="admin-kpi-card__sub">
-                    {data.unknown.length > 0 ? "点击前往核对并结算" : "当前无挂账异常"}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className="admin-kpi-card admin-kpi-card--action"
-                  onClick={() => selectTab("accounts")}
-                >
-                  <span className="admin-kpi-card__label">网站账号</span>
-                  <span className="admin-kpi-card__value">{data.accountSummary?.total ?? accountsTotal ?? users.length}</span>
-                  <span className="admin-kpi-card__sub">
-                    正常 {activeCount} · 已停用 {disabledCount}
-                  </span>
-                </button>
-              </div>
-
-              {/* 成本与缓存命中率看板 */}
-              <section className="settings-card" aria-label="成本与缓存命中率看板">
-                <div className="settings-card__head">
-                  <div>
-                    <h2 className="settings-card__title">成本与缓存命中率看板</h2>
-                    <p className="settings-card__desc">
-                      默认只统计正式平台流量（自动剔除测试探测与文档解析），追踪各调用用途的 Prompt Cache 命中率与节省金额。
-                    </p>
-                  </div>
-                  <div className="settings-row__inline" style={{ flexWrap: "wrap", gap: "8px" }}>
-                    <SegmentedControl
-                      value={costDays}
-                      options={COST_DAYS_OPTIONS}
-                      ariaLabel="成本统计天数"
-                      onChange={setCostDays}
-                    />
+                {/* 多年可扩展成本、缓存与消耗趋势看板 */}
+                <section className="adm-card" aria-label="多年成本与消耗趋势看板">
+                  <div className="adm-card__head">
+                    <div>
+                      <h2 className="adm-card__title">成本、缓存命中率与长周期消耗趋势</h2>
+                      <p className="adm-card__desc">
+                        基于永久日级汇总表，支持近 7 天至多年全历史检索；自动切换日/周/月粒度并提供交互缩放滑块（自动剔除测试探针与解析任务）。
+                      </p>
+                    </div>
                     <SegmentedControl
                       value={costSource}
                       options={COST_SOURCE_OPTIONS}
@@ -756,176 +735,231 @@ export function WebsiteAdminPage() {
                       onChange={setCostSource}
                     />
                   </div>
-                </div>
 
-                {costMetrics ? (
-                  <>
-                    <div className="admin-kpi-grid">
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">区间供应商支出</span>
-                        <span className="admin-kpi-card__value">¥{amount(costMetrics.summary.totalSpendCny)}</span>
-                        <span className="admin-kpi-card__sub">
-                          用户实际扣减 ¥{amount(costMetrics.summary.totalUserChargedCny)}
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">加权缓存命中率</span>
-                        <span className="admin-kpi-card__value">
-                          {(costMetrics.summary.weightedCacheHitRate * 100).toFixed(1)}%
-                        </span>
-                        <span className="admin-kpi-card__sub">
-                          预估缓存节省 ¥{amount(costMetrics.summary.estimatedCacheSavingsCny)}
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">总输入 Token</span>
-                        <span className="admin-kpi-card__value">{costMetrics.summary.inputTokens.toLocaleString()}</span>
-                        <span className="admin-kpi-card__sub">
-                          命中 {costMetrics.summary.cacheHitTokens.toLocaleString()} · 未命中 {costMetrics.summary.cacheMissTokens.toLocaleString()}
-                          {costMetrics.summary.cacheWriteTokens > 0 ? ` · 写入 ${costMetrics.summary.cacheWriteTokens.toLocaleString()}` : ""}
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">总输出 Token</span>
-                        <span className="admin-kpi-card__value">{costMetrics.summary.outputTokens.toLocaleString()}</span>
-                        <span className="admin-kpi-card__sub">
-                          有效完成 {costMetrics.summary.completedRequests} / {costMetrics.summary.requests} 次请求
-                        </span>
-                      </div>
-                    </div>
+                  <AdminTimeRangeBar
+                    value={costRange}
+                    resolvedGranularity={costMetrics?.granularity}
+                    earliestDataDate={costMetrics?.earliestDataDate}
+                    includeToday
+                    ariaLabel="成本趋势时间区间"
+                    onChange={setCostRange}
+                  />
 
-                    <div className="admin-metrics-split">
-                      <div className="admin-metrics-box">
-                        <h3 className="admin-model-fieldset__title">按调用用途（purpose）拆解</h3>
-                        <div className="admin-table-wrap">
-                          <table className="admin-table">
-                            <thead>
-                              <tr>
-                                <th>用途</th>
-                                <th>次数</th>
-                                <th>输入 / 命中</th>
-                                <th>命中率</th>
-                                <th>支出</th>
-                                <th>节省</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {costMetrics.byPurpose.length === 0 ? (
-                                <tr><td colSpan={6}>区间内暂无请求记录。</td></tr>
-                              ) : (
-                                costMetrics.byPurpose.map((item) => (
-                                  <tr key={item.purpose}>
-                                    <td>{formatCallPurpose(item.purpose, item.purpose)}</td>
-                                    <td>{item.requests}</td>
-                                    <td>{item.inputTokens.toLocaleString()} / {item.cacheHitTokens.toLocaleString()}</td>
-                                    <td>{(item.cacheHitRate * 100).toFixed(1)}%</td>
-                                    <td>¥{amount(item.spendCny)}</td>
-                                    <td>¥{amount(item.estimatedSavingsCny)}</td>
-                                  </tr>
-                                ))
-                              )}
-                            </tbody>
-                          </table>
+                  {costMetrics ? (
+                    <>
+                      <div className="adm-kpi-grid">
+                        <div className="adm-kpi-card">
+                          <span className="adm-kpi-card__label">区间供应商支出</span>
+                          <span className="adm-kpi-card__value">¥{formatCny(costMetrics.summary.totalSpendCny, 4)}</span>
+                          <span className="adm-kpi-card__sub">
+                            用户实际扣减 ¥{formatCny(costMetrics.summary.totalUserChargedCny, 4)}
+                          </span>
+                        </div>
+                        <div className="adm-kpi-card">
+                          <span className="adm-kpi-card__label">加权缓存命中率</span>
+                          <span className="adm-kpi-card__value">
+                            {formatPercent(costMetrics.summary.weightedCacheHitRate)}
+                          </span>
+                          <span className="adm-kpi-card__sub">
+                            预估缓存节省 ¥{formatCny(costMetrics.summary.estimatedCacheSavingsCny, 4)}
+                          </span>
+                        </div>
+                        <div className="adm-kpi-card">
+                          <span className="adm-kpi-card__label">总输入 / 输出 Token</span>
+                          <span className="adm-kpi-card__value">
+                            {formatCompactNumber(costMetrics.summary.inputTokens)} / {formatCompactNumber(costMetrics.summary.outputTokens)}
+                          </span>
+                          <span className="adm-kpi-card__sub">
+                            命中 {formatCompactNumber(costMetrics.summary.cacheHitTokens)} · 未命中 {formatCompactNumber(costMetrics.summary.cacheMissTokens)}
+                          </span>
+                        </div>
+                        <div className="adm-kpi-card">
+                          <span className="adm-kpi-card__label">请求完成与延迟（P50 / P95）</span>
+                          <span className="adm-kpi-card__value">
+                            {costMetrics.summary.completedRequests} / {costMetrics.summary.requests}
+                          </span>
+                          <span className="adm-kpi-card__sub">
+                            TTFT {formatMs(costMetrics.latencyStats?.p50TtftMs)} / {formatMs(costMetrics.latencyStats?.p95TtftMs)} · 总耗时 {formatMs(costMetrics.latencyStats?.p50LatencyMs)}
+                          </span>
                         </div>
                       </div>
 
-                      <div className="admin-metrics-box">
-                        <h3 className="admin-model-fieldset__title">按模型拆解</h3>
-                        <div className="admin-table-wrap">
-                          <table className="admin-table">
-                            <thead>
-                              <tr>
-                                <th>模型</th>
-                                <th>次数</th>
-                                <th>输入 / 输出</th>
-                                <th>命中率</th>
-                                <th>支出</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {costMetrics.byModel.length === 0 ? (
-                                <tr><td colSpan={5}>区间内暂无模型消费记录。</td></tr>
-                              ) : (
-                                costMetrics.byModel.map((item) => (
-                                  <tr key={item.model}>
-                                    <td style={{ fontFamily: "var(--font-mono)" }}>{item.model}</td>
-                                    <td>{item.requests}</td>
-                                    <td>{item.inputTokens.toLocaleString()} / {item.outputTokens.toLocaleString()}</td>
-                                    <td>{(item.cacheHitRate * 100).toFixed(1)}%</td>
-                                    <td>¥{amount(item.spendCny)}</td>
-                                  </tr>
-                                ))
-                              )}
-                            </tbody>
-                          </table>
+                      <div className="adm-grid-2">
+                        <div className="adm-chart-box">
+                          <div className="adm-chart-box__head">
+                            <h3 className="adm-chart-box__title">支出金额（¥）与缓存命中率（%）趋势</h3>
+                            <span className="settings-note">共 {costSeries.length} 个统计周期</span>
+                          </div>
+                          <AdminEChart
+                            option={spendAndCacheOption}
+                            height={280}
+                            empty={costSeries.length === 0}
+                            ariaLabel="支出与缓存命中率趋势图"
+                          />
+                        </div>
+
+                        <div className="adm-chart-box">
+                          <div className="adm-chart-box__head">
+                            <h3 className="adm-chart-box__title">调用次数与输入/输出 Token 吞吐量</h3>
+                            <span className="settings-note">支持滚轮缩放查看任意历史月份</span>
+                          </div>
+                          <AdminEChart
+                            option={volumeAndTokensOption}
+                            height={280}
+                            empty={costSeries.length === 0}
+                            ariaLabel="调用次数与 Token 吞吐量趋势图"
+                          />
                         </div>
                       </div>
-                    </div>
 
-                    <div className="admin-metrics-split">
-                      <div className="admin-metrics-box">
-                        <h3 className="admin-model-fieldset__title">每日缓存命中率趋势</h3>
-                        <div className="admin-table-wrap">
-                          <table className="admin-table">
-                            <thead>
-                              <tr>
-                                <th>日期</th>
-                                <th>调用次</th>
-                                <th>输入 Token</th>
-                                <th>命中率</th>
-                                <th>支出</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {costMetrics.daily.filter((d) => d.requests > 0).length === 0 ? (
-                                <tr><td colSpan={5}>区间内暂无活跃消耗日。</td></tr>
-                              ) : (
-                                costMetrics.daily
-                                  .filter((d) => d.requests > 0)
-                                  .slice()
-                                  .reverse()
-                                  .map((day) => (
-                                    <tr key={day.date}>
-                                      <td style={{ fontFamily: "var(--font-mono)" }}>{day.date}</td>
-                                      <td>{day.requests}</td>
-                                      <td>{day.inputTokens.toLocaleString()}</td>
-                                      <td>{(day.cacheHitRate * 100).toFixed(1)}%</td>
-                                      <td>¥{amount(day.spendCny)}</td>
+                      {/* 拆解表：按用途 / 按模型 */}
+                      <div className="adm-grid-2">
+                        <div className="admin-metrics-box">
+                          <h3 className="admin-model-fieldset__title">按调用用途拆解</h3>
+                          <div className="admin-table-wrap">
+                            <table className="admin-table">
+                              <thead>
+                                <tr>
+                                  <th>用途</th>
+                                  <th>次数</th>
+                                  <th>输入 / 命中</th>
+                                  <th>命中率</th>
+                                  <th>支出</th>
+                                  <th>节省</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {costMetrics.byPurpose.length === 0 ? (
+                                  <tr><td colSpan={6}>区间内暂无请求记录。</td></tr>
+                                ) : (
+                                  costMetrics.byPurpose.map((item) => (
+                                    <tr key={item.purpose}>
+                                      <td>{formatCallPurpose(item.purpose, item.purpose)}</td>
+                                      <td className="adm-num">{item.requests}</td>
+                                      <td className="adm-num">{formatCompactNumber(item.inputTokens)} / {formatCompactNumber(item.cacheHitTokens)}</td>
+                                      <td className="adm-num">{formatPercent(item.cacheHitRate)}</td>
+                                      <td className="adm-num">¥{formatCny(item.spendCny, 4)}</td>
+                                      <td className="adm-num">¥{formatCny(item.estimatedSavingsCny, 4)}</td>
                                     </tr>
                                   ))
-                              )}
-                            </tbody>
-                          </table>
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        <div className="admin-metrics-box">
+                          <h3 className="admin-model-fieldset__title">按模型拆解</h3>
+                          <div className="admin-table-wrap">
+                            <table className="admin-table">
+                              <thead>
+                                <tr>
+                                  <th>模型</th>
+                                  <th>次数</th>
+                                  <th>输入 / 输出</th>
+                                  <th>命中率</th>
+                                  <th>支出</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {costMetrics.byModel.length === 0 ? (
+                                  <tr><td colSpan={5}>区间内暂无模型消费记录。</td></tr>
+                                ) : (
+                                  costMetrics.byModel.map((item) => (
+                                    <tr key={item.model}>
+                                      <td className="adm-mono">{item.model}</td>
+                                      <td className="adm-num">{item.requests}</td>
+                                      <td className="adm-num">{formatCompactNumber(item.inputTokens)} / {formatCompactNumber(item.outputTokens)}</td>
+                                      <td className="adm-num">{formatPercent(item.cacheHitRate)}</td>
+                                      <td className="adm-num">¥{formatCny(item.spendCny, 4)}</td>
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
                         </div>
                       </div>
 
+                      {/* 紧凑可控的 Top 消耗账号榜（固定上限 Top 5 / Top 10，点击直达单用户 360° 档案！） */}
                       <div className="admin-metrics-box">
-                        <h3 className="admin-model-fieldset__title">Top 消耗账号榜</h3>
+                        <div className="adm-card__head" style={{ marginBottom: "8px" }}>
+                          <div>
+                            <h3 className="admin-model-fieldset__title" style={{ margin: 0 }}>
+                              Top {topAccountsLimit} 消耗账号榜（点击直达单用户档案）
+                            </h3>
+                          </div>
+                          <div className="settings-row__inline" style={{ gap: "8px" }}>
+                            <div className="adm-seg-group" role="radiogroup" aria-label="Top 消耗账号榜数量">
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={topAccountsLimit === 5}
+                                className={`adm-seg-btn${topAccountsLimit === 5 ? " is-active" : ""}`}
+                                onClick={() => setTopAccountsLimit(5)}
+                              >
+                                Top 5
+                              </button>
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={topAccountsLimit === 10}
+                                className={`adm-seg-btn${topAccountsLimit === 10 ? " is-active" : ""}`}
+                                onClick={() => setTopAccountsLimit(10)}
+                              >
+                                Top 10
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              className="clew-ui-btn clew-ui-btn--ghost"
+                              onClick={() => navigateAdmin({ tab: "accounts" })}
+                            >
+                              查看全部账号 →
+                            </button>
+                          </div>
+                        </div>
                         <div className="admin-table-wrap">
                           <table className="admin-table">
                             <thead>
                               <tr>
-                                <th>账号</th>
+                                <th>#</th>
+                                <th>账号（点击查看 360° 档案）</th>
                                 <th>调用次</th>
-                                <th>输入 / 输出</th>
-                                <th>支出</th>
+                                <th>输入 / 输出 Token</th>
+                                <th>供应商支出</th>
                                 <th>用户扣减</th>
+                                <th>快捷操作</th>
                               </tr>
                             </thead>
                             <tbody>
                               {costMetrics.topAccounts.length === 0 ? (
-                                <tr><td colSpan={5}>区间内暂无账号消费记录。</td></tr>
+                                <tr><td colSpan={7}>区间内暂无账号消费记录。</td></tr>
                               ) : (
-                                costMetrics.topAccounts.map((acc) => (
-                                  <tr key={acc.userId}>
+                                costMetrics.topAccounts.slice(0, topAccountsLimit).map((acc, index) => (
+                                  <tr
+                                    key={acc.userId}
+                                    className="adm-clickable-row"
+                                    onClick={() => navigateAdmin({ tab: "user", userId: acc.userId })}
+                                  >
+                                    <td className="adm-num">{index + 1}</td>
                                     <td>
-                                      <div>{acc.email ?? `访客 ${acc.userId.slice(0, 12)}`}</div>
-                                      <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>{acc.userId}</div>
+                                      <div style={{ fontWeight: 600 }}>{acc.email ?? `访客 ${acc.userId.slice(0, 12)}`}</div>
+                                      <div className="adm-mono">{acc.userId}</div>
                                     </td>
-                                    <td>{acc.requests}</td>
-                                    <td>{acc.inputTokens.toLocaleString()} / {acc.outputTokens.toLocaleString()}</td>
-                                    <td>¥{amount(acc.spendCny)}</td>
-                                    <td>¥{amount(acc.userChargedCny)}</td>
+                                    <td className="adm-num">{acc.requests}</td>
+                                    <td className="adm-num">{formatCompactNumber(acc.inputTokens)} / {formatCompactNumber(acc.outputTokens)}</td>
+                                    <td className="adm-num"><strong>¥{formatCny(acc.spendCny, 4)}</strong></td>
+                                    <td className="adm-num">¥{formatCny(acc.userChargedCny, 4)}</td>
+                                    <td onClick={(e) => e.stopPropagation()}>
+                                      <button
+                                        type="button"
+                                        className="clew-ui-btn clew-ui-btn--secondary"
+                                        onClick={() => navigateAdmin({ tab: "user", userId: acc.userId })}
+                                      >
+                                        用户档案 →
+                                      </button>
+                                    </td>
                                   </tr>
                                 ))
                               )}
@@ -933,909 +967,111 @@ export function WebsiteAdminPage() {
                           </table>
                         </div>
                       </div>
-                    </div>
-                  </>
-                ) : (
-                  <p className="settings-note">正在汇总成本与缓存指标…</p>
-                )}
-              </section>
-
-              {/* 每日消耗趋势 */}
-              <section className="settings-card" aria-label="平台消耗趋势">
-                <div className="settings-card__head">
-                  <div>
-                    <h2 className="settings-card__title">平台免费调用消耗趋势</h2>
-                    <p className="settings-card__desc">按自然日统计正式平台调用的支出与调用次数（测试调用单列，不计入）。</p>
-                  </div>
-                  <SegmentedControl
-                    value={trendRange}
-                    options={TREND_RANGE_OPTIONS}
-                    ariaLabel="趋势时间区间"
-                    onChange={setTrendRange}
-                  />
-                </div>
-
-                <div className="admin-trend-summary">
-                  <span>区间调用：<strong>{trendSummary.requests}</strong> 次</span>
-                  <span>平台支出：<strong>¥{amount(trendSummary.spentCny)}</strong></span>
-                  <span>用户扣减：<strong>¥{amount(trendSummary.userChargedCny)}</strong></span>
-                </div>
-
-                {trendPoints.length > 0 ? (
-                  <>
-                    <div className="admin-trend-chart" role="img" aria-label={`最近 ${trendRange} 天每日消耗柱状图`}>
-                      {trendPoints.map((point) => {
-                        const heightPct = trendSummary.maxSpent > 0
-                          ? Math.max(4, Math.round((point.spentCny / trendSummary.maxSpent) * 100))
-                          : 4;
-                        return (
-                          <div
-                            key={point.date}
-                            className="admin-trend-bar-col"
-                            title={`${point.date}：${point.requests} 次调用，支出 ¥${amount(point.spentCny)}`}
-                          >
-                            <div
-                              className={`admin-trend-bar${point.spentCny <= 0 ? " is-zero" : ""}`}
-                              style={{ height: `${point.spentCny > 0 ? heightPct : 4}%` }}
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                    <div className="admin-trend-axis">
-                      <span>{trendPoints[0]?.date}</span>
-                      <span>{trendPoints[Math.floor(trendPoints.length / 2)]?.date}</span>
-                      <span>{trendPoints[trendPoints.length - 1]?.date}</span>
-                    </div>
-                  </>
-                ) : (
-                  <p className="settings-note">暂无趋势数据。</p>
-                )}
-              </section>
-
-              {/* 系统健康与线上体检 */}
-              <section className="settings-card" aria-label="系统健康与线上体检">
-                <div className="settings-card__head">
-                  <div>
-                    <h2 className="settings-card__title">系统健康与线上体检</h2>
-                    <p className="settings-card__desc">
-                      实时汇总容器内存、活跃 Runtime、数据盘剩余空间、最近在线热备与脱敏异常事件（不含密钥与用户正文）。
-                    </p>
-                  </div>
-                  <div className="settings-row__inline">
-                    <button
-                      type="button"
-                      className="clew-ui-btn clew-ui-btn--secondary"
-                      disabled={!systemHealth}
-                      onClick={() => {
-                        if (!systemHealth) return;
-                        void (async () => {
-                          try {
-                            await navigator.clipboard.writeText(JSON.stringify(systemHealth.checkupBundle, null, 2));
-                            setMessage("已复制脱敏 AI 线上体检包（JSON）到剪贴板。");
-                            setError("");
-                          } catch {
-                            setError("浏览器剪贴板权限受限，请展开下方预览手动复制。");
-                          }
-                        })();
-                      }}
-                    >
-                      一键复制 AI 线上体检包（JSON）
-                    </button>
-                  </div>
-                </div>
-
-                {systemHealth ? (
-                  <>
-                    <div className="admin-kpi-grid">
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">进程与内存（RSS）</span>
-                        <span className="admin-kpi-card__value">{systemHealth.memory.rssMb} MB</span>
-                        <span className="admin-kpi-card__sub">
-                          堆已用 {systemHealth.memory.heapUsedMb} / {systemHealth.memory.heapTotalMb} MB · 运行 {Math.floor(systemHealth.process.uptimeSec / 60)} 分钟
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">活跃用户 Runtime</span>
-                        <span className="admin-kpi-card__value">
-                          {systemHealth.runtimes.active} / {systemHealth.runtimes.max}
-                        </span>
-                        <span className="admin-kpi-card__sub">
-                          版本 {systemHealth.process.releaseSha.slice(0, 12)} · {systemHealth.process.nodeVersion}
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">数据盘空间</span>
-                        <span className="admin-kpi-card__value">
-                          {systemHealth.disk
-                            ? `${(systemHealth.disk.availableBytes / (1024 ** 3)).toFixed(2)} GB 可用`
-                            : "无法读取"}
-                        </span>
-                        <span className="admin-kpi-card__sub">
-                          {systemHealth.disk
-                            ? `总 ${(systemHealth.disk.totalBytes / (1024 ** 3)).toFixed(2)} GB · 已用 ${systemHealth.disk.usedPercent}%`
-                            : "statfs 未返回磁盘指标"}
-                        </span>
-                      </div>
-                      <div className="admin-kpi-card">
-                        <span className="admin-kpi-card__label">最近在线热备</span>
-                        <span className="admin-kpi-card__value">
-                          {systemHealth.backup
-                            ? (!systemHealth.backup.ok
-                              ? (systemHealth.backup.skipped ? "已跳过（告警）" : "失败")
-                              : systemHealth.backup.ageHours !== null
-                                ? `${systemHealth.backup.ageHours} 小时前`
-                                : "时间异常")
-                            : "尚无记录"}
-                        </span>
-                        <span className="admin-kpi-card__sub">
-                          {systemHealth.backup
-                            ? (!systemHealth.backup.ok && systemHealth.backup.error
-                              ? `${systemHealth.backup.mode} · ${systemHealth.backup.error}`
-                              : `${systemHealth.backup.mode} · ${systemHealth.backup.databaseCount} 库 · ${systemHealth.backup.durationMs}ms`)
-                            : "等待宿主机首次写入 backup-status.json"}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="admin-trend-summary">
-                      <span>HTTP 5xx：<strong>{systemHealth.eventStats.byCategory.http_5xx ?? 0}</strong></span>
-                      <span>上游异常：<strong>{systemHealth.eventStats.byCategory.upstream_error ?? 0}</strong></span>
-                      <span>SQLITE_BUSY：<strong>{systemHealth.eventStats.byCategory.sqlite_busy ?? 0}</strong></span>
-                      <span>未捕获异常：<strong>{systemHealth.eventStats.byCategory.uncaught_error ?? 0}</strong></span>
-                      <span>环形缓冲：{systemHealth.eventStats.bufferSize} / {systemHealth.eventStats.maxBufferSize}</span>
-                    </div>
-
-                    {systemHealth.proxyHealth && systemHealth.proxyHealth.untrustedForwardedCount > 0 ? (
-                      <div className="settings-banner settings-banner--error" role="alert">
-                        检测到 {systemHealth.proxyHealth.untrustedForwardedCount} 次含 X-Forwarded-For 的请求未命中 CLEW_TRUSTED_PROXIES 白名单（最近 {formatDateShort(systemHealth.proxyHealth.lastUntrustedForwardedAt)}）。请核对生产环境反代网段配置，避免所有访客共享同一代理 IP 桶。
-                      </div>
-                    ) : null}
-
-                    <details className="admin-advanced-details">
-                      <summary>查看最近脱敏事件与体检包 JSON（共 {systemHealth.recentEvents.length} 条）</summary>
-                      <pre className="admin-code-block">{JSON.stringify(systemHealth.checkupBundle, null, 2)}</pre>
-                    </details>
-                  </>
-                ) : (
-                  <p className="settings-note">正在采集系统运行状态与热备摘要…</p>
-                )}
-              </section>
-
-              {/* 额度与访问策略配置 */}
-              <section className="settings-card" aria-label="额度与预算策略">
-                <div className="settings-card__head">
-                  <div>
-                    <h2 className="settings-card__title">额度、防超额与访问策略</h2>
-                    <p className="settings-card__desc">
-                      管理访客赠送额度、全站免费总预算上限、超额截断策略与匿名访客入口；问答质量抽检与脱敏诊断请前往「问答审计」标签页。
-                    </p>
-                  </div>
-                </div>
-                <form
-                  className="settings-stack"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    let payload: AdminData["config"];
-                    try {
-                      const trialCny = parseDraftNumber(policyDraft.trialCny, "每个新访客一次性额度", { min: 0 });
-                      const totalBudgetCny = parseDraftNumber(policyDraft.totalBudgetCny, "全站累计免费预算", { min: 0 });
-                      const emailBindBonusCny = parseDraftNumber(policyDraft.emailBindBonusCny, "首次绑定邮箱奖励", { min: 0 });
-                      const aa = data.config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
-                      const powBaseDifficulty = parseDraftNumber(policyDraft.powBaseDifficulty, "基础 PoW 难度", { min: 0, max: 20, integer: true });
-                      const powMaxDifficulty = parseDraftNumber(policyDraft.powMaxDifficulty, "最高动态 PoW 难度", { min: 0, max: 20, integer: true });
-                      if (powMaxDifficulty < powBaseDifficulty) {
-                        throw new Error("最高动态 PoW 难度不能低于基础难度。");
-                      }
-                      const maxGrantsPerIp = parseDraftNumber(policyDraft.maxGrantsPerIp, "单 IP 窗口领额上限", { min: 0, max: 10_000, integer: true });
-                      const maxGrantsPerSubnet = parseDraftNumber(policyDraft.maxGrantsPerSubnet, "同 /24 网段窗口领额上限", { min: 0, max: 50_000, integer: true });
-                      const windowHours = parseDraftNumber(policyDraft.windowHours, "IP / 网段统计窗口", { min: 1, max: 720, integer: true });
-                      payload = {
-                        ...data.config,
-                        trialCny,
-                        totalBudgetCny,
-                        emailBindBonusCny,
-                        antiAbuse: {
-                          ...aa,
-                          powBaseDifficulty,
-                          powMaxDifficulty,
-                          maxGrantsPerIp,
-                          maxGrantsPerSubnet,
-                          windowHours,
-                        },
-                      };
-                    } catch (cause) {
-                      setMessage("");
-                      setError(cause instanceof Error ? cause.message : "策略配置参数无效。");
-                      return;
-                    }
-                    void run(() => websiteApi("/v1/admin/billing", "PUT", payload), "策略配置已保存。");
-                  }}
-                >
-                  <div className="admin-form-grid">
-                    <label className="admin-field">
-                      <span className="admin-field__label">每个新访客一次性额度（元）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0"
-                        step="any"
-                        required
-                        value={policyDraft.trialCny}
-                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, trialCny: event.target.value }))}
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">全站累计免费预算（元）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0"
-                        step="any"
-                        required
-                        value={policyDraft.totalBudgetCny}
-                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, totalBudgetCny: event.target.value }))}
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">首次绑定邮箱奖励（元，默认 0）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0"
-                        step="any"
-                        required
-                        value={policyDraft.emailBindBonusCny}
-                        onChange={(event) => setPolicyDraft((prev) => ({ ...prev, emailBindBonusCny: event.target.value }))}
-                      />
-                    </label>
-                  </div>
-
-                  <div className="settings-rows">
-                    <div className="settings-row settings-row--switch">
-                      <div className="settings-row__meta">
-                        <span className="settings-row__label">开放平台免费调用</span>
-                        <p className="settings-row__hint">
-                          关闭后不再放行平台模型调用，用户已保存内容仍可阅读，且可自行配置个人 API Key。
-                        </p>
-                      </div>
-                      <div className="settings-row__control settings-row__control--end">
-                        <Switch
-                          checked={data.config.enabled}
-                          ariaLabel="开放平台免费调用"
-                          disabled={!data.configured}
-                          onChange={(enabled) => setData({ ...data, config: { ...data.config, enabled } })}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="settings-row settings-row--switch">
-                      <div className="settings-row__meta">
-                        <span className="settings-row__label">允许超额完成最后一次任务</span>
-                        <p className="settings-row__hint">
-                          默认关闭（推荐）：启用三层严格防超额（事前拦截 + 物理封顶 + 流式兜底），余额不足立即停止，零超额损耗。
-                          开启后：当余额 &gt; 0 时允许完整完成最后一次对话或当前翻译批次，超额差额计入平台差额；后台静默辅助任务始终不允许超额。
-                        </p>
-                      </div>
-                      <div className="settings-row__control settings-row__control--end">
-                        <Switch
-                          checked={Boolean(data.config.allowOverrunLastTask)}
-                          ariaLabel="允许超额完成最后一次任务"
-                          onChange={(allowOverrunLastTask) =>
-                            setData({ ...data, config: { ...data.config, allowOverrunLastTask } })
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    <div className="settings-row settings-row--switch">
-                      <div className="settings-row__meta">
-                        <span className="settings-row__label">开放访客匿名体验</span>
-                        <p className="settings-row__hint">
-                          关闭后新访客无法创建匿名会话，需要邮箱登录后使用；已登录账号不受影响。
-                        </p>
-                      </div>
-                      <div className="settings-row__control settings-row__control--end">
-                        <Switch
-                          checked={data.config.guestAccessEnabled !== false}
-                          ariaLabel="开放访客匿名体验"
-                          onChange={(guestAccessEnabled) =>
-                            setData({ ...data, config: { ...data.config, guestAccessEnabled } })
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    {(() => {
-                      const aa = data.config.antiAbuse ?? DEFAULT_ADMIN_ANTI_ABUSE;
-                      const updateAntiAbuse = (patch: Partial<AntiAbuseConfig>) =>
-                        setData({
-                          ...data,
-                          config: {
-                            ...data.config,
-                            antiAbuse: { ...aa, ...patch },
-                          },
-                        });
-                      return (
-                        <>
-                          <div className="settings-row settings-row--switch">
-                            <div className="settings-row__meta">
-                              <span className="settings-row__label">启用四层防白嫖领额校验</span>
-                              <p className="settings-row__hint">
-                                结合设备标识、浏览器指纹、自托管动态 SHA-256 PoW 与 IP/网段滑动限额判定是否发放免费体验额度；未通过时仍允许创建 ¥0 访客账号，不阻断校园/企业共享 NAT 访问。
-                              </p>
-                            </div>
-                            <div className="settings-row__control settings-row__control--end">
-                              <Switch
-                                checked={aa.enabled}
-                                ariaLabel="启用四层防白嫖领额校验"
-                                onChange={(enabled) => updateAntiAbuse({ enabled })}
-                              />
-                            </div>
-                          </div>
-
-                          {aa.enabled ? (
-                            <>
-                              <div className="settings-row settings-row--switch">
-                                <div className="settings-row__meta">
-                                  <span className="settings-row__label">要求 WebCrypto SHA-256 PoW 挑战</span>
-                                  <p className="settings-row__hint">
-                                    纯本地算力挑战（零外网依赖），根据同 IP/网段近期领额频次动态抬升难度。
-                                  </p>
-                                </div>
-                                <div className="settings-row__control settings-row__control--end">
-                                  <Switch
-                                    checked={aa.requirePow}
-                                    ariaLabel="要求 WebCrypto SHA-256 PoW 挑战"
-                                    onChange={(requirePow) => updateAntiAbuse({ requirePow })}
-                                  />
-                                </div>
-                              </div>
-
-                              <div className="settings-row settings-row--switch">
-                                <div className="settings-row__meta">
-                                  <span className="settings-row__label">设备标识（L1）与浏览器指纹（L2）去重</span>
-                                  <p className="settings-row__hint">
-                                    同设备或同浏览器指纹仅首次发放体验额度，服务端仅保存不可逆 HMAC-SHA256 摘要。
-                                  </p>
-                                </div>
-                                <div className="settings-row__control settings-row__control--end">
-                                  <div className="settings-row__inline">
-                                    <label className="settings-note" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                                      <span>设备 L1</span>
-                                      <Switch
-                                        checked={aa.dedupeDeviceNonce}
-                                        ariaLabel="设备标识去重"
-                                        onChange={(dedupeDeviceNonce) => updateAntiAbuse({ dedupeDeviceNonce })}
-                                      />
-                                    </label>
-                                    <label className="settings-note" style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                                      <span>指纹 L2</span>
-                                      <Switch
-                                        checked={aa.dedupeFingerprint}
-                                        ariaLabel="浏览器指纹去重"
-                                        onChange={(dedupeFingerprint) => updateAntiAbuse({ dedupeFingerprint })}
-                                      />
-                                    </label>
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div className="admin-form-grid">
-                                <label className="admin-field">
-                                  <span className="admin-field__label">基础 PoW 难度（0–20 bit）</span>
-                                  <input
-                                    className="settings-input"
-                                    type="number"
-                                    min="0"
-                                    max="20"
-                                    step="1"
-                                    required
-                                    value={policyDraft.powBaseDifficulty}
-                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, powBaseDifficulty: event.target.value }))}
-                                  />
-                                </label>
-                                <label className="admin-field">
-                                  <span className="admin-field__label">最高动态 PoW 难度（0–20 bit）</span>
-                                  <input
-                                    className="settings-input"
-                                    type="number"
-                                    min="0"
-                                    max="20"
-                                    step="1"
-                                    required
-                                    value={policyDraft.powMaxDifficulty}
-                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, powMaxDifficulty: event.target.value }))}
-                                  />
-                                </label>
-                                <label className="admin-field">
-                                  <span className="admin-field__label">单 IP 窗口领额上限（0 不限）</span>
-                                  <input
-                                    className="settings-input"
-                                    type="number"
-                                    min="0"
-                                    max="10000"
-                                    step="1"
-                                    required
-                                    value={policyDraft.maxGrantsPerIp}
-                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, maxGrantsPerIp: event.target.value }))}
-                                  />
-                                </label>
-                                <label className="admin-field">
-                                  <span className="admin-field__label">同 /24 网段窗口领额上限（0 不限）</span>
-                                  <input
-                                    className="settings-input"
-                                    type="number"
-                                    min="0"
-                                    max="50000"
-                                    step="1"
-                                    required
-                                    value={policyDraft.maxGrantsPerSubnet}
-                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, maxGrantsPerSubnet: event.target.value }))}
-                                  />
-                                </label>
-                                <label className="admin-field">
-                                  <span className="admin-field__label">IP / 网段统计窗口（小时）</span>
-                                  <input
-                                    className="settings-input"
-                                    type="number"
-                                    min="1"
-                                    max="720"
-                                    step="1"
-                                    required
-                                    value={policyDraft.windowHours}
-                                    onChange={(event) => setPolicyDraft((prev) => ({ ...prev, windowHours: event.target.value }))}
-                                  />
-                                </label>
-                              </div>
-                            </>
-                          ) : null}
-                        </>
-                      );
-                    })()}
-                  </div>
-
-                  <div className="settings-foot">
-                    <div className="settings-foot__actions">
-                      <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={busy}>
-                        保存策略配置
+                    </>
+                  ) : costError ? (
+                    <div className="settings-banner settings-banner--error" role="alert" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+                      <span>{costError}</span>
+                      <button type="button" className="clew-ui-btn clew-ui-btn--secondary" onClick={() => void refreshCostMetrics()}>
+                        重试
                       </button>
                     </div>
-                  </div>
-                </form>
-              </section>
-
-              {/* 专属邀请链接（免注册/面试官直通通道） */}
-              <section className="settings-card" aria-label="专属邀请链接">
-                <div className="settings-card__head">
-                  <div>
-                    <h2 className="settings-card__title">专属邀请链接（免注册体验通道）</h2>
-                    <p className="settings-card__desc">
-                      适用于简历投递或内测分享：访问者打开专属链接即免注册邮箱、免 PoW、不受单 IP 次数限制直接获得足额体验额度，按单人额度 × 人数上限严格兜底，随时可一键停用。
-                    </p>
-                  </div>
-                </div>
-                <form
-                  className="settings-stack"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void (async () => {
-                      const label = inviteLabel.trim();
-                      if (!label) {
-                        setInviteFeedback({ tone: "error", text: "请填写邀请链接备注（如「2026 简历投递」）。" });
-                        return;
-                      }
-                      let grantCny: number;
-                      let maxUses: number;
-                      let expiresAt: string | null = null;
-                      try {
-                        grantCny = parseDraftNumber(inviteGrantCny, "单人赠送额度", { min: 0.000001, max: 10_000 });
-                        maxUses = parseDraftNumber(inviteMaxUses, "总使用人数上限", { min: 1, max: 10_000, integer: true });
-                        const expireDaysRaw = inviteExpireDays.trim();
-                        if (expireDaysRaw) {
-                          const days = parseDraftNumber(expireDaysRaw, "有效天数", { min: 1, max: 3650, integer: true });
-                          expiresAt = new Date(Date.now() + days * 86_400_000).toISOString();
-                        }
-                      } catch (cause) {
-                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "请检查邀请链接参数。" });
-                        return;
-                      }
-                      setInviteBusy(true);
-                      setInviteFeedback(null);
-                      try {
-                        const created = await websiteApi<WebsiteInviteCreateResult>("/v1/admin/invites", "POST", {
-                          label,
-                          grantCny,
-                          maxUses,
-                          expiresAt,
-                        });
-                        setCreatedInvite(created);
-                        setInviteLabel("");
-                        await refreshInvites();
-                        setInviteFeedback({ tone: "ok", text: "已生成专属邀请链接，请及时复制保存（完整口令仅展示本次）。" });
-                      } catch (cause) {
-                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "生成邀请链接失败。" });
-                      } finally {
-                        setInviteBusy(false);
-                      }
-                    })();
-                  }}
-                >
-                  <div className="admin-form-grid">
-                    <label className="admin-field">
-                      <span className="admin-field__label">用途备注</span>
-                      <input
-                        className="settings-input"
-                        type="text"
-                        maxLength={80}
-                        placeholder="如：2026 简历投递 / 内测分享"
-                        value={inviteLabel}
-                        onChange={(event) => setInviteLabel(event.target.value)}
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">单人赠送额度（元）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="0.01"
-                        step="any"
-                        required
-                        value={inviteGrantCny}
-                        onChange={(event) => setInviteGrantCny(event.target.value)}
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">总使用人数上限</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="1"
-                        max="10000"
-                        step="1"
-                        required
-                        value={inviteMaxUses}
-                        onChange={(event) => setInviteMaxUses(event.target.value)}
-                      />
-                    </label>
-                    <label className="admin-field">
-                      <span className="admin-field__label">有效天数（留空不过期）</span>
-                      <input
-                        className="settings-input"
-                        type="number"
-                        min="1"
-                        max="3650"
-                        step="1"
-                        placeholder="30"
-                        value={inviteExpireDays}
-                        onChange={(event) => setInviteExpireDays(event.target.value)}
-                      />
-                    </label>
-                  </div>
-                  <div className="settings-foot">
-                    <div className="settings-foot__actions">
-                      <button type="submit" className="clew-ui-btn clew-ui-btn--primary" disabled={inviteBusy}>
-                        {inviteBusy ? "生成中…" : "生成专属邀请链接"}
-                      </button>
-                    </div>
-                  </div>
-                </form>
-
-                {inviteFeedback ? (
-                  <p
-                    className={`settings-banner ${inviteFeedback.tone === "error" ? "settings-banner--error" : "settings-banner--ok"}`}
-                    role={inviteFeedback.tone === "error" ? "alert" : "status"}
-                  >
-                    {inviteFeedback.text}
-                  </p>
-                ) : null}
-
-                {createdInvite ? (
-                  <div className="settings-banner settings-banner--ok" role="status">
-                    <div style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
-                      <strong>新生成的专属邀请链接（完整口令仅展示本次）：</strong>
-                      <div className="settings-row__inline" style={{ flexWrap: "wrap", gap: "8px" }}>
-                        <code style={{ wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>{createdInvite.shareUrl}</code>
-                        <button
-                          type="button"
-                          className="clew-ui-btn clew-ui-btn--secondary"
-                          onClick={() => {
-                            if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-                              setInviteFeedback({ tone: "error", text: "当前环境不支持自动复制，请手动选中上方链接复制。" });
-                              return;
-                            }
-                            try {
-                              void navigator.clipboard.writeText(createdInvite.shareUrl).then(
-                                () => setInviteFeedback({ tone: "ok", text: "已复制专属邀请链接到剪贴板。" }),
-                                () => setInviteFeedback({ tone: "error", text: "无法自动复制，请手动选中上方链接复制。" }),
-                              );
-                            } catch {
-                              setInviteFeedback({ tone: "error", text: "无法自动复制，请手动选中上方链接复制。" });
-                            }
-                          }}
-                        >
-                          复制链接
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-
-                <div className="admin-table-wrap">
-                  <table className="admin-table">
-                    <thead>
-                      <tr>
-                        <th>备注</th>
-                        <th>口令前缀</th>
-                        <th>单人额度</th>
-                        <th>已领 / 上限</th>
-                        <th>有效期</th>
-                        <th>状态</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {invites.length === 0 ? (
-                        <tr><td colSpan={7}>尚未创建专属邀请链接。</td></tr>
-                      ) : (
-                        invites.map((item) => {
-                          const expired = Boolean(item.expiresAt && Date.parse(item.expiresAt) <= Date.now());
-                          const exhausted = item.usedCount >= item.maxUses;
-                          const statusLabel = !item.enabled
-                            ? "已停用"
-                            : expired
-                              ? "已过期"
-                              : exhausted
-                                ? "已领完"
-                                : "生效中";
-                          const statusTone = item.active ? "success" : !item.enabled ? "danger" : "neutral";
-                          return (
-                            <tr key={item.id}>
-                              <td>{item.label}</td>
-                              <td style={{ fontFamily: "var(--font-mono)" }}>{item.codePrefix}…</td>
-                              <td>¥{amount(item.grantCny)}</td>
-                              <td>{item.usedCount} / {item.maxUses}</td>
-                              <td>{item.expiresAt ? formatDateShort(item.expiresAt) : "永不过期"}</td>
-                              <td><StatusBadge tone={statusTone}>{statusLabel}</StatusBadge></td>
-                              <td>
-                                <button
-                                  type="button"
-                                  className="clew-ui-btn clew-ui-btn--secondary"
-                                  disabled={inviteBusy}
-                                  onClick={() => {
-                                    void (async () => {
-                                      setInviteBusy(true);
-                                      setInviteFeedback(null);
-                                      try {
-                                        await websiteApi(`/v1/admin/invites/${encodeURIComponent(item.id)}`, "PATCH", {
-                                          enabled: !item.enabled,
-                                        });
-                                        if (item.enabled && createdInvite?.invite.id === item.id) {
-                                          setCreatedInvite(null);
-                                        }
-                                        await refreshInvites();
-                                        setInviteFeedback({
-                                          tone: "ok",
-                                          text: item.enabled ? `已停用邀请链接「${item.label}」。` : `已重新启用邀请链接「${item.label}」。`,
-                                        });
-                                      } catch (cause) {
-                                        setInviteFeedback({ tone: "error", text: cause instanceof Error ? cause.message : "更新邀请链接状态失败。" });
-                                      } finally {
-                                        setInviteBusy(false);
-                                      }
-                                    })();
-                                  }}
-                                >
-                                  {item.enabled ? "停用" : "重新启用"}
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            </>
-          ) : (
-            <div className="settings-card" role="status">
-              <p className="settings-note">正在读取网站管理数据…</p>
-            </div>
-          )
-        ) : null}
-
-        {activeTab === "analytics" ? (
-          <WebsiteAnalyticsAdmin />
-        ) : null}
-
-        {activeTab === "conversations" ? (
-          <WebsiteConversationsAdmin />
-        ) : null}
-
-        {activeTab === "models" ? (
-          <WebsiteModelAdmin onChanged={refresh} />
-        ) : null}
-
-        {activeTab === "usage" ? (
-          <WebsiteUsageAdmin
-            unknownCalls={data?.unknown ?? []}
-            initialViewMode={usageInitialMode}
-            onReconciled={refresh}
-          />
-        ) : null}
-
-        {activeTab === "accounts" ? (
-          <section className="settings-card" aria-label="账号管理">
-            <div className="settings-card__head">
-              <div>
-                <h2 className="settings-card__title">网站账号管理</h2>
-                <p className="settings-card__desc">
-                  查看注册用户与访客的免费额度消耗情况，停用或恢复访问权限（不可停用当前管理员自身）。
-                </p>
-              </div>
-            </div>
-
-            <div className="admin-filter-bar">
-              <SegmentedControl
-                value={accountFilter}
-                options={ACCOUNT_FILTER_OPTIONS}
-                ariaLabel="账号状态筛选"
-                onChange={setAccountFilter}
-              />
-              <SegmentedControl
-                value={accountActivity}
-                options={ACCOUNT_ACTIVITY_OPTIONS}
-                ariaLabel="账号活跃度筛选"
-                onChange={setAccountActivity}
-              />
-              <SegmentedControl
-                value={accountTypeFilter}
-                options={ACCOUNT_TYPE_OPTIONS}
-                ariaLabel="账号类型筛选"
-                onChange={setAccountTypeFilter}
-              />
-              <div className="settings-search-box" style={{ minWidth: "240px", flex: "0 1 320px" }}>
-                <Icon name="search" size={14} className="settings-search-box__icon" />
-                <input
-                  type="search"
-                  className="settings-input settings-search-box__input"
-                  aria-label="搜索账号邮箱或 ID"
-                  placeholder="搜索邮箱或访客 ID…"
-                  value={accountQuery}
-                  onChange={(event) => setAccountQuery(event.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="admin-table-wrap">
-              <table className="admin-table">
-                <thead>
-                  <tr>
-                    <th>账号</th>
-                    <th>类型</th>
-                    <th>角色 / 个人 Key</th>
-                    <th>创建 / 最近活跃</th>
-                    <th>调用次</th>
-                    <th>状态</th>
-                    <th>免费额度（已用 / 赠送 / 剩余）</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredUsers.length === 0 ? (
-                    <tr>
-                      <td colSpan={8}>暂无符合条件的账号记录。</td>
-                    </tr>
                   ) : (
-                    filteredUsers.map((user) => (
-                      <tr key={user.userId}>
-                        <td>
-                          <div>{user.email ?? `访客 ${user.userId.slice(0, 12)}`}</div>
-                          <div className="settings-note" style={{ fontFamily: "var(--font-mono)" }}>{user.userId}</div>
-                        </td>
-                        <td>
-                          <StatusBadge tone={user.accountType === "email" ? "accent" : "neutral"}>
-                            {user.accountType === "email" ? "邮箱" : "访客"}
-                          </StatusBadge>
-                          {(() => {
-                            const grantMeta = getTrialGrantDecisionMeta(user.trialGrantDecision);
-                            return grantMeta ? (
-                              <div className="settings-note" style={{ marginTop: "4px" }}>
-                                <StatusBadge tone={grantMeta.tone}>{grantMeta.label}</StatusBadge>
-                              </div>
-                            ) : null;
-                          })()}
-                          {user.deviceTag || user.fingerprintTag ? (
-                            <div
-                              className="settings-note"
-                              style={{ marginTop: "4px", fontFamily: "var(--font-mono)" }}
-                              title="不可逆 HMAC 前 6 位。设备码相同 = 同一浏览器存储；指纹相同 = 同一设备/浏览器（无痕窗口会换设备码但指纹不变）。"
-                            >
-                              设备 {user.deviceTag ?? "—"} · 指纹 {user.fingerprintTag ?? "—"}
-                            </div>
-                          ) : null}
-                        </td>
-                        <td>
-                          <div>{user.role === "admin" ? "管理员" : "普通用户"}</div>
-                          <div className="settings-note">
-                            {user.hasPersonalProvider ? "已配个人 Key" : "未配个人 Key"}
-                          </div>
-                        </td>
-                        <td>
-                          <div>创建 {formatDateShort(user.createdAt)}</div>
-                          <div className="settings-note">
-                            活跃 {user.lastActiveAt ? formatDateShort(user.lastActiveAt) : "暂无调用"}
-                          </div>
-                        </td>
-                        <td>{user.requestCount ?? 0}</td>
-                        <td>
-                          <StatusBadge tone={user.status === "active" ? "success" : "danger"} dot>
-                            {user.status === "active" ? "正常" : "已停用"}
-                          </StatusBadge>
-                        </td>
-                        <td>
-                          {user.wallet ? (
-                            <>
-                              <div>
-                                已用 ¥{amount(user.wallet.spentCny)} / 赠送 ¥{amount(user.wallet.grantedCny)}
-                              </div>
-                              <div className="settings-note">
-                                剩余 ¥{amount(user.wallet.availableCny)}
-                                {user.wallet.reservedCny > 0 ? ` · 预留 ¥${amount(user.wallet.reservedCny)}` : ""}
-                              </div>
-                            </>
-                          ) : (
-                            "—"
-                          )}
-                        </td>
-                        <td>
-                          <div className="settings-row__inline">
-                            <button
-                              type="button"
-                              className="clew-ui-btn clew-ui-btn--secondary"
-                              disabled={busy}
-                              onClick={() => openQuotaModal(user)}
-                            >
-                              调额
-                            </button>
-                            <button
-                              type="button"
-                              className={`clew-ui-btn ${user.status === "active" ? "clew-ui-btn--danger-outline" : "clew-ui-btn--secondary"}`}
-                              disabled={busy || user.userId === account.user.id}
-                              onClick={() => setToggleUserTarget(user)}
-                            >
-                              {user.status === "active" ? "停用" : "恢复"}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                    <p className="settings-note">正在汇总多年成本与缓存指标…</p>
                   )}
-                </tbody>
-              </table>
-            </div>
-            <div className="settings-row__inline" style={{ justifyContent: "space-between", marginTop: "12px" }}>
-              <span className="settings-note">
-                {accountsTotal !== undefined
-                  ? `共 ${accountsTotal} 个账号 · 已加载 ${users.length} 条`
-                  : `已加载 ${filteredUsers.length} 条`}
-              </span>
-              {accountsHasMore && accountsNextCursor ? (
-                <button
-                  type="button"
-                  className="clew-ui-btn clew-ui-btn--secondary"
-                  disabled={busy || accountsLoadingMore}
-                  onClick={() => void loadAccounts({ append: true, cursor: accountsNextCursor })}
-                >
-                  {accountsLoadingMore ? "加载中…" : "加载更多"}
-                </button>
-              ) : null}
-            </div>
-          </section>
-        ) : null}
-      </main>
+                </section>
+              </>
+            ) : (
+              <section className="adm-card" role="status">
+                <p className="settings-note">正在读取网站管理概览数据…</p>
+              </section>
+            )
+          ) : null}
 
+          {/* 2. 运营分析 */}
+          {activeTab === "analytics" ? <WebsiteAnalyticsAdmin refreshSignal={refreshSignal} /> : null}
+
+          {/* 3. 问答审计 */}
+          {activeTab === "conversations" ? (
+            <WebsiteConversationsAdmin
+              initialUserId={urlUserId}
+              initialSessionId={urlSessionId}
+              initialNodeId={urlNodeId}
+              initialTaskId={urlTaskId}
+              initialQuery={urlQuery}
+              refreshSignal={refreshSignal}
+              onNavigate={navigateAdmin}
+            />
+          ) : null}
+
+          {/* 4. 费用与对账 */}
+          {activeTab === "usage" ? (
+            <WebsiteUsageAdmin
+              unknownCalls={data?.unknown ?? []}
+              initialViewMode={urlCategory ?? "all"}
+              initialUserId={urlUserId}
+              initialTaskId={urlTaskId}
+              initialRequestId={urlRequestId}
+              initialQuery={urlQuery}
+              availableModels={costMetrics?.modelsList ?? []}
+              refreshSignal={refreshSignal}
+              onNavigate={navigateAdmin}
+              onReconciled={refreshAll}
+            />
+          ) : null}
+
+          {/* 5. 账号管理 */}
+          {activeTab === "accounts" ? (
+            <AdminAccountsSection
+              currentAdminUserId={account.user.id}
+              initialQuery={urlQuery}
+              busy={busy}
+              refreshSignal={refreshSignal}
+              onNavigate={navigateAdmin}
+              onOpenQuota={openQuotaModal}
+              onToggleStatus={setToggleUserTarget}
+            />
+          ) : null}
+
+          {/* 6. 单用户 360° 档案 */}
+          {activeTab === "user" ? (
+            <AdminUserProfilePage
+              userId={urlUserId || undefined}
+              currentAdminUserId={account.user.id}
+              topAccounts={costMetrics?.topAccounts}
+              busy={busy}
+              refreshSignal={refreshSignal}
+              onNavigate={navigateAdmin}
+              onOpenQuota={openQuotaModal}
+              onToggleStatus={setToggleUserTarget}
+              onReconciled={refreshAll}
+            />
+          ) : null}
+
+          {/* 7. 策略与邀请（独立页，零滚动直达） */}
+          {activeTab === "policy" ? (
+            <AdminPolicyPage
+              data={data ?? null}
+              invites={invites}
+              busy={busy}
+              onSavePolicy={(payload) =>
+                runAction(() => websiteApi("/v1/admin/billing", "PUT", payload), "策略配置已保存。")
+              }
+              onRefreshInvites={refreshInvites}
+              onNavigate={navigateAdmin}
+            />
+          ) : null}
+
+          {/* 8. 平台模型与定价 */}
+          {activeTab === "models" ? <WebsiteModelAdmin onChanged={refreshAll} refreshSignal={refreshSignal} /> : null}
+
+          {/* 9. 系统健康 */}
+          {activeTab === "health" ? (
+            <AdminHealthPage systemHealth={systemHealth ?? null} error={healthError} onRefresh={refreshHealth} />
+          ) : null}
+        </main>
+      </div>
+
+      {/* 全局：停用/恢复账号二次确认弹窗 */}
       <ConfirmDialog
         open={Boolean(toggleUserTarget)}
         title={toggleUserTarget?.status === "active" ? "停用该网站账号？" : "恢复该网站账号？"}
@@ -1853,7 +1089,7 @@ export function WebsiteAdminPage() {
           const target = toggleUserTarget;
           setToggleUserTarget(null);
           if (!target) return;
-          void run(
+          void runAction(
             () =>
               websiteApi("/v1/admin/accounts", "PUT", {
                 userId: target.userId,
@@ -1864,6 +1100,7 @@ export function WebsiteAdminPage() {
         }}
       />
 
+      {/* 全局：单账号手动调额弹窗 */}
       {quotaTarget ? (
         <div
           className="settings-modal-scrim"
@@ -1884,7 +1121,7 @@ export function WebsiteAdminPage() {
                 <p className="settings-card__desc">
                   目标账号：{quotaTarget.email ?? `访客 ${quotaTarget.userId}`}
                   {quotaTarget.wallet
-                    ? ` · 当前赠送 ¥${amount(quotaTarget.wallet.grantedCny)} / 已用 ¥${amount(quotaTarget.wallet.spentCny)} / 剩余 ¥${amount(quotaTarget.wallet.availableCny)}`
+                    ? ` · 当前赠送 ¥${formatCny(quotaTarget.wallet.grantedCny, 4)} / 已用 ¥${formatCny(quotaTarget.wallet.spentCny, 4)} / 剩余 ¥${formatCny(quotaTarget.wallet.availableCny, 4)}`
                     : ""}
                 </p>
               </div>
@@ -1918,7 +1155,7 @@ export function WebsiteAdminPage() {
                   try {
                     const res = await websiteApi<{
                       adjustment: WalletAdjustmentRow;
-                      wallet: AdminUserRow["wallet"];
+                      wallet: AdminAccountRow["wallet"];
                     }>("/v1/admin/accounts/quota", "POST", {
                       userId: quotaTarget.userId,
                       deltaCny: parsedDelta,
@@ -1928,10 +1165,14 @@ export function WebsiteAdminPage() {
                     setQuotaTarget((prev) => (prev ? { ...prev, wallet: res.wallet } : null));
                     setQuotaDelta("");
                     setQuotaReason("");
-                    setQuotaEventId(`admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`);
+                    setQuotaEventId(
+                      `admin-quota-${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now()}`,
+                    );
                     const sign = res.adjustment.deltaCny > 0 ? "+" : "-";
-                    setQuotaSuccess(`调额成功（${sign}¥${amount(Math.abs(res.adjustment.deltaCny))}），最新赠送总额 ¥${amount(res.adjustment.afterGrantedCny)}，已记入审计流水。`);
-                    await Promise.all([refresh(), loadQuotaHistory(quotaTarget.userId)]);
+                    setQuotaSuccess(
+                      `调额成功（${sign}¥${formatCny(Math.abs(res.adjustment.deltaCny), 4)}），最新赠送总额 ¥${formatCny(res.adjustment.afterGrantedCny, 4)}，已记入审计流水。`,
+                    );
+                    await Promise.all([refreshAll(), loadQuotaHistory(quotaTarget.userId)]);
                     setMessage("账号额度已调整并记入审计流水。");
                   } catch (cause) {
                     setQuotaError(cause instanceof Error ? cause.message : "调额失败。");
@@ -2007,8 +1248,14 @@ export function WebsiteAdminPage() {
                         quotaHistory.map((item) => (
                           <tr key={item.id}>
                             <td>{formatDateShort(item.createdAt)}</td>
-                            <td>{item.deltaCny > 0 ? `+¥${amount(item.deltaCny)}` : `-¥${amount(Math.abs(item.deltaCny))}`}</td>
-                            <td>¥{amount(item.beforeGrantedCny)} → ¥{amount(item.afterGrantedCny)}</td>
+                            <td>
+                              {item.deltaCny > 0
+                                ? `+¥${formatCny(item.deltaCny, 4)}`
+                                : `-¥${formatCny(Math.abs(item.deltaCny), 4)}`}
+                            </td>
+                            <td>
+                              ¥{formatCny(item.beforeGrantedCny, 4)} → ¥{formatCny(item.afterGrantedCny, 4)}
+                            </td>
                             <td>{item.reason}</td>
                           </tr>
                         ))

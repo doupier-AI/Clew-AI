@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ModelProvider } from "@clew/model-gateway";
+import { isPublicIpAddress, type ModelProvider } from "@clew/model-gateway";
 import { createWebsiteServer } from "../apps/api/dist/website/server.js";
-import type { WebsiteConfig } from "../apps/api/dist/website/config.js";
+import { resolveClientIp, type WebsiteConfig } from "../apps/api/dist/website/config.js";
 import { WebsiteSecrets } from "../apps/api/dist/website/crypto.js";
 import { migrateWebsite, WEBSITE_SCHEMA_VERSION } from "../apps/api/dist/website/schema.js";
 import { WebsiteAccounts } from "../apps/api/dist/website/accounts.js";
@@ -496,9 +496,9 @@ test("Battlefield 2: P0-1 uncheckpointed WAL / corrupt user DB cannot crash boot
   }
 });
 
-test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-only storage, concurrent last-slot race, revoke/expiry, rate limit, existing-user redeem) + untrusted proxy health warning + platform save/test security + linear-time PEM redaction", async (t) => {
+test("Battlefield 3: Plan A invite links (new-guest-only, L1+L2 fingerprint dedup, closed guest gate, HMAC-only storage, concurrent last-slot race, revoke/expiry, unified rate limit) + untrusted proxy health warning + platform save/test security + linear-time PEM redaction", async (t) => {
   const h = await redTeamHarness({
-    inviteRateLimit: { maxRequests: 15, windowMs: 60_000 },
+    inviteRateLimit: { maxRequests: 40, windowMs: 60_000 },
     physicalProvider: (profile) => ({
       name: profile.providerId,
       defaultModel: profile.model,
@@ -579,6 +579,7 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   const int1Res = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
     inviteCode: created.code,
     deviceNonce: "interviewer-laptop-001",
+    fingerprint: "fp-interviewer-chrome-001",
   });
   assert.equal(int1Res.status, 200, await int1Res.clone().text());
   const int1Body = await int1Res.json() as { trialGrant?: { decision: string; grantedCny: number }; invite?: { status: string; grantedCny: number } };
@@ -586,6 +587,13 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   assert.equal(int1Body.trialGrant?.grantedCny, 3);
   assert.equal(int1Body.invite?.status, "redeemed");
   const int1Cookie = int1Res.headers.getSetCookie().map((v) => v.split(";")[0]).join("; ");
+
+  // Verify fingerprint_hmac is persisted in website_invite_claims (zero plaintext fingerprint).
+  const claimRow1 = h.database.prepare(
+    "SELECT device_nonce_hmac, fingerprint_hmac FROM website_invite_claims WHERE invite_id = ? LIMIT 1",
+  ).get(created.invite.id) as { device_nonce_hmac: string | null; fingerprint_hmac: string | null };
+  assert.ok(claimRow1.device_nonce_hmac && claimRow1.device_nonce_hmac !== "interviewer-laptop-001");
+  assert.ok(claimRow1.fingerprint_hmac && claimRow1.fingerprint_hmac !== "fp-interviewer-chrome-001");
 
   // Non-admin cannot access /v1/admin/invites.
   assert.equal((await h.request("/v1/admin/invites", int1Cookie)).status, 403);
@@ -602,6 +610,20 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   const replayErr = await replayRes.json() as { error?: { code?: string; message?: string } };
   assert.equal(replayErr.error?.code, "guest_access_disabled");
   assert.match(replayErr.error?.message ?? "", /已领取过/);
+  assert.equal((h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get() as { n: number }).n, usersBeforeReplay);
+
+  // 4b) L2 fingerprint dedup: interviewer opens incognito (brand new deviceNonce!) with the SAME fingerprint while guestAccessEnabled=false ->
+  // MUST ALSO be rejected with 403, ZERO Set-Cookie, ZERO new user rows, used_count stays 1!
+  const fpReplayRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    inviteCode: created.code,
+    deviceNonce: "interviewer-incognito-brand-new-nonce",
+    fingerprint: "fp-interviewer-chrome-001",
+  });
+  assert.equal(fpReplayRes.status, 403, "L2 fingerprint replay must be blocked when guestAccessEnabled=false");
+  assert.equal(fpReplayRes.headers.getSetCookie().length, 0, "rejected L2 fingerprint replay must never issue Set-Cookie");
+  const fpReplayErr = await fpReplayRes.json() as { error?: { code?: string; message?: string } };
+  assert.equal(fpReplayErr.error?.code, "guest_access_disabled");
+  assert.match(fpReplayErr.error?.message ?? "", /浏览器环境已领取过/);
   assert.equal((h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get() as { n: number }).n, usersBeforeReplay);
 
   // 5) Concurrent race on the LAST remaining slot (maxUses=2, currently used=1) under Plan A defaults (requirePow=false, maxGrantsPerIp=0, guestAccessEnabled=false):
@@ -653,26 +675,29 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   assert.equal(invRow?.usedCount, 2);
   assert.equal(invRow?.active, false);
 
-  // 6) Existing logged-in user redeems a SECOND invite via POST /v1/invites/redeem, then test revoke, expiry, billing_disabled under closed guest, and rate limiting.
+  // 6) Retired POST /v1/invites/redeem returns 404, already-logged-in user never stacks quota or burns used_count,
+  // then test revoke, expiry, billing_disabled, L2 fingerprint replay under open guest, and unified invite rate limiting.
   const create2 = await (await h.request("/v1/admin/invites", admin.cookie, "POST", {
-    label: "二面加额通道",
+    label: "二面通道",
     grantCny: 2,
     maxUses: 5,
   })).json() as { invite: { id: string }; code: string };
-  const redeemRes = await h.request("/v1/invites/redeem", int1Cookie, "POST", {
+  const retiredRedeemRes = await h.request("/v1/invites/redeem", int1Cookie, "POST", {
     code: create2.code,
     deviceNonce: "interviewer-laptop-001",
   });
-  assert.equal(redeemRes.status, 200);
-  const redeemBody = await redeemRes.json() as { status: string; grantedCny: number };
-  assert.equal(redeemBody.status, "redeemed");
-  assert.equal(redeemBody.grantedCny, 2);
-  const usageAfterRedeem = await (await h.request("/v1/account/usage", int1Cookie)).json() as { grantedCny: number };
-  assert.equal(usageAfterRedeem.grantedCny, 5);
-
-  // Repeat redeem by same logged-in user -> already_claimed.
-  const redeemAgain = await (await h.request("/v1/invites/redeem", int1Cookie, "POST", { code: create2.code })).json() as { status: string };
-  assert.equal(redeemAgain.status, "already_claimed");
+  assert.equal(retiredRedeemRes.status, 404, "POST /v1/invites/redeem must be removed (404)");
+  // Already-logged-in user posting inviteCode to /v1/auth/sign-in/anonymous is idempotent no-op: no extra quota, used_count stays 0!
+  const signedInInviteAttempt = await h.request("/v1/auth/sign-in/anonymous", int1Cookie, "POST", {
+    inviteCode: create2.code,
+    deviceNonce: "interviewer-laptop-001",
+    fingerprint: "fp-interviewer-chrome-001",
+  });
+  assert.equal(signedInInviteAttempt.status, 200);
+  const usageUnchanged = await (await h.request("/v1/account/usage", int1Cookie)).json() as { grantedCny: number };
+  assert.equal(usageUnchanged.grantedCny, 3, "existing logged-in account must never receive stacked invite quota");
+  const invitesAfterSignedInAttempt = await (await h.request("/v1/admin/invites", admin.cookie)).json() as { invites: Array<{ id: string; usedCount: number }> };
+  assert.equal(invitesAfterSignedInAttempt.invites.find((i) => i.id === create2.invite.id)?.usedCount, 0, "logged-in invite attempt must not consume used_count");
 
   // Revoke invite2 -> disabled & blocked from entering closed guest door.
   const revokeRes = await h.request(`/v1/admin/invites/${encodeURIComponent(create2.invite.id)}`, admin.cookie, "PATCH", { enabled: false });
@@ -683,7 +708,7 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   });
   assert.equal(revokedEntry.status, 403, "revoked invite must not bypass closed guestAccessEnabled=false");
 
-  // Expired invite -> rejected with 403 under closed guest gate AND status === "expired" on /v1/invites/redeem.
+  // Expired invite -> rejected with 403 under closed guest gate.
   const expiredInvite = await (await h.request("/v1/admin/invites", admin.cookie, "POST", {
     label: "过期通道",
     grantCny: 1,
@@ -697,8 +722,6 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   });
   assert.equal(expiredGate.status, 403);
   assert.match((await expiredGate.json() as { error?: { message?: string } }).error?.message ?? "", /已过期/);
-  const expiredRedeem = await (await h.request("/v1/invites/redeem", int1Cookie, "POST", { code: expiredInvite.code })).json() as { status: string };
-  assert.equal(expiredRedeem.status, "expired");
 
   // Closed guest gate + billing.enabled=false -> MUST reject with 403 (never create guest account when billing is off).
   await h.request(`/v1/admin/invites/${encodeURIComponent(create2.invite.id)}`, admin.cookie, "PATCH", { enabled: true });
@@ -719,9 +742,9 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   const disabledBillingBody = await disabledBillingGuest.json() as { invite?: { status: string } };
   assert.equal(disabledBillingBody.invite?.status, "billing_disabled");
   const invitesAfterBillingOff = await (await h.request("/v1/admin/invites", admin.cookie)).json() as { invites: Array<{ id: string; usedCount: number }> };
-  assert.equal(invitesAfterBillingOff.invites.find((i) => i.id === create2.invite.id)?.usedCount, 1, "billing_disabled must not burn invite slot");
+  assert.equal(invitesAfterBillingOff.invites.find((i) => i.id === create2.invite.id)?.usedCount, 0, "billing_disabled must not burn invite slot");
 
-  // Already-claimed replay under OPEN guest with anti-abuse disabled -> must NOT leak public trialCny!
+  // Already-claimed replay under OPEN guest with anti-abuse disabled (both L1 deviceNonce AND L2 fingerprint!) -> must NOT leak public trialCny!
   h.billing.configure({ enabled: true, trialCny: 0.5, totalBudgetCny: 100, guestAccessEnabled: true, antiAbuse: { enabled: false, requirePow: false, powBaseDifficulty: 10, powMaxDifficulty: 14, dedupeDeviceNonce: false, dedupeFingerprint: false, maxGrantsPerIp: 0, maxGrantsPerSubnet: 0, windowHours: 24 } });
   const replayOpenRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
     inviteCode: created.code,
@@ -730,18 +753,100 @@ test("Battlefield 3: Plan A invite links (shared NAT, closed guest gate, HMAC-on
   assert.equal(replayOpenRes.status, 200);
   const replayOpenBody = await replayOpenRes.json() as { trialGrant?: { grantedCny: number; decision: string }; invite?: { status: string } };
   assert.equal(replayOpenBody.invite?.status, "already_claimed");
-  assert.equal(replayOpenBody.trialGrant?.grantedCny, 0, "already_claimed invite replay must never fall through and leak public trialCny");
+  assert.equal(replayOpenBody.trialGrant?.grantedCny, 0, "already_claimed L1 invite replay must never fall through and leak public trialCny");
 
-  // Invite redeem sliding-window rate limit (configured to 15/min) returns 429 on brute-force spam!
+  const fpReplayOpenRes = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+    inviteCode: created.code,
+    deviceNonce: "interviewer-open-incognito-02",
+    fingerprint: "fp-interviewer-chrome-001",
+  });
+  assert.equal(fpReplayOpenRes.status, 200);
+  const fpReplayOpenBody = await fpReplayOpenRes.json() as { trialGrant?: { grantedCny: number; decision: string }; invite?: { status: string; reason?: string } };
+  assert.equal(fpReplayOpenBody.invite?.status, "already_claimed");
+  assert.match(fpReplayOpenBody.invite?.reason ?? "", /浏览器环境已领取过/);
+  assert.equal(fpReplayOpenBody.trialGrant?.grantedCny, 0, "already_claimed L2 fingerprint invite replay must never leak public trialCny");
+
+  // 6b) Concurrent L2 same-fingerprint incognito race (maxUses=10) under BOTH closed & open guest modes:
+  // Strictly 1 winner, ZERO HTTP 500 (no uncaught UNIQUE constraint failed), used_count === 1, zero orphans when closed, zero trialCny leak when open!
+  const fpRaceClosedInvite = await (await h.request("/v1/admin/invites", admin.cookie, "POST", {
+    label: "L2并发关门测试",
+    grantCny: 2,
+    maxUses: 10,
+  })).json() as { invite: { id: string }; code: string };
+  h.billing.configure({ enabled: true, trialCny: 0.5, totalBudgetCny: 100, guestAccessEnabled: false });
+  const usersBeforeFpClosedRace = (h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get() as { n: number }).n;
+  const accountsBeforeFpClosedRace = (h.database.prepare("SELECT COUNT(*) AS n FROM website_accounts").get() as { n: number }).n;
+  const fpClosedRace = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+        inviteCode: fpRaceClosedInvite.code,
+        deviceNonce: `fp-race-closed-dev-${idx}`,
+        fingerprint: "fp-shared-incognito-race-closed",
+      }).then(async (r) => ({
+        status: r.status,
+        cookies: r.headers.getSetCookie(),
+        body: await r.json() as { invite?: { status: string; grantedCny: number }; error?: { code?: string; message?: string } },
+      })),
+    ),
+  );
+  assert.equal(fpClosedRace.some((r) => r.status >= 500), false, "L2 concurrent race must never throw 500 UNIQUE constraint error");
+  assert.equal(fpClosedRace.filter((r) => r.status === 200 && r.body.invite?.status === "redeemed").length, 1);
+  const fpClosedLosers = fpClosedRace.filter((r) => r.status !== 200);
+  assert.equal(fpClosedLosers.length, 4);
+  for (const loser of fpClosedLosers) {
+    assert.equal(loser.status, 403);
+    assert.equal(loser.cookies.length, 0);
+    assert.equal(loser.body.error?.code, "guest_access_disabled");
+  }
+  assert.equal((h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get() as { n: number }).n, usersBeforeFpClosedRace + 1);
+  assert.equal((h.database.prepare("SELECT COUNT(*) AS n FROM website_accounts").get() as { n: number }).n, accountsBeforeFpClosedRace + 1);
+  assert.equal((h.database.prepare("SELECT used_count FROM website_invites WHERE id = ?").get(fpRaceClosedInvite.invite.id) as { used_count: number }).used_count, 1);
+
+  const fpRaceOpenInvite = await (await h.request("/v1/admin/invites", admin.cookie, "POST", {
+    label: "L2并发开门测试",
+    grantCny: 2,
+    maxUses: 10,
+  })).json() as { invite: { id: string }; code: string };
+  h.billing.configure({
+    enabled: true,
+    trialCny: 0.5,
+    totalBudgetCny: 100,
+    guestAccessEnabled: true,
+    antiAbuse: { enabled: false, requirePow: false, powBaseDifficulty: 10, powMaxDifficulty: 14, dedupeDeviceNonce: false, dedupeFingerprint: false, maxGrantsPerIp: 0, maxGrantsPerSubnet: 0, windowHours: 24 },
+  });
+  const fpOpenRace = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+        inviteCode: fpRaceOpenInvite.code,
+        deviceNonce: `fp-race-open-dev-${idx}`,
+        fingerprint: "fp-shared-incognito-race-open",
+      }).then(async (r) => ({
+        status: r.status,
+        body: await r.json() as { invite?: { status: string; grantedCny: number }; trialGrant?: { grantedCny: number } },
+      })),
+    ),
+  );
+  assert.equal(fpOpenRace.every((r) => r.status === 200), true, "open-guest L2 concurrent race must never return 500");
+  assert.equal(fpOpenRace.filter((r) => r.body.invite?.status === "redeemed" && r.body.trialGrant?.grantedCny === 2).length, 1);
+  assert.equal(fpOpenRace.filter((r) => r.body.invite?.status === "already_claimed" && r.body.trialGrant?.grantedCny === 0).length, 4);
+  assert.equal((h.database.prepare("SELECT used_count FROM website_invites WHERE id = ?").get(fpRaceOpenInvite.invite.id) as { used_count: number }).used_count, 1);
+
+  // Unified invite sliding-window rate limit on POST /v1/auth/sign-in/anonymous with inviteCode && !current
+  // MUST trigger 429 even when guestAccessEnabled=true (not only when guestAccessEnabled=false)!
   let sawInvite429 = false;
-  for (let i = 0; i < 20; i += 1) {
-    const r = await h.request("/v1/invites/redeem", int1Cookie, "POST", { code: `clw_bruteforce_attempt_${i}_000000` });
+  for (let i = 0; i < 45; i += 1) {
+    const r = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {
+      inviteCode: `clw_bruteforce_attempt_${i}_000000`,
+      deviceNonce: `bruteforce-dev-${i}-0000`,
+    });
     if (r.status === 429) {
+      const body = await r.json() as { error?: { code?: string } };
+      assert.equal(body.error?.code, "invite_rate_limited");
       sawInvite429 = true;
       break;
     }
   }
-  assert.equal(sawInvite429, true, "POST /v1/invites/redeem must enforce sliding-window 429 rate limit");
+  assert.equal(sawInvite429, true, "POST /v1/auth/sign-in/anonymous with inviteCode must enforce unified sliding-window 429 rate limit even when guestAccessEnabled=true");
 
   // 7) Platform connection test security & hygiene (P1-3 + P2-1 + P2-2).
   const http5xxBefore = (await (await h.request("/v1/admin/system/health", admin.cookie)).json() as { eventStats: { byCategory: Record<string, number> } }).eventStats.byCategory.http_5xx ?? 0;
@@ -1071,6 +1176,8 @@ test("Battlefield 4: Key rotation matrix (in-place + delete-and-readd across res
     webSearchMode: "off",
   }, { "Idempotency-Key": randomUUID() });
   assert.equal(followUpRes.status, 202, await followUpRes.clone().text());
+  const followUpTurn = await followUpRes.json() as { task: { id: string } };
+  await runtime.service.research.processTask(followUpTurn.task.id);
 
   // P2-7 + delete-and-readd on Term Preview: install a THROWING terminal listener, start a preview on old node (inPlaceTurn.session.id whose node prefs still pointed to deleted website-platform!), verify it recovers onto newConn AND stays "completed" even when listener throws!
   runtime.service.setTermPreviewTerminalListener(() => {
@@ -1323,5 +1430,95 @@ test("Battlefield 5: P1-6 WebsiteTelemetry.pruneExpired reclaims SQLite freelist
   } finally {
     telemetry.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Pre-release P0-1 regression: Sec-Fetch-Site cross-site allows top-level HTML navigation while blocking /v1 API, plus IPv6 SSRF & right-to-left XFF", async () => {
+  // 1) IPv6 SSRF hardening (IPv4-mapped, NAT64, loopback, ULA, link-local vs public)
+  assert.equal(isPublicIpAddress("::ffff:127.0.0.1"), false);
+  assert.equal(isPublicIpAddress("::ffff:7f00:1"), false);
+  assert.equal(isPublicIpAddress("::ffff:10.0.0.1"), false);
+  assert.equal(isPublicIpAddress("::ffff:169.254.169.254"), false);
+  assert.equal(isPublicIpAddress("64:ff9b::127.0.0.1"), false);
+  assert.equal(isPublicIpAddress("64:ff9b::7f00:1"), false);
+  assert.equal(isPublicIpAddress("::1"), false);
+  assert.equal(isPublicIpAddress("fe80::1"), false);
+  assert.equal(isPublicIpAddress("fc00::1"), false);
+  assert.equal(isPublicIpAddress("::ffff:1.1.1.1"), true);
+  assert.equal(isPublicIpAddress("2606:4700:4700::1111"), true);
+
+  // 2) Right-to-left XFF parsing rejects forged client hops placed before an unparseable/spoofed entry
+  assert.equal(
+    resolveClientIp("172.18.0.2", "1.1.1.1, garbage-hop, 198.51.100.7", ["172.16.0.0/12"]),
+    "198.51.100.7",
+  );
+  assert.equal(
+    resolveClientIp("172.18.0.2", "1.1.1.1, garbage-hop", ["172.16.0.0/12"]),
+    "172.18.0.2",
+  );
+
+  // 3) Sec-Fetch-Site: cross-site top-level HTML navigate MUST succeed (never 403 landing),
+  //    while cross-site /v1/* API requests MUST be rejected with 403.
+  //    Use raw node:http so Undici's forbidden-header sanitization never strips Sec-Fetch-Mode/Dest.
+  const rawReq = (originUrl: string, method: string, path: string, headers: Record<string, string>, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const target = new URL(path, originUrl);
+      const req = httpRequest(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname + target.search,
+          method,
+          headers: { host: target.host, ...headers },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+        },
+      );
+      req.on("error", reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+  const h = await redTeamHarness();
+  try {
+    const landing = await rawReq(h.origin, "GET", "/", {
+      "Sec-Fetch-Site": "cross-site",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Dest": "document",
+    });
+    assert.notEqual(landing.status, 403, `cross-site top-level HTML navigation must never return 403 (got ${landing.status}: ${landing.body})`);
+
+    const crossApiGet = await rawReq(h.origin, "GET", "/v1/site", {
+      "Sec-Fetch-Site": "cross-site",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Dest": "empty",
+    });
+    assert.equal(crossApiGet.status, 403, "cross-site GET /v1/* API must return 403");
+
+    const crossApiNavigate = await rawReq(h.origin, "GET", "/v1/site", {
+      "Sec-Fetch-Site": "cross-site",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Dest": "document",
+    });
+    assert.equal(crossApiNavigate.status, 403, "cross-site navigate to /v1/* API must still return 403");
+
+    const crossApiPost = await rawReq(
+      h.origin,
+      "POST",
+      "/v1/auth/sign-in/anonymous",
+      {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+      },
+      "{}",
+    );
+    assert.equal(crossApiPost.status, 403, "cross-site POST /v1/* API must return 403");
+  } finally {
+    await h.close();
   }
 });

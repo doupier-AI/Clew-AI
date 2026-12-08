@@ -65,14 +65,19 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY, email TEXT, emailVerified INTEGER DEFAULT 0, isAnonymous INTEGER DEFAULT 1);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 12);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 14);
 
-    // Verify Schema v11 unique & composite indexes exist.
+    // Verify Schema v11-v14 unique & composite indexes exist.
     const challengeIndexes = (db.prepare("PRAGMA index_list(website_trial_challenges)").all() as Array<{ name: string }>).map(r => r.name);
     assert.ok(challengeIndexes.includes("website_trial_challenges_ip_pending_idx"));
     const bonusIndexes = db.prepare("PRAGMA index_list(website_email_bonus_claims)").all() as Array<{ name: string; unique: number }>;
     const userUniqueIdx = bonusIndexes.find(r => r.name === "website_email_bonus_claims_user_uidx");
     assert.ok(userUniqueIdx && userUniqueIdx.unique === 1, "website_email_bonus_claims(user_id) must have a UNIQUE index");
+    const bonusFpUniqueIdx = bonusIndexes.find(r => r.name === "website_email_bonus_claims_fp_uidx");
+    assert.ok(bonusFpUniqueIdx && bonusFpUniqueIdx.unique === 1, "website_email_bonus_claims(fingerprint_hmac) must have a partial UNIQUE index");
+    const inviteClaimIndexes = db.prepare("PRAGMA index_list(website_invite_claims)").all() as Array<{ name: string; unique: number }>;
+    const inviteFpUniqueIdx = inviteClaimIndexes.find(r => r.name === "website_invite_claims_fp_uidx");
+    assert.ok(inviteFpUniqueIdx && inviteFpUniqueIdx.unique === 1, "website_invite_claims(invite_id, fingerprint_hmac) must have a partial UNIQUE index");
 
     const explain = (target: DatabaseSync, sql: string, ...params: Array<string | number>): string => {
       const rows = target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
@@ -129,6 +134,12 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
         params: ["user-1"],
       },
       {
+        name: "email_bonus_claims lookup by fingerprint_hmac",
+        table: "website_email_bonus_claims",
+        sql: "SELECT 1 AS hit FROM website_email_bonus_claims WHERE fingerprint_hmac = ? AND fingerprint_hmac IS NOT NULL LIMIT 1",
+        params: ["fp-hmac"],
+      },
+      {
         name: "wallet_adjustments list by user_id",
         table: "website_wallet_adjustments",
         sql: "SELECT id FROM website_wallet_adjustments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
@@ -163,6 +174,12 @@ test("L3 dynamic EXPLAIN QUERY PLAN: hot-path queries on growth tables must use 
         table: "website_invite_claims",
         sql: "SELECT 1 AS hit FROM website_invite_claims WHERE invite_id = ? AND device_nonce_hmac = ? LIMIT 1",
         params: ["inv-1", "dev-hmac"],
+      },
+      {
+        name: "website_invite_claims lookup by (invite_id, fingerprint_hmac)",
+        table: "website_invite_claims",
+        sql: "SELECT 1 AS hit FROM website_invite_claims WHERE invite_id = ? AND fingerprint_hmac = ? LIMIT 1",
+        params: ["inv-1", "fp-hmac"],
       },
     ];
 

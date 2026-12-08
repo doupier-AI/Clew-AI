@@ -44,8 +44,29 @@ export class WebsiteDeletions {
     // 无论账号行是否已不存在或已是 deleted，均幂等清理中央审计库中的问答正文，防止恢复旧备份后正文复活。
     this.telemetry?.deleteUserTurns(record.userId);
     const account = this.accounts.get(record.userId);
-    if (!account) return;
+    if (!account) {
+      // 在线热备时间偏移下可能出现 users/<dataKey> 已落盘而 accounts.sqlite 尚未写入该行的情况：
+      // 确认无其他账号占用该 data_key 后，仍幂等清除磁盘残留目录。
+      const dataKeyOwner = this.accounts.database.prepare(
+        "SELECT user_id FROM website_accounts WHERE data_key = ? LIMIT 1",
+      ).get(record.dataKey) as { user_id: string } | undefined;
+      if (!dataKeyOwner) {
+        await this.runtimes.removeUser({
+          userId: record.userId,
+          dataKey: record.dataKey,
+          role: "user",
+          status: "deleted",
+        });
+      }
+      return;
+    }
     if (account.dataKey !== record.dataKey) throw new Error("Deletion journal owner mismatch");
+    if (account.status === "deleted") {
+      // 已彻底注销的历史记录在重启重放时仅幂等确保目录与遥测清洁，不回写 deleting 或覆盖原始 completed_at。
+      await this.runtimes.removeUser(account);
+      this.telemetry?.deleteUserTurns(record.userId);
+      return;
+    }
     this.accounts.beginDeletion(account.userId);
     try {
       await this.runtimes.removeUser(account);

@@ -120,7 +120,98 @@ const DEFAULT_CHALLENGE_RATE_WINDOW_MS = 60_000;
 const DEFAULT_CHALLENGE_RATE_MAX = 30;
 const DEFAULT_INVITE_RATE_WINDOW_MS = 60_000;
 const DEFAULT_INVITE_RATE_MAX = 20;
+const DEFAULT_EMAIL_AUTH_RATE_WINDOW_MS = 60_000;
+const DEFAULT_EMAIL_AUTH_RATE_MAX = 30;
+export const DEFAULT_EMAIL_OTP_COOLDOWN_MS = 60_000;
 const MAX_CHALLENGE_RATE_BUCKETS = 10_000;
+
+/**
+ * 自动发放首次邮箱奖励（emailBindBonusCny）的主流可信邮箱域名白名单。
+ * 说明：该白名单仅用于“首次邮箱奖励资格评估”，绝不阻断任何冷门/自建/企业域名正常注册、绑定或登录。
+ */
+export const TRUSTED_EMAIL_BONUS_DOMAINS = new Set<string>([
+  // 中国大陆主流消费级邮箱
+  "qq.com",
+  "foxmail.com",
+  "vip.qq.com",
+  "163.com",
+  "126.com",
+  "yeah.net",
+  "188.com",
+  "vip.163.com",
+  "vip.126.com",
+  "netease.com",
+  "sina.com",
+  "sina.cn",
+  "vip.sina.com",
+  "sohu.com",
+  "vip.sohu.com",
+  "aliyun.com",
+  "dingtalk.com",
+  "139.com",
+  "189.cn",
+  "wo.cn",
+  "wo.com.cn",
+  "21cn.com",
+  "tom.com",
+  "263.net",
+  "88.com",
+  "petalmail.com",
+  // 国际主流消费级邮箱
+  "gmail.com",
+  "googlemail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "outlook.cn",
+  "hotmail.cn",
+  "live.cn",
+  "outlook.jp",
+  "outlook.co.uk",
+  "outlook.de",
+  "outlook.fr",
+  "outlook.sg",
+  "outlook.com.au",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "yahoo.com",
+  "yahoo.co.jp",
+  "yahoo.com.cn",
+  "yahoo.cn",
+  "yahoo.co.uk",
+  "ymail.com",
+  "proton.me",
+  "protonmail.com",
+  "pm.me",
+  "fastmail.com",
+  "zoho.com",
+  "zohomail.com",
+  "gmx.com",
+  "gmx.net",
+  "gmx.de",
+  "yandex.com",
+  "yandex.ru",
+  "naver.com",
+  "aol.com",
+  "mail.com",
+]);
+
+const TRUSTED_EMAIL_BONUS_EDU_SUFFIXES = [
+  ".edu",
+  ".edu.cn",
+  ".edu.hk",
+  ".edu.tw",
+  ".edu.mo",
+  ".edu.au",
+  ".edu.sg",
+  ".edu.my",
+  ".ac.cn",
+  ".ac.uk",
+  ".ac.jp",
+  ".ac.kr",
+] as const;
 
 export interface ChallengeRateLimitOptions {
   windowMs?: number;
@@ -221,17 +312,17 @@ export function validateAntiAbuseConfigInput(raw: Partial<WebsiteAntiAbuseConfig
 export function trialGrantDecisionReason(decision: TrialGrantDecision): string | undefined {
   switch (decision) {
     case "duplicate_device":
-      return "当前设备已领取过免费体验额度，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "当前设备已领取过访客免费额度，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     case "duplicate_fingerprint":
-      return "当前浏览器环境已领取过免费体验额度，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "当前浏览器环境已领取过访客免费额度，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     case "pow_invalid":
-      return "安全校验未通过或已过期，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "安全校验未通过或已过期，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     case "ip_rate_limited":
-      return "当前网络出口近期领取体验额度次数已达上限，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "当前网络出口近期领取访客免费额度次数已达上限，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     case "subnet_rate_limited":
-      return "当前所在网络区域近期领取体验额度次数已达上限，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "当前所在网络区域近期领取访客免费额度次数已达上限，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     case "challenge_rejected":
-      return "未能通过免费额度领取校验，本次访客账号初始额度为 ¥0；你可以配置个人 API Key 或绑定已有邮箱账号继续使用。";
+      return "未能通过访客免费额度校验，本次访客账号初始额度为 ¥0；你可以配置个人 API Key、绑定邮箱或登录已有邮箱账号继续使用。";
     default:
       return undefined;
   }
@@ -275,8 +366,72 @@ export function hmacClientSubnet(secrets: WebsiteSecrets, ip: string | undefined
   return hmacWithPurpose(secrets, "anti-abuse:subnet", subnet);
 }
 
+function stripEmailPlusTag(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  const at = normalized.lastIndexOf("@");
+  if (at <= 0 || at === normalized.length - 1) return normalized;
+  const local = normalized.slice(0, at);
+  const domain = normalized.slice(at + 1);
+  const plusIdx = local.indexOf("+");
+  const baseLocal = plusIdx > 0 ? local.slice(0, plusIdx) : local;
+  return `${baseLocal}@${domain}`;
+}
+
+/**
+ * 归一化用于首次邮箱奖励与 60s 冷却去重的邮箱地址：
+ * - 剥离本地部分 `+tag` 别名（如 `alice+1@qq.com` -> `alice@qq.com`）；
+ * - 折叠确定性同箱别名：
+ *   - Gmail / Googlemail：统一域为 `gmail.com` 并剥离本地部分 `.`；
+ *   - Proton（`proton.me` / `protonmail.com` / `pm.me`）：统一域为 `proton.me` 并剥离本地部分 `.`/`_`/`-`；
+ * - 其他域名不含 `+` 时输出与原始规范邮箱完全一致。
+ */
+export function canonicalizeEmailForBonus(email: string): string {
+  const stripped = stripEmailPlusTag(email);
+  const at = stripped.lastIndexOf("@");
+  if (at <= 0 || at === stripped.length - 1) return stripped;
+  const local = stripped.slice(0, at);
+  const domain = stripped.slice(at + 1);
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    const dotless = local.replace(/\./g, "");
+    return `${dotless || local}@gmail.com`;
+  }
+  if (domain === "proton.me" || domain === "protonmail.com" || domain === "pm.me") {
+    const folded = local.replace(/[._-]/g, "");
+    return `${folded || local}@proton.me`;
+  }
+  return stripped;
+}
+
+export function isTrustedBonusEmailDomain(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  const at = normalized.lastIndexOf("@");
+  if (at <= 0 || at === normalized.length - 1) return false;
+  const domain = normalized.slice(at + 1);
+  if (!domain || /[\s\x00-\x1f\x7f]/.test(domain) || domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) {
+    return false;
+  }
+  if (TRUSTED_EMAIL_BONUS_DOMAINS.has(domain)) return true;
+  return TRUSTED_EMAIL_BONUS_EDU_SUFFIXES.some(
+    (suffix) => domain.endsWith(suffix) && domain.length > suffix.length && !domain.slice(0, -suffix.length).endsWith("."),
+  );
+}
+
 export function hmacEmail(secrets: WebsiteSecrets, email: string): string {
   return hmacWithPurpose(secrets, "anti-abuse:email", email.trim().toLowerCase());
+}
+
+export function hmacEmailForBonus(secrets: WebsiteSecrets, email: string): string {
+  return hmacWithPurpose(secrets, "anti-abuse:email", canonicalizeEmailForBonus(email));
+}
+
+/**
+ * 返回首次邮箱奖励查重需要匹配的去重键列表（首个为当前规范键，若与存量仅去 `+tag` 键不同则附带兼容键），
+ * 确保 100% 兼容存量 v10–v13 `website_email_bonus_claims` 中含点号 Gmail 等历史记录。
+ */
+export function emailBonusLookupHmacs(secrets: WebsiteSecrets, email: string): string[] {
+  const canonical = hmacEmailForBonus(secrets, email);
+  const legacyPlusStripped = hmacWithPurpose(secrets, "anti-abuse:email", stripEmailPlusTag(email));
+  return canonical === legacyPlusStripped ? [canonical] : [canonical, legacyPlusStripped];
 }
 
 export function hasLeadingZeroBits(bytes: Uint8Array, difficulty: number): boolean {
@@ -340,6 +495,13 @@ export class WebsiteAntiAbuse {
   private readonly inviteRateWindowMs: number;
   private readonly inviteRateMax: number;
   private readonly inviteRateBuckets = new Map<string, number[]>();
+  private readonly emailAuthRateWindowMs: number;
+  private readonly emailAuthRateMax: number;
+  private readonly emailAuthRateBuckets = new Map<string, number[]>();
+  private readonly emailOtpCooldownMs: number;
+  private readonly emailOtpCooldownMap = new Map<string, number>();
+  private readonly emailBonusIpBuckets = new Map<string, number[]>();
+  private readonly emailBonusSubnetBuckets = new Map<string, number[]>();
   constructor(
     private readonly database: DatabaseSync,
     private readonly secrets: WebsiteSecrets,
@@ -347,6 +509,8 @@ export class WebsiteAntiAbuse {
     options: {
       challengeRateLimit?: ChallengeRateLimitOptions;
       inviteRateLimit?: ChallengeRateLimitOptions;
+      emailAuthRateLimit?: ChallengeRateLimitOptions;
+      emailOtpCooldownMs?: number;
     } = {},
   ) {
     this.challengeKey = secrets.derive("anti-abuse:trial-challenge");
@@ -354,6 +518,133 @@ export class WebsiteAntiAbuse {
     this.challengeRateMax = Math.max(1, options.challengeRateLimit?.maxRequests ?? DEFAULT_CHALLENGE_RATE_MAX);
     this.inviteRateWindowMs = Math.max(1_000, options.inviteRateLimit?.windowMs ?? DEFAULT_INVITE_RATE_WINDOW_MS);
     this.inviteRateMax = Math.max(1, options.inviteRateLimit?.maxRequests ?? DEFAULT_INVITE_RATE_MAX);
+    this.emailAuthRateWindowMs = Math.max(1_000, options.emailAuthRateLimit?.windowMs ?? DEFAULT_EMAIL_AUTH_RATE_WINDOW_MS);
+    this.emailAuthRateMax = Math.max(1, options.emailAuthRateLimit?.maxRequests ?? DEFAULT_EMAIL_AUTH_RATE_MAX);
+    this.emailOtpCooldownMs = typeof options.emailOtpCooldownMs === "number" && Number.isFinite(options.emailOtpCooldownMs) && options.emailOtpCooldownMs >= 0
+      ? options.emailOtpCooldownMs
+      : DEFAULT_EMAIL_OTP_COOLDOWN_MS;
+  }
+
+  /**
+   * 邮箱认证前置内存按 IP 滑动窗口限流：在触碰 SQLite `"user"` 存在性查询与早退 404/409 之前拦截无上限静默邮箱枚举。
+   */
+  enforceEmailAuthRateLimit(input: { clientIp?: string; now?: Date }): void {
+    const nowMs = (input.now ?? new Date()).getTime();
+    const ipKey = input.clientIp ? (hmacClientIp(this.secrets, input.clientIp) ?? input.clientIp) : "unknown";
+    this.enforceWindowBucket(
+      this.emailAuthRateBuckets,
+      ipKey,
+      this.emailAuthRateWindowMs,
+      this.emailAuthRateMax,
+      nowMs,
+      "email_auth_rate_limited",
+      "请求较频繁，请稍后再试。",
+    );
+  }
+
+  /**
+   * 复用 `cfg.antiAbuse.maxGrantsPerIp` / `maxGrantsPerSubnet`（默认 0 不误伤共享 NAT）
+   * 对首次邮箱奖励做内存级 IP/网段窗口评估；超限时仅首奖为 ¥0，绝不阻断建号/绑定/登录。
+   */
+  checkEmailBonusNetworkLimit(input: {
+    clientIp?: string;
+    config: WebsiteAntiAbuseConfig;
+    now?: Date;
+  }): "ip_rate_limited" | "subnet_rate_limited" | null {
+    if (!input.config.enabled || !input.clientIp) return null;
+    const nowMs = (input.now ?? new Date()).getTime();
+    const cutoff = nowMs - input.config.windowHours * 3_600_000;
+    if (input.config.maxGrantsPerIp > 0) {
+      const ipHmac = hmacClientIp(this.secrets, input.clientIp);
+      if (ipHmac) {
+        const active = (this.emailBonusIpBuckets.get(ipHmac) ?? []).filter((ts) => ts > cutoff);
+        if (active.length === 0) this.emailBonusIpBuckets.delete(ipHmac);
+        else this.emailBonusIpBuckets.set(ipHmac, active);
+        if (active.length >= input.config.maxGrantsPerIp) return "ip_rate_limited";
+      }
+    }
+    if (input.config.maxGrantsPerSubnet > 0) {
+      const subnetHmac = hmacClientSubnet(this.secrets, input.clientIp);
+      if (subnetHmac) {
+        const active = (this.emailBonusSubnetBuckets.get(subnetHmac) ?? []).filter((ts) => ts > cutoff);
+        if (active.length === 0) this.emailBonusSubnetBuckets.delete(subnetHmac);
+        else this.emailBonusSubnetBuckets.set(subnetHmac, active);
+        if (active.length >= input.config.maxGrantsPerSubnet) return "subnet_rate_limited";
+      }
+    }
+    return null;
+  }
+
+  recordEmailBonusNetworkGrant(input: {
+    clientIp?: string;
+    config: WebsiteAntiAbuseConfig;
+    now?: Date;
+  }): void {
+    if (!input.config.enabled || !input.clientIp) return;
+    const nowMs = (input.now ?? new Date()).getTime();
+    const cutoff = nowMs - input.config.windowHours * 3_600_000;
+    const pushInto = (buckets: Map<string, number[]>, key: string | null) => {
+      if (!key) return;
+      const active = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+      active.push(nowMs);
+      buckets.set(key, active);
+      if (buckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+        for (const [k, timestamps] of buckets) {
+          if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) buckets.delete(k);
+          if (buckets.size <= MAX_CHALLENGE_RATE_BUCKETS) break;
+        }
+        if (buckets.size > MAX_CHALLENGE_RATE_BUCKETS) {
+          const oldest = buckets.keys().next().value;
+          if (oldest !== undefined) buckets.delete(oldest);
+        }
+      }
+    };
+    if (input.config.maxGrantsPerIp > 0) {
+      pushInto(this.emailBonusIpBuckets, hmacClientIp(this.secrets, input.clientIp));
+    }
+    if (input.config.maxGrantsPerSubnet > 0) {
+      pushInto(this.emailBonusSubnetBuckets, hmacClientSubnet(this.secrets, input.clientIp));
+    }
+  }
+
+  /**
+   * 按目标邮箱 HMAC（剥离 `+tag`）执行内存级发送冷却，保护 SMTP 配额且兼容 `storeOTP: "hashed"`。
+   * 调用方须在发送失败时通过 `releaseEmailOtpCooldown` 释放本次占位，避免瞬时 SMTP 错误锁死正常用户。
+   */
+  acquireEmailOtpCooldown(email: string, now: Date = new Date()): { key: string; timestamp: number } | undefined {
+    if (this.emailOtpCooldownMs <= 0) return undefined;
+    const nowMs = now.getTime();
+    const key = hmacEmailForBonus(this.secrets, email);
+    const lastSentAt = this.emailOtpCooldownMap.get(key);
+    if (lastSentAt !== undefined) {
+      const elapsed = nowMs - lastSentAt;
+      if (elapsed < this.emailOtpCooldownMs) {
+        const retryAfterSec = Math.max(1, Math.ceil((this.emailOtpCooldownMs - elapsed) / 1_000));
+        const err = new WebsiteError(429, "email_otp_cooldown", `验证码发送过于频繁，请 ${retryAfterSec} 秒后再试。`);
+        (err as WebsiteError & { retryAfterSec?: number }).retryAfterSec = retryAfterSec;
+        throw err;
+      }
+    }
+    this.emailOtpCooldownMap.set(key, nowMs);
+    if (this.emailOtpCooldownMap.size > MAX_CHALLENGE_RATE_BUCKETS) {
+      const cutoff = nowMs - this.emailOtpCooldownMs;
+      for (const [k, ts] of this.emailOtpCooldownMap) {
+        if (ts <= cutoff) this.emailOtpCooldownMap.delete(k);
+        if (this.emailOtpCooldownMap.size <= MAX_CHALLENGE_RATE_BUCKETS) break;
+      }
+      if (this.emailOtpCooldownMap.size > MAX_CHALLENGE_RATE_BUCKETS) {
+        const oldestKey = this.emailOtpCooldownMap.keys().next().value;
+        if (oldestKey !== undefined) this.emailOtpCooldownMap.delete(oldestKey);
+      }
+    }
+    return { key, timestamp: nowMs };
+  }
+
+  releaseEmailOtpCooldown(lease: { key: string; timestamp: number } | undefined): void {
+    if (!lease) return;
+    if (this.emailOtpCooldownMap.get(lease.key) === lease.timestamp) {
+      this.emailOtpCooldownMap.delete(lease.key);
+    }
   }
 
   private enforceWindowBucket(

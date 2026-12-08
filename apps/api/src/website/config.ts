@@ -176,17 +176,20 @@ export function resolveClientIp(
   if (!forwardedFor || !matchesTrustedProxy(remoteIp, trustedProxies)) {
     return remoteIp;
   }
-  const hops = forwardedFor
-    .split(",")
-    .map(part => normalizeClientIp(part))
-    .filter((ip): ip is string => Boolean(ip));
-  for (let i = hops.length - 1; i >= 0; i--) {
-    const candidate = hops[i]!;
+  const rawHops = forwardedFor.split(",");
+  for (let i = rawHops.length - 1; i >= 0; i--) {
+    const raw = rawHops[i]?.trim();
+    if (!raw) continue;
+    const candidate = normalizeClientIp(raw);
+    if (!candidate) {
+      // 遇到无法解析的非空代理跳时立即停止左移，防止绕过可信代理剥离并命中攻击者左侧伪造的 IP。
+      return remoteIp;
+    }
     if (!matchesTrustedProxy(candidate, trustedProxies)) {
       return candidate;
     }
   }
-  return hops[0] ?? remoteIp;
+  return remoteIp;
 }
 
 /**

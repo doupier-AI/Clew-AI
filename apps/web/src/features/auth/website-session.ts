@@ -71,8 +71,14 @@ export function observeWebsiteResponse(response: Response): Response {
 export async function websiteApi<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = observeWebsiteResponse(await fetch(path, { method, credentials: "same-origin",
     headers: websiteHeaders({ "Content-Type": "application/json" }), ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message ?? data.message ?? "操作失败，请稍后重试。");
+  let data: { error?: { message?: string }; message?: string } | undefined;
+  try {
+    data = await response.json() as { error?: { message?: string }; message?: string };
+  } catch {
+    if (!response.ok) throw new Error(`服务暂时不可用（HTTP ${response.status}），请稍后重试。`);
+    throw new Error("服务返回格式异常，请稍后重试。");
+  }
+  if (!response.ok) throw new Error(data?.error?.message ?? data?.message ?? "操作失败，请稍后重试。");
   return data as T;
 }
 function shouldClearWebsiteStorageKey(key: string): boolean {
@@ -86,16 +92,21 @@ function shouldClearWebsiteStorageKey(key: string): boolean {
     || key.startsWith("clew.web.doc-display-mode:")
     || key === "clew:website-usage-notice-dismissed"
     || key === "clew:website-email-bind-bonus-notice"
+    || key === "clew:website-email-bonus-topbar-notice"
     || key === "clew:website-invite-notice"
     || key === "clew:session-collapsed"
     || key === "clew.webSearchActiveMode"
   );
 }
 
-export function clearWebsiteDrafts(): void {
+export function clearWebsiteDrafts(previousOwnerId?: string): void {
   pendingUsageSync = false;
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new Event(WEBSITE_DRAFTS_CLEARED_EVENT));
+    const detail = previousOwnerId ? { previousOwnerId } : undefined;
+    const event = typeof CustomEvent === "function"
+      ? new CustomEvent(WEBSITE_DRAFTS_CLEARED_EVENT, { detail })
+      : new Event(WEBSITE_DRAFTS_CLEARED_EVENT);
+    window.dispatchEvent(event);
   }
   for (const getStorage of [() => localStorage, () => sessionStorage]) {
     try {

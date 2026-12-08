@@ -189,6 +189,19 @@ export function amountFromMicroCny(microCny: number, estimated = false): UsageAm
   };
 }
 
+export function priceEstimatedOutput(
+  outputTokens: number,
+  price: WebsitePrices,
+  estimatedInputTokens = 0,
+): UsageAmount | undefined {
+  if (!Number.isSafeInteger(outputTokens) || outputTokens < 0) return undefined;
+  const units = resolveTieredUnits(Math.max(0, estimatedInputTokens), price);
+  const amount = outputTokens === 0
+    ? { n: 0n, scale: 0 }
+    : multiply(decimal(outputTokens), { ...decimal(units.output), scale: decimal(units.output).scale + 6 });
+  return convertAmount(amount, price);
+}
+
 export function priceUsage(usage: ProviderUsage, price: WebsitePrices): UsageAmount | undefined {
   if (usage.inputTokens === undefined || usage.outputTokens === undefined) return undefined;
   const counts = [usage.inputTokens, usage.outputTokens, usage.inputCacheHitTokens ?? 0, usage.inputCacheWriteTokens ?? 0, usage.inputCacheWrite5mTokens ?? 0, usage.inputCacheWrite1hTokens ?? 0, ...Object.values(usage.toolRequests ?? {})];

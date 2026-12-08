@@ -1,6 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  AdminBillingAdjustmentRow,
+  AdminInviteClaimRow,
+  AdminTimeGranularity,
+  AdminTimeRangePreset,
   WebsiteInviteCreateResult,
   WebsiteInviteRecord,
   WebsiteInviteRedeemResult,
@@ -11,11 +15,13 @@ import { WebsiteAccounts, WebsiteError, type WebsiteAccount } from "./accounts.j
 import type { WebsiteSecrets } from "./crypto.js";
 import {
   defaultAntiAbuseConfig,
+  emailBonusLookupHmacs,
   hmacClientIp,
   hmacClientSubnet,
   hmacDeviceNonce,
   hmacFingerprint,
   hmacInviteCode,
+  isTrustedBonusEmailDomain,
   normalizeAntiAbuseConfig,
   trialGrantDecisionReason,
   validateAntiAbuseConfigInput,
@@ -27,12 +33,16 @@ import {
 } from "./anti-abuse.js";
 import { amountFromMicroCny, billAmount, maxAffordableOutputTokens, priceUsage, type WebsitePrices, type FrozenPrice, type UsageAmount } from "./pricing.js";
 import {
+  FOREGROUND_QA_PURPOSES,
   UsageAudit,
   buildUsageWhereClause,
   computeCostMetricsFromTable,
   extractIndexedUsageColumns,
+  parseStrictUtcDay,
   type CostMetricsReport,
   type UsageAuditFilters,
+  type UsagePageSummary,
+  type UsageTaskGroupRow,
 } from "./usage-audit.js";
 export type { WebsitePrices } from "./pricing.js";
 
@@ -77,6 +87,31 @@ export interface GuestProvisionResult {
   inviteResult?: WebsiteInviteRedeemResult;
 }
 
+export type EmailBonusDecision =
+  | "granted"
+  | "disabled_or_zero"
+  | "platform_unavailable"
+  | "untrusted_domain"
+  | "already_claimed_user"
+  | "already_claimed_email"
+  | "already_claimed_fingerprint"
+  | "ip_rate_limited"
+  | "subnet_rate_limited";
+
+export interface EmailBonusGrantResult {
+  grantedCny: number;
+  alreadyClaimed: boolean;
+  decision: EmailBonusDecision;
+}
+
+export interface EmailProvisionResult {
+  account: WebsiteAccount;
+  isNewAccount: boolean;
+  grantedCny: number;
+  alreadyClaimed: boolean;
+  bonusDecision: EmailBonusDecision;
+}
+
 export interface AdmissionPlan {
   id: string;
   category: QuotaCallCategory;
@@ -86,7 +121,7 @@ export interface AdmissionPlan {
   allowPersonalOverrun: boolean;
 }
 
-interface Call { id: string; user_id: string; source: Funding; model: string; state: "started" | "settled" | "unknown"; reserved: number; actual: number | null; charged: number; is_test: number }
+interface Call { id: string; user_id: string; source: Funding; model: string; state: "started" | "settled" | "unknown"; reserved: number; actual: number | null; supplier_actual?: number | null; charged: number; is_test: number }
 export interface RequestOwnership {
   connectionId: string;
   connectionVersion: number;
@@ -274,9 +309,9 @@ export class WebsiteBilling {
           userId: account.userId,
           inviteCode: trimmedInvite,
           deviceNonce: input.antiAbuseInput.deviceNonce,
+          fingerprint: input.antiAbuseInput.fingerprint,
           secrets: input.secrets,
           now,
-          isProvisioning: true,
         });
         inviteResult = redeemed.result;
         if (redeemed.result.status === "redeemed" && redeemed.grantedMicroCny > 0) {
@@ -531,6 +566,7 @@ export class WebsiteBilling {
     secrets: WebsiteSecrets,
     deviceNonce?: string,
     now: Date = new Date(),
+    fingerprint?: string,
   ): { active: boolean; status?: WebsiteInviteRedeemStatus; reason?: string } {
     if (!inviteCode || !inviteCode.trim()) return { active: false };
     const codeHmac = hmacInviteCode(secrets, inviteCode);
@@ -563,6 +599,15 @@ export class WebsiteBilling {
         return { active: false, status: "already_claimed", reason: "当前设备已领取过该邀请链接额度。" };
       }
     }
+    const fingerprintHmac = hmacFingerprint(secrets, fingerprint);
+    if (fingerprintHmac) {
+      const existingByFingerprint = this.database.prepare(
+        "SELECT 1 FROM website_invite_claims WHERE invite_id = ? AND fingerprint_hmac = ? LIMIT 1",
+      ).get(row.id, fingerprintHmac);
+      if (existingByFingerprint) {
+        return { active: false, status: "already_claimed", reason: "当前浏览器环境已领取过该邀请链接额度。" };
+      }
+    }
     if (row.enabled !== 1 || row.revoked_at) {
       return { active: false, status: "disabled", reason: "该邀请链接已停用。" };
     }
@@ -580,49 +625,18 @@ export class WebsiteBilling {
     secrets: WebsiteSecrets,
     now: Date = new Date(),
     deviceNonce?: string,
+    fingerprint?: string,
   ): boolean {
-    return this.inspectInviteForGuestGate(inviteCode, secrets, deviceNonce, now).active;
-  }
-
-  redeemInvite(input: {
-    userId: string;
-    inviteCode: string;
-    deviceNonce?: string;
-    secrets: WebsiteSecrets;
-    now?: Date;
-  }): WebsiteInviteRedeemResult {
-    const now = input.now ?? new Date();
-    // 事务前轻量只读前置校验：无效/不存在的口令直接返回，避免暴力枚举触发 SQLite BEGIN IMMEDIATE 写锁。
-    const codeHmac = hmacInviteCode(input.secrets, input.inviteCode);
-    if (!codeHmac) {
-      return { status: "invalid", grantedCny: 0, reason: "邀请链接无效或格式不正确。" };
-    }
-    const exists = this.database.prepare(
-      "SELECT 1 FROM website_invites WHERE code_hmac = ? LIMIT 1",
-    ).get(codeHmac);
-    if (!exists) {
-      return { status: "invalid", grantedCny: 0, reason: "邀请链接无效或不存在。" };
-    }
-    return this.transaction(() => {
-      this.accounts.requireActive(input.userId);
-      return this.redeemInviteInTransaction({
-        userId: input.userId,
-        inviteCode: input.inviteCode,
-        deviceNonce: input.deviceNonce,
-        secrets: input.secrets,
-        now,
-        isProvisioning: false,
-      }).result;
-    });
+    return this.inspectInviteForGuestGate(inviteCode, secrets, deviceNonce, now, fingerprint).active;
   }
 
   private redeemInviteInTransaction(input: {
     userId: string;
     inviteCode: string;
     deviceNonce?: string;
+    fingerprint?: string;
     secrets: WebsiteSecrets;
     now: Date;
-    isProvisioning: boolean;
   }): { result: WebsiteInviteRedeemResult; grantedMicroCny: number } {
     const codeHmac = hmacInviteCode(input.secrets, input.inviteCode);
     if (!codeHmac) {
@@ -679,6 +693,18 @@ export class WebsiteBilling {
         };
       }
     }
+    const fingerprintHmac = hmacFingerprint(input.secrets, input.fingerprint);
+    if (fingerprintHmac) {
+      const existingByFingerprint = this.database.prepare(
+        "SELECT 1 FROM website_invite_claims WHERE invite_id = ? AND fingerprint_hmac = ? LIMIT 1",
+      ).get(invite.id, fingerprintHmac);
+      if (existingByFingerprint) {
+        return {
+          grantedMicroCny: 0,
+          result: { status: "already_claimed", grantedCny: 0, inviteLabel: invite.label, reason: "当前浏览器环境已领取过该邀请链接额度。" },
+        };
+      }
+    }
     if (invite.enabled !== 1 || invite.revoked_at) {
       return {
         grantedMicroCny: 0,
@@ -717,14 +743,12 @@ export class WebsiteBilling {
       throw new WebsiteError(400, "invalid_amount", "调额后总赠送额度超出安全范围。");
     }
     this.database.prepare("UPDATE website_wallets SET granted = granted + ? WHERE user_id = ?").run(invite.grant_micro_cny, input.userId);
-    if (input.isProvisioning) {
-      this.accounts.claimTrial(input.userId);
-    }
+    this.accounts.claimTrial(input.userId);
     const claimId = randomUUID();
     this.database.prepare(`
-      INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, granted_micro_cny, created_at)
-      VALUES (?,?,?,?,?,?)
-    `).run(claimId, invite.id, input.userId, deviceNonceHmac, invite.grant_micro_cny, nowIso);
+      INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, fingerprint_hmac, granted_micro_cny, created_at)
+      VALUES (?,?,?,?,?,?,?)
+    `).run(claimId, invite.id, input.userId, deviceNonceHmac, fingerprintHmac, invite.grant_micro_cny, nowIso);
     this.database.prepare(`
       INSERT INTO website_wallet_adjustments(id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at)
       VALUES (?,?,?,?,?,?,?,?)
@@ -815,6 +839,9 @@ export class WebsiteBilling {
       const walletRow = this.database.prepare("SELECT granted, charged FROM website_wallets WHERE user_id = ?").get(userId) as { granted: number; charged: number };
       const beforeGranted = walletRow.granted;
       const afterGranted = beforeGranted + deltaMicro;
+      if (!Number.isSafeInteger(afterGranted)) {
+        throw new WebsiteError(400, "invalid_amount", "调额后总赠送额度超出安全范围。");
+      }
       if (afterGranted < 0) {
         throw new WebsiteError(400, "invalid_amount", "扣减后赠送总额不能低于 ¥0。");
       }
@@ -886,57 +913,218 @@ export class WebsiteBilling {
   }
 
   /**
+   * 必须在已开启的 SQLite `BEGIN IMMEDIATE` 事务内调用：
+   * 统一执行首次邮箱奖励资格评估与原子发额（不通过时仍正常建号/绑定，仅首奖为 ¥0）：
+   * 1. 门控 `emailBindBonusCny > 0` 与 `platformAvailable`（`cfg.enabled && globalAvailable() > 0`）；
+   * 2. 传入原始邮箱时校验主流可信邮箱域名白名单，并剥离 `+tag` 别名计算去重 `email_hmac`；
+   * 3. 按 `user_id`、`fingerprint_hmac`（L2）与 `email_hmac` 三重终身去重。
+   */
+  private grantEmailBindBonusInTransaction(input: {
+    userId: string;
+    email?: string;
+    emailHmac?: string;
+    secrets?: WebsiteSecrets;
+    fingerprint?: string;
+    fingerprintHmac?: string | null;
+    antiAbuse?: WebsiteAntiAbuse;
+    clientIp?: string;
+    markNonAnonymous?: boolean;
+    auditReason?: string;
+    now?: Date;
+  }): EmailBonusGrantResult {
+    if (input.markNonAnonymous) {
+      this.database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(input.userId);
+    }
+    const cfg = this.config();
+    const bonusMicro = cfg.emailBindBonusCny > 0 ? money(cfg.emailBindBonusCny) : 0;
+    if (bonusMicro <= 0) {
+      return { grantedCny: 0, alreadyClaimed: false, decision: "disabled_or_zero" };
+    }
+    if (!cfg.enabled || this.globalAvailable() <= 0) {
+      return { grantedCny: 0, alreadyClaimed: false, decision: "platform_unavailable" };
+    }
+    if (input.email !== undefined && !isTrustedBonusEmailDomain(input.email)) {
+      return { grantedCny: 0, alreadyClaimed: false, decision: "untrusted_domain" };
+    }
+    const lookupHmacs = input.emailHmac
+      ? [input.emailHmac]
+      : (input.email && input.secrets ? emailBonusLookupHmacs(input.secrets, input.email) : []);
+    const emailHmac = lookupHmacs[0];
+    if (!emailHmac) {
+      return { grantedCny: 0, alreadyClaimed: false, decision: "untrusted_domain" };
+    }
+    let fingerprintHmac = input.fingerprintHmac !== undefined
+      ? input.fingerprintHmac
+      : (input.secrets ? hmacFingerprint(input.secrets, input.fingerprint) : null);
+    if (!fingerprintHmac) {
+      const trialFpRow = this.database.prepare(
+        "SELECT fingerprint_hmac FROM website_trial_grants WHERE user_id = ? AND fingerprint_hmac IS NOT NULL LIMIT 1",
+      ).get(input.userId) as { fingerprint_hmac: string } | undefined;
+      if (trialFpRow?.fingerprint_hmac) {
+        fingerprintHmac = trialFpRow.fingerprint_hmac;
+      }
+    }
+
+    const existingByUser = this.database.prepare(
+      "SELECT 1 AS hit FROM website_email_bonus_claims WHERE user_id = ? LIMIT 1",
+    ).get(input.userId) as { hit: number } | undefined;
+    if (existingByUser) {
+      return { grantedCny: 0, alreadyClaimed: true, decision: "already_claimed_user" };
+    }
+    // 兼顾新规范键（含 Gmail 点号/googlemail、Proton 三域折叠）与存量历史带点键，100% 向后兼容。
+    for (const candidateHmac of lookupHmacs) {
+      const existingByEmail = this.database.prepare(
+        "SELECT 1 AS hit FROM website_email_bonus_claims WHERE email_hmac = ? LIMIT 1",
+      ).get(candidateHmac) as { hit: number } | undefined;
+      if (existingByEmail) {
+        return { grantedCny: 0, alreadyClaimed: true, decision: "already_claimed_email" };
+      }
+    }
+    if (fingerprintHmac) {
+      const existingByFp = this.database.prepare(
+        "SELECT 1 AS hit FROM website_email_bonus_claims WHERE fingerprint_hmac = ? AND fingerprint_hmac IS NOT NULL LIMIT 1",
+      ).get(fingerprintHmac) as { hit: number } | undefined;
+      if (existingByFp) {
+        return { grantedCny: 0, alreadyClaimed: true, decision: "already_claimed_fingerprint" };
+      }
+    }
+    if (input.antiAbuse) {
+      const networkLimit = input.antiAbuse.checkEmailBonusNetworkLimit({
+        clientIp: input.clientIp,
+        config: cfg.antiAbuse,
+        now: input.now,
+      });
+      if (networkLimit) {
+        return { grantedCny: 0, alreadyClaimed: false, decision: networkLimit };
+      }
+    }
+    const nowIso = (input.now ?? new Date()).toISOString();
+    const inserted = this.database.prepare(
+      "INSERT OR IGNORE INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at, fingerprint_hmac) VALUES (?,?,?,?,?)",
+    ).run(emailHmac, input.userId, bonusMicro, nowIso, fingerprintHmac);
+    if (inserted.changes !== 1) {
+      return { grantedCny: 0, alreadyClaimed: true, decision: "already_claimed_email" };
+    }
+    this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(input.userId);
+    const walletRow = this.database.prepare("SELECT granted FROM website_wallets WHERE user_id = ?").get(input.userId) as { granted: number };
+    const beforeGranted = walletRow.granted;
+    const afterGranted = beforeGranted + bonusMicro;
+    this.database.prepare("UPDATE website_wallets SET granted = ? WHERE user_id = ?").run(afterGranted, input.userId);
+    this.database.prepare(`
+      INSERT OR IGNORE INTO website_wallet_adjustments(
+        id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
+      ) VALUES (?,?,?,?,?,?,?,?)
+    `).run(
+      `email-bind:${emailHmac}`,
+      input.userId,
+      "system:email_bind_bonus",
+      bonusMicro,
+      beforeGranted,
+      afterGranted,
+      input.auditReason ?? "首次绑定邮箱奖励",
+      nowIso,
+    );
+    return { grantedCny: bonusMicro / MONEY_SCALE, alreadyClaimed: false, decision: "granted" };
+  }
+
+  /**
    * 邮箱绑定成功后的原子处理：在单一 BEGIN IMMEDIATE 事务内标记非匿名，
-   * 并按 email_hmac 与 user_id 双重终身去重发放可选绑定奖励（默认 0 元；改绑/并发/注销重绑绝不重发）。
+   * 并按可信域名、折叠 `+tag`/Gmail 点号/Proton 别名后的 email_hmac、user_id、L2 指纹与可选 IP/网段限额发放首次邮箱奖励。
    */
   grantEmailBindBonus(input: {
     userId: string;
-    emailHmac: string;
+    email?: string;
+    emailHmac?: string;
+    secrets?: WebsiteSecrets;
+    fingerprint?: string;
+    fingerprintHmac?: string | null;
+    antiAbuse?: WebsiteAntiAbuse;
+    clientIp?: string;
     markNonAnonymous?: boolean;
-  }): { grantedCny: number; alreadyClaimed: boolean } {
-    return this.transaction(() => {
-      if (input.markNonAnonymous) {
-        this.database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(input.userId);
+    auditReason?: string;
+    now?: Date;
+  }): EmailBonusGrantResult {
+    const result = this.transaction(() => this.grantEmailBindBonusInTransaction(input));
+    if (result.grantedCny > 0 && input.antiAbuse) {
+      input.antiAbuse.recordEmailBonusNetworkGrant({
+        clientIp: input.clientIp,
+        config: this.config().antiAbuse,
+        now: input.now,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * 邮箱 OTP 登录/直注成功后的原子处理：在单一 BEGIN IMMEDIATE 事务内完成
+   * website_accounts 校验/创建 + website_wallets 补齐 + 仅新号触发首次邮箱奖励。
+   * - 仅当 `isNewAccount === true`（`!accounts.get(user.id)`）时评估并发放首奖，防止存量老邮箱/管理员重登误领；
+   * - 被停用/正在注销账号触发 `accounts.ensure()` 抛出 `403 account_unavailable`，调用方须立即清除刚建 session。
+   */
+  provisionEmailAccount(input: {
+    user: { id: string; email: string; emailVerified: boolean };
+    secrets: WebsiteSecrets;
+    fingerprint?: string;
+    antiAbuse?: WebsiteAntiAbuse;
+    clientIp?: string;
+    now?: Date;
+  }): EmailProvisionResult {
+    const result = this.transaction(() => {
+      const existingAccount = this.accounts.get(input.user.id);
+      const isNewAccount = !existingAccount;
+      const account = this.accounts.ensure(input.user);
+      this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(account.userId);
+      this.database.prepare('UPDATE "user" SET isAnonymous=0 WHERE id=?').run(account.userId);
+
+      if (!isNewAccount) {
+        return {
+          account,
+          isNewAccount: false,
+          grantedCny: 0,
+          alreadyClaimed: false,
+          bonusDecision: "disabled_or_zero" as const,
+        };
       }
-      const cfg = this.config();
-      const bonusMicro = cfg.emailBindBonusCny > 0 ? money(cfg.emailBindBonusCny) : 0;
-      if (bonusMicro <= 0) {
-        return { grantedCny: 0, alreadyClaimed: false };
+
+      const normalizedEmail = input.user.emailVerified && typeof input.user.email === "string"
+        ? input.user.email.trim().toLowerCase()
+        : "";
+      if (!normalizedEmail) {
+        return {
+          account,
+          isNewAccount: true,
+          grantedCny: 0,
+          alreadyClaimed: false,
+          bonusDecision: "disabled_or_zero" as const,
+        };
       }
-      const existingByUser = this.database.prepare(
-        "SELECT 1 AS hit FROM website_email_bonus_claims WHERE user_id = ? LIMIT 1",
-      ).get(input.userId) as { hit: number } | undefined;
-      if (existingByUser) {
-        return { grantedCny: 0, alreadyClaimed: true };
-      }
-      const nowIso = new Date().toISOString();
-      const inserted = this.database.prepare(
-        "INSERT OR IGNORE INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at) VALUES (?,?,?,?)",
-      ).run(input.emailHmac, input.userId, bonusMicro, nowIso);
-      if (inserted.changes !== 1) {
-        return { grantedCny: 0, alreadyClaimed: true };
-      }
-      this.database.prepare("INSERT OR IGNORE INTO website_wallets(user_id, granted, charged) VALUES (?,0,0)").run(input.userId);
-      const walletRow = this.database.prepare("SELECT granted FROM website_wallets WHERE user_id = ?").get(input.userId) as { granted: number };
-      const beforeGranted = walletRow.granted;
-      const afterGranted = beforeGranted + bonusMicro;
-      this.database.prepare("UPDATE website_wallets SET granted = ? WHERE user_id = ?").run(afterGranted, input.userId);
-      this.database.prepare(`
-        INSERT OR IGNORE INTO website_wallet_adjustments(
-          id, user_id, admin_user_id, delta_micro_cny, before_granted, after_granted, reason, created_at
-        ) VALUES (?,?,?,?,?,?,?,?)
-      `).run(
-        `email-bind:${input.emailHmac}`,
-        input.userId,
-        "system:email_bind_bonus",
-        bonusMicro,
-        beforeGranted,
-        afterGranted,
-        "首次绑定邮箱奖励",
-        nowIso,
-      );
-      return { grantedCny: bonusMicro / MONEY_SCALE, alreadyClaimed: false };
+
+      const bonus = this.grantEmailBindBonusInTransaction({
+        userId: account.userId,
+        email: normalizedEmail,
+        secrets: input.secrets,
+        fingerprint: input.fingerprint,
+        antiAbuse: input.antiAbuse,
+        clientIp: input.clientIp,
+        auditReason: "首次邮箱注册奖励",
+        now: input.now,
+      });
+      return {
+        account,
+        isNewAccount: true,
+        grantedCny: bonus.grantedCny,
+        alreadyClaimed: bonus.alreadyClaimed,
+        bonusDecision: bonus.decision,
+      };
     });
+    if (result.grantedCny > 0 && input.antiAbuse) {
+      input.antiAbuse.recordEmailBonusNetworkGrant({
+        clientIp: input.clientIp,
+        config: this.config().antiAbuse,
+        now: input.now,
+      });
+    }
+    return result;
   }
 
   view(userId: string) {
@@ -946,14 +1134,15 @@ export class WebsiteBilling {
     const grantRow = this.database.prepare("SELECT decision, granted_micro_cny FROM website_trial_grants WHERE user_id=?").get(userId) as { decision: TrialGrantDecision; granted_micro_cny: number } | undefined;
     const deniedReason = grantRow && (row?.granted ?? 0) === 0 ? trialGrantDecisionReason(grantRow.decision) : undefined;
     const cfg = this.config();
+    const platformAvailable = cfg.enabled && this.globalAvailable() > 0;
     return {
       grantedCny: (row?.granted ?? 0) / MONEY_SCALE,
       spentCny: (row?.charged ?? 0) / MONEY_SCALE,
       reservedCny: hold / MONEY_SCALE,
       availableCny: Math.max(0, (row?.granted ?? 0) - (row?.charged ?? 0) - hold) / MONEY_SCALE,
       reconciliationPending: unknown > 0,
-      platformAvailable: cfg.enabled && this.globalAvailable() > 0,
-      ...(cfg.emailBindBonusCny > 0 ? { emailBindBonusCny: cfg.emailBindBonusCny } : {}),
+      platformAvailable,
+      ...(platformAvailable && cfg.emailBindBonusCny > 0 ? { emailBindBonusCny: cfg.emailBindBonusCny } : {}),
       ...(deniedReason && grantRow ? { trialGrant: { decision: grantRow.decision, reason: deniedReason } } : {}),
     };
   }
@@ -1008,6 +1197,9 @@ export class WebsiteBilling {
         const cfg = this.config();
         const globalAvail = this.globalAvailable();
         if (!cfg.enabled || globalAvail <= 0) {
+          if (input.category === "background_auxiliary") {
+            throw new ModelProviderHttpError("平台免费预算暂时不可用，已跳过后台辅助任务。", 402, "background_quota_skipped");
+          }
           throw new ModelProviderHttpError("平台免费预算暂时不可用。已保存内容仍可阅读，可以配置个人 API Key 继续使用。", 402, "quota_exhausted");
         }
         const userAvail = money(this.view(input.userId).availableCny);
@@ -1070,8 +1262,11 @@ export class WebsiteBilling {
         }
       }
 
-      this.database.prepare("INSERT INTO website_calls(id,user_id,source,model,state,reserved,created_at,is_test) VALUES (?,?,?,?,'started',?,?,?)")
-        .run(id, input.userId, input.source, input.model, reserveMicroCny, new Date().toISOString(), this.options.testRunId ? 1 : 0);
+      const initialGlobalHold = isBillablePlatform && allowPersonalOverrun && input.inputCost > reserveMicroCny
+        ? input.inputCost
+        : null;
+      this.database.prepare("INSERT INTO website_calls(id,user_id,source,model,state,reserved,supplier_actual,created_at,is_test) VALUES (?,?,?,?,'started',?,?,?,?)")
+        .run(id, input.userId, input.source, input.model, reserveMicroCny, initialGlobalHold, new Date().toISOString(), this.options.testRunId ? 1 : 0);
       if (input.requestRecord) {
         this.record({
           ...input.requestRecord,
@@ -1097,23 +1292,30 @@ export class WebsiteBilling {
     });
   }
 
-  /** 第三层流式实时兜底：严格模式下超额立即抛出 budget_stopped 切断流，宽松模式豁免个人钱包中途掐断（仍受全站预算保护）。仅更新 website_calls.reserved，不写中间态审计事件。 */
+  /** 第三层流式实时兜底：严格模式下超额立即抛出 budget_stopped 切断流，宽松模式豁免个人钱包中途掐断但严格受全站预算保护。仅更新 website_calls.reserved / supplier_actual，不写中间态审计事件。 */
   reserve(id: string, estimate: number, allowPersonalOverrun = false): void {
     this.transaction(() => {
       const call = this.call(id);
-      if (call.state !== "started" || call.source === "personal" || call.is_test || estimate <= call.reserved) return;
-      const delta = estimate - call.reserved;
-      if (!this.config().enabled || this.globalAvailable() <= 0 || (!allowPersonalOverrun && delta > this.globalAvailable())) {
+      if (call.state !== "started" || call.source === "personal" || call.is_test) return;
+      const currentGlobalHold = Math.max(call.supplier_actual ?? 0, call.reserved);
+      if (estimate <= call.reserved && estimate <= currentGlobalHold) return;
+      const globalDelta = Math.max(0, estimate - currentGlobalHold);
+      const globalAvail = this.globalAvailable();
+      if (!this.config().enabled || globalAvail <= 0 || globalDelta > globalAvail) {
         throw new ModelProviderHttpError("平台免费预算暂时不可用，已停止本次生成。", 402, "budget_stopped");
       }
       if (allowPersonalOverrun) {
         const userAvail = money(this.view(call.user_id).availableCny);
-        const nextReserved = call.reserved + Math.min(delta, userAvail);
-        if (nextReserved > call.reserved) {
-          this.database.prepare("UPDATE website_calls SET reserved=? WHERE id=? AND state='started'").run(nextReserved, id);
+        const userDelta = Math.max(0, estimate - call.reserved);
+        const nextReserved = call.reserved + Math.min(userDelta, userAvail);
+        const nextGlobalHold = Math.max(currentGlobalHold, estimate, nextReserved);
+        if (nextReserved > call.reserved || nextGlobalHold > (call.supplier_actual ?? 0)) {
+          this.database.prepare("UPDATE website_calls SET reserved=?, supplier_actual=? WHERE id=? AND state='started'")
+            .run(nextReserved, nextGlobalHold, id);
         }
         return;
       }
+      const delta = estimate - call.reserved;
       const userAvail = money(this.view(call.user_id).availableCny);
       if (userAvail <= 0 || delta > userAvail) {
         throw new ModelProviderHttpError("免费体验额度已用完，已停止本次生成。", 402, "budget_stopped");
@@ -1196,7 +1398,9 @@ export class WebsiteBilling {
       const reasonDetail = (error instanceof ModelProviderHttpError || error instanceof WebsiteError)
         ? sanitizeSensitiveText(error.message, 120)
         : undefined;
-      this.record({ ...requestRecord, status: "local_rejected", reasonCode, ...(reasonDetail ? { reasonDetail } : {}), completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 });
+      this.transaction(() => {
+        this.record({ ...requestRecord, status: "local_rejected", reasonCode, ...(reasonDetail ? { reasonDetail } : {}), completedAt: new Date().toISOString(), amountBasis: "not_sent", reservedCny: 0 });
+      });
       this.flushAudit();
       throw error;
     }
@@ -1207,7 +1411,11 @@ export class WebsiteBilling {
     const terminal = request.status !== "started" || request.usageFinal;
     if (!terminal) return; // Streaming estimates reserve funds; audit only durable lifecycle/usage transitions.
     const record = { ...existing, ...request, ...(amount ? { userSettlementAmount: amount } : {}), ...(supplierAmount ? { supplierUsageAmount: supplierAmount } : {}) };
-    if (request.status === "local_rejected") { this.record(record); this.flushAudit(); return; }
+    if (request.status === "local_rejected") {
+      this.transaction(() => this.record(record));
+      this.flushAudit();
+      return;
+    }
     if (terminal) {
       // 第三层流式兜底主动掐断：按触顶实耗或保守估算直接封顶结算（余额归零），不再标记为 unknown 挂账。
       if (request.status === "budget_stopped") {
@@ -1217,7 +1425,9 @@ export class WebsiteBilling {
         const supplierCapped = isEstimated ? undefined : (supplierAmount?.microCny ?? cappedActual);
         const userSettlementAmount = amount ?? (existing.fundingSource === "platform" ? amountFromMicroCny(cappedActual, true) : undefined);
         if (call.state === "settled") {
-          this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}), budgetStopped: true });
+          this.transaction(() => {
+            this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}), budgetStopped: true });
+          });
         } else {
           this.settle(
             request.physicalRequestId,
@@ -1236,7 +1446,9 @@ export class WebsiteBilling {
         const estActual = amount?.microCny ?? (existing.fundingSource === "platform" ? Math.max(call.reserved, Math.round(estimatedBudgetStopCost ?? 0)) : 0);
         const userSettlementAmount = amount ?? (existing.fundingSource === "platform" ? amountFromMicroCny(estActual, true) : undefined);
         if (call.state === "settled") {
-          this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}) });
+          this.transaction(() => {
+            this.record({ ...this.metadata(request.physicalRequestId), ...request, ...(userSettlementAmount ? { userSettlementAmount } : {}) });
+          });
         } else {
           this.settle(
             request.physicalRequestId,
@@ -1251,9 +1463,14 @@ export class WebsiteBilling {
       }
       // The immutable settlement is written together with its outbox event.
       const actual = request.status === "rejected" ? 0 : amount?.microCny ?? (existing.fundingSource !== "platform" ? 0 : undefined);
-      if (this.call(request.physicalRequestId).state === "settled") this.record({ ...this.metadata(request.physicalRequestId), ...request });
-      else this.settle(request.physicalRequestId, actual, record, request.status === "rejected" ? 0 : supplierAmount?.microCny);
-    } else this.record(record);
+      if (this.call(request.physicalRequestId).state === "settled") {
+        this.transaction(() => this.record({ ...this.metadata(request.physicalRequestId), ...request }));
+      } else {
+        this.settle(request.physicalRequestId, actual, record, request.status === "rejected" ? 0 : supplierAmount?.microCny);
+      }
+    } else {
+      this.transaction(() => this.record(record));
+    }
     this.flushAudit();
   }
   reservePhysical(request: PhysicalRequestRecord, estimate: number, allowPersonalOverrun = false): void {
@@ -1346,6 +1563,107 @@ export class WebsiteBilling {
   recordServiceOperation(record: Record<string, unknown>): void {
     this.transaction(() => this.record(record)); this.flushAudit();
   }
+
+  /**
+   * 线上官方 MinerU API 解析独立准入门禁（与平台聊天余额完全解耦，绝不误杀自带个人 Key 但聊天余额为 ¥0 的用户）：
+   * - 按账号身份区分近 24h 解析次数上限（访客默认 3 次 / 已绑邮箱默认 15 次）+ 全站近 24h 上限（默认 200 次）；
+   * - 支持环境变量 CLEW_MINERU_ENABLED / CLEW_MINERU_GUEST_DAILY_LIMIT / CLEW_MINERU_EMAIL_DAILY_LIMIT / CLEW_MINERU_GLOBAL_DAILY_LIMIT 覆盖（0 表示不限）；
+   * - 同一 BEGIN IMMEDIATE 事务内原子校验并落库 started 记录，彻底杜绝并发抢跑。
+   */
+  admitParserOperation(
+    userId: string,
+    providerId: string | undefined,
+    record: Record<string, unknown>,
+    now: Date = new Date(),
+  ): { allowed: true } | { allowed: false; code: "parser_disabled" | "parser_guest_quota" | "parser_user_quota" | "parser_global_quota"; message: string; retryable: boolean } {
+    const shouldGate = providerId === "mineru-api" && !this.options.testRunId;
+    if (!shouldGate) {
+      this.recordServiceOperation(record);
+      return { allowed: true };
+    }
+    const enabledRaw = process.env.CLEW_MINERU_ENABLED?.trim().toLowerCase();
+    if (enabledRaw === "0" || enabledRaw === "false" || enabledRaw === "off") {
+      return {
+        allowed: false,
+        code: "parser_disabled",
+        message: "线上文档解析服务已暂时关闭，请稍后再试。",
+        retryable: true,
+      };
+    }
+    const parseNonNegInt = (raw: string | undefined, fallback: number): number => {
+      if (!raw?.trim()) return fallback;
+      const n = Number.parseInt(raw.trim(), 10);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    const guestLimit = parseNonNegInt(process.env.CLEW_MINERU_GUEST_DAILY_LIMIT, 3);
+    const emailLimit = parseNonNegInt(process.env.CLEW_MINERU_EMAIL_DAILY_LIMIT, 15);
+    const globalLimit = parseNonNegInt(process.env.CLEW_MINERU_GLOBAL_DAILY_LIMIT, 200);
+
+    const windowStartIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const outcome = this.transaction((): { allowed: true } | { allowed: false; code: "parser_guest_quota" | "parser_user_quota" | "parser_global_quota"; message: string; retryable: boolean } => {
+      this.accounts.requireActive(userId);
+      let isEmailVerified = false;
+      try {
+        const uRow = this.database.prepare('SELECT COALESCE(emailVerified, 0) AS verified FROM "user" WHERE id = ? LIMIT 1').get(userId) as { verified?: number } | undefined;
+        isEmailVerified = Boolean(uRow?.verified);
+      } catch {
+        isEmailVerified = false;
+      }
+      const userLimit = isEmailVerified ? emailLimit : guestLimit;
+      if (userLimit > 0) {
+        const userRow = this.database.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM website_physical_requests
+          WHERE user_id = ?
+            AND created_at >= ?
+            AND funding_source = 'infrastructure'
+            AND test_run_id IS NULL
+            AND record_kind = 'parser_operation'
+            AND model = 'mineru-api'
+            AND status IN ('started', 'completed', 'unknown')
+        `).get(userId, windowStartIso) as { cnt: number };
+        if ((userRow?.cnt ?? 0) >= userLimit) {
+          return isEmailVerified
+            ? {
+                allowed: false,
+                code: "parser_user_quota",
+                message: `今日文档解析次数已达上限（每 24 小时 ${userLimit} 份），请明日再试。`,
+                retryable: false,
+              }
+            : {
+                allowed: false,
+                code: "parser_guest_quota",
+                message: `访客每 24 小时最多可解析 ${userLimit} 份文档，绑定邮箱后可提升至 ${emailLimit} 份，或明日再试。`,
+                retryable: false,
+              };
+        }
+      }
+      if (globalLimit > 0) {
+        const globalRow = this.database.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM website_physical_requests
+          WHERE funding_source = 'infrastructure'
+            AND test_run_id IS NULL
+            AND record_kind = 'parser_operation'
+            AND created_at >= ?
+            AND model = 'mineru-api'
+            AND status IN ('started', 'completed', 'unknown')
+        `).get(windowStartIso) as { cnt: number };
+        if ((globalRow?.cnt ?? 0) >= globalLimit) {
+          return {
+            allowed: false,
+            code: "parser_global_quota",
+            message: "今日全站文档解析服务配额已达上限，请稍后再试。",
+            retryable: true,
+          };
+        }
+      }
+      this.record(record);
+      return { allowed: true };
+    });
+    if (outcome.allowed) this.flushAudit();
+    return outcome;
+  }
   flushAudit(): boolean {
     if (!this.audit) return false;
     try {
@@ -1359,7 +1677,7 @@ export class WebsiteBilling {
   }
   requests(filters: UsageAuditFilters = {}): unknown[] {
     if (this.audit) { this.flushAudit(); return this.audit.list(filters); }
-    const { whereSql, params } = buildUsageWhereClause(filters);
+    const { whereSql, params } = buildUsageWhereClause(filters, "id");
     return (this.database.prepare(`SELECT payload FROM website_physical_requests ${whereSql} ORDER BY rowid DESC`).all(...params) as { payload: string }[])
       .map(row => JSON.parse(row.payload));
   }
@@ -1398,8 +1716,17 @@ export class WebsiteBilling {
   }
   requestsPage(
     filters: UsageAuditFilters = {},
-    options: { limit?: number; cursor?: string } = {},
-  ): { requests: unknown[]; total: number; nextCursor: string | null; hasMore: boolean } {
+    options: { limit?: number; cursor?: string; page?: number } = {},
+  ): {
+    requests: unknown[];
+    total: number;
+    nextCursor: string | null;
+    hasMore: boolean;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+    summary: UsagePageSummary;
+  } {
     const limit = options.limit ?? 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw new WebsiteError(400, "invalid_request", "limit 必须在 1 到 500 之间。");
@@ -1421,17 +1748,76 @@ export class WebsiteBilling {
 
     if (this.audit) {
       this.flushAudit();
-      const page = this.audit.listPage(filters, { limit, cursorRowId });
+      const page = this.audit.listPage(filters, { limit, cursorRowId, page: options.page });
+      const summary = this.audit.summarizeFiltered(filters);
       return {
         requests: page.items,
         total: page.total,
         nextCursor: encodeUsageCursor(page.lastRowId),
         hasMore: page.hasMore,
+        page: page.page,
+        pageSize: page.pageSize,
+        totalPages: page.totalPages,
+        summary,
       };
     }
 
-    const { whereSql, params, clauses } = buildUsageWhereClause(filters);
-    const total = (this.database.prepare(`SELECT COUNT(*) AS n FROM website_physical_requests ${whereSql}`).get(...params) as { n: number }).n;
+    const { whereSql, params, clauses } = buildUsageWhereClause(filters, "id");
+    const sumRow = this.database.prepare(`
+      SELECT
+        COUNT(*) AS total_requests,
+        COALESCE(SUM(CASE WHEN status IN ('completed', 'budget_stopped', 'aborted_estimated') THEN 1 ELSE 0 END), 0) AS completed_requests,
+        COALESCE(SUM(COALESCE(supplier_micro_cny, 0)), 0) AS supplier_micro,
+        COALESCE(SUM(COALESCE(user_charged_micro_cny, 0)), 0) AS user_micro,
+        COALESCE(SUM(CASE WHEN funding_source = 'platform' AND test_run_id IS NULL AND supplier_micro_cny IS NOT NULL THEN supplier_micro_cny - COALESCE(user_charged_micro_cny, 0) ELSE 0 END), 0) AS diff_micro,
+        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+        COALESCE(SUM(COALESCE(cache_hit_tokens, 0)), 0) AS cache_hit_tokens,
+        COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
+        COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_count
+      FROM website_physical_requests ${whereSql}
+    `).get(...params) as {
+      total_requests: number;
+      completed_requests: number;
+      supplier_micro: number;
+      user_micro: number;
+      diff_micro: number;
+      input_tokens: number;
+      cache_hit_tokens: number;
+      output_tokens: number;
+      unknown_count: number;
+    };
+    const total = sumRow?.total_requests ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const summary: UsagePageSummary = {
+      requests: total,
+      completedRequests: sumRow?.completed_requests ?? 0,
+      supplierSpendCny: Math.round(sumRow?.supplier_micro ?? 0) / MONEY_SCALE,
+      userChargedCny: Math.round(sumRow?.user_micro ?? 0) / MONEY_SCALE,
+      platformDifferenceCny: Math.round(sumRow?.diff_micro ?? 0) / MONEY_SCALE,
+      inputTokens: sumRow?.input_tokens ?? 0,
+      cacheHitTokens: sumRow?.cache_hit_tokens ?? 0,
+      outputTokens: sumRow?.output_tokens ?? 0,
+      pendingCount: sumRow?.unknown_count ?? 0,
+    };
+
+    if (options.page !== undefined && cursorRowId === undefined) {
+      const page = Math.min(Math.max(1, options.page), totalPages);
+      const offset = (page - 1) * limit;
+      const rows = this.database.prepare(
+        `SELECT rowid AS row_id, payload FROM website_physical_requests ${whereSql} ORDER BY rowid DESC LIMIT ? OFFSET ?`,
+      ).all(...params, limit, offset) as Array<{ row_id: number; payload: string }>;
+      const hasMore = page < totalPages;
+      return {
+        requests: rows.map((row) => JSON.parse(row.payload)),
+        total,
+        nextCursor: encodeUsageCursor(hasMore ? (rows.at(-1)?.row_id ?? null) : null),
+        hasMore,
+        page,
+        pageSize: limit,
+        totalPages,
+        summary,
+      };
+    }
 
     const pageWhere = [...clauses];
     const pageParams = [...params];
@@ -1450,28 +1836,522 @@ export class WebsiteBilling {
       total,
       nextCursor: encodeUsageCursor(lastRowId),
       hasMore,
+      page: 1,
+      pageSize: limit,
+      totalPages,
+      summary,
     };
   }
-  costMetrics(options: { days?: number; source?: string; now?: Date } = {}): CostMetricsReport {
-    const rawDays = options.days ?? 7;
-    if (rawDays !== 1 && rawDays !== 7 && rawDays !== 30) {
-      throw new WebsiteError(400, "invalid_request", "days 仅支持 1、7 或 30。");
+  requestsGroupedByTask(
+    filters: UsageAuditFilters = {},
+    options: { page?: number; pageSize?: number } = {},
+  ): { groups: UsageTaskGroupRow[]; total: number; page: number; pageSize: number; totalPages: number; summary: UsagePageSummary } {
+    const page = options.page ?? 1;
+    const pageSize = Math.min(100, Math.max(1, options.pageSize ?? 30));
+    if (this.audit) {
+      this.flushAudit();
+      const grouped = this.audit.listGroupedByTask(filters, { page, pageSize });
+      const summary = this.audit.summarizeFiltered(filters);
+      return { ...grouped, summary };
+    }
+    // Fallback when running without external usage-audit DB.
+    const { whereSql, params, clauses } = buildUsageWhereClause(filters, "id");
+    const countRow = this.database.prepare(
+      `SELECT COUNT(DISTINCT COALESCE(NULLIF(task_id, ''), id)) AS n FROM website_physical_requests ${whereSql}`,
+    ).get(...params) as { n: number };
+    const total = countRow?.n ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const offset = (safePage - 1) * pageSize;
+    const groupRows = this.database.prepare(`
+      SELECT
+        COALESCE(NULLIF(task_id, ''), id) AS group_key,
+        MAX(task_id) AS task_id,
+        MAX(user_id) AS user_id,
+        MIN(created_at) AS first_created_at,
+        MAX(created_at) AS last_created_at,
+        COUNT(*) AS request_count,
+        COALESCE(SUM(CASE WHEN status IN ('completed', 'budget_stopped', 'aborted_estimated') THEN 1 ELSE 0 END), 0) AS completed_count,
+        COALESCE(SUM(CASE WHEN status IN ('failed', 'rejected', 'unknown') THEN 1 ELSE 0 END), 0) AS failed_count,
+        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+        COALESCE(SUM(COALESCE(cache_hit_tokens, 0)), 0) AS cache_hit_tokens,
+        COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
+        COALESCE(SUM(COALESCE(supplier_micro_cny, 0)), 0) AS supplier_micro,
+        COALESCE(SUM(COALESCE(user_charged_micro_cny, 0)), 0) AS user_micro,
+        MAX(rowid) AS latest_rowid
+      FROM website_physical_requests ${whereSql}
+      GROUP BY group_key
+      ORDER BY latest_rowid DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, pageSize, offset) as Array<{
+      group_key: string; task_id: string | null; user_id: string; first_created_at: string | null; last_created_at: string | null;
+      request_count: number; completed_count: number; failed_count: number;
+      input_tokens: number; cache_hit_tokens: number; output_tokens: number; supplier_micro: number; user_micro: number;
+    }>;
+    const detailsByKey = new Map<string, Array<Record<string, any>>>();
+    if (groupRows.length > 0) {
+      const taskGroupIds = [...new Set(groupRows.map((g) => g.task_id).filter((id): id is string => Boolean(id)))];
+      const standaloneReqIds = [...new Set(groupRows.filter((g) => !g.task_id).map((g) => g.group_key))];
+      const keyMatchers: string[] = [];
+      const detailParams: Array<string | number> = [];
+      if (taskGroupIds.length > 0) {
+        keyMatchers.push(`task_id IN (${taskGroupIds.map(() => "?").join(", ")})`);
+        detailParams.push(...taskGroupIds);
+      }
+      if (standaloneReqIds.length > 0) {
+        keyMatchers.push(`((task_id IS NULL OR task_id = '') AND id IN (${standaloneReqIds.map(() => "?").join(", ")}))`);
+        detailParams.push(...standaloneReqIds);
+      }
+      const detailClauses = [`(${keyMatchers.join(" OR ")})`, ...clauses];
+      detailParams.push(...params);
+      const detailRows = this.database.prepare(`
+        SELECT COALESCE(NULLIF(task_id, ''), id) AS group_key, payload
+        FROM website_physical_requests
+        WHERE ${detailClauses.join(" AND ")}
+        ORDER BY rowid DESC
+      `).all(...detailParams) as Array<{ group_key: string; payload: string }>;
+      for (const d of detailRows) {
+        let arr = detailsByKey.get(d.group_key);
+        if (!arr) { arr = []; detailsByKey.set(d.group_key, arr); }
+        arr.push(JSON.parse(d.payload) as Record<string, any>);
+      }
+    }
+    const groups: UsageTaskGroupRow[] = groupRows.map((g) => {
+      const reqs = detailsByKey.get(g.group_key) ?? [];
+      const statuses = [...new Set(reqs.map((r) => String(r.status || "unknown")))];
+      return {
+        groupKey: g.group_key,
+        taskId: g.task_id || null,
+        userId: g.user_id,
+        startedAt: g.first_created_at ?? "",
+        lastCreatedAt: g.last_created_at ?? "",
+        requestCount: g.request_count,
+        completedCount: g.completed_count,
+        failedCount: g.failed_count,
+        purposes: [...new Set(reqs.map((r) => String(r.purpose || r.recordKind || "unknown")))],
+        models: [...new Set(reqs.map((r) => String(r.returnedModel || r.requestedModel || "unknown")))],
+        fundingSources: [...new Set(reqs.map((r) => String(r.fundingSource || "unknown")))],
+        statuses,
+        totalInputTokens: g.input_tokens,
+        totalCacheHitTokens: g.cache_hit_tokens,
+        totalOutputTokens: g.output_tokens,
+        totalSpendCny: Math.round(g.supplier_micro) / MONEY_SCALE,
+        totalUserChargedCny: Math.round(g.user_micro) / MONEY_SCALE,
+        hasAnomalyStatus: g.failed_count > 0 || statuses.some((s) => s !== "completed"),
+        requests: reqs,
+      };
+    });
+    const summary = this.requestsPage(filters, { limit: 1 }).summary;
+    return { groups, total, page: safePage, pageSize, totalPages, summary };
+  }
+  findUserIdsByTaskOrRequest(q: string, limit = 100): string[] {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.findUserIdsByTaskOrRequest(q, limit);
+    }
+    const clean = q.trim().toLowerCase();
+    if (!clean || clean.length < 3) return [];
+    const rows = this.database.prepare(
+      "SELECT DISTINCT user_id FROM website_physical_requests WHERE INSTR(LOWER(id), ?) > 0 OR INSTR(LOWER(COALESCE(task_id, '')), ?) > 0 LIMIT ?",
+    ).all(clean, clean, limit) as Array<{ user_id: string }>;
+    return rows.map((r) => r.user_id).filter(Boolean);
+  }
+  findTaskIdsByRequestId(q: string, limit = 100): string[] {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.findTaskIdsByRequestId(q, limit);
+    }
+    const clean = q.trim().toLowerCase();
+    if (!clean || clean.length < 3) return [];
+    const rows = this.database.prepare(
+      "SELECT DISTINCT task_id FROM website_physical_requests WHERE task_id IS NOT NULL AND task_id != '' AND INSTR(LOWER(id), ?) > 0 LIMIT ?",
+    ).all(clean, limit) as Array<{ task_id: string }>;
+    return rows.map((r) => r.task_id).filter(Boolean);
+  }
+  searchRequests(q: string, limit = 8, resolvedUserIds: string[] = []) {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.searchRequests(q, limit, resolvedUserIds);
+    }
+    const clean = q.trim().toLowerCase();
+    if (!clean) return [];
+    const subClauses = [
+      "INSTR(LOWER(id), ?) > 0",
+      "INSTR(LOWER(COALESCE(task_id, '')), ?) > 0",
+      "INSTR(LOWER(COALESCE(model, '')), ?) > 0",
+      "INSTR(LOWER(COALESCE(user_id, '')), ?) > 0",
+    ];
+    const params: Array<string | number> = [clean, clean, clean, clean];
+    if (resolvedUserIds.length > 0) {
+      const capped = resolvedUserIds.slice(0, 100);
+      subClauses.push(`user_id IN (${capped.map(() => "?").join(", ")})`);
+      params.push(...capped);
+    }
+    params.push(limit);
+    const rows = this.database.prepare(`
+      SELECT id AS request_id, user_id, task_id, model, purpose, funding_source, status, user_charged_micro_cny, created_at
+      FROM website_physical_requests
+      WHERE ${subClauses.join(" OR ")}
+      ORDER BY rowid DESC LIMIT ?
+    `).all(...params) as Array<{
+      request_id: string; user_id: string; task_id: string | null; model: string;
+      purpose: string | null; funding_source: string | null; status: string | null; user_charged_micro_cny: number | null; created_at: string | null;
+    }>;
+    return rows.map((r) => ({
+      physicalRequestId: r.request_id,
+      userId: r.user_id,
+      taskId: r.task_id,
+      model: r.model,
+      purpose: r.purpose,
+      fundingSource: r.funding_source,
+      status: r.status ?? "unknown",
+      userChargedCny: Math.round(r.user_charged_micro_cny ?? 0) / MONEY_SCALE,
+      createdAt: r.created_at,
+      matchedBy: r.request_id.toLowerCase().includes(clean)
+        ? "requestId"
+        : (r.task_id ?? "").toLowerCase().includes(clean)
+          ? "taskId"
+          : (r.model ?? "").toLowerCase().includes(clean)
+            ? "model"
+            : "userId",
+    }));
+  }
+  userUsageSummary(userId: string) {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.userUsageSummary(userId);
+    }
+    const totals = this.database.prepare(`
+      SELECT
+        COUNT(*) AS total_requests,
+        COALESCE(SUM(CASE WHEN status IN ('completed', 'budget_stopped', 'aborted_estimated') THEN 1 ELSE 0 END), 0) AS completed_requests,
+        COALESCE(SUM(CASE WHEN status IN ('failed', 'rejected', 'unknown') THEN 1 ELSE 0 END), 0) AS failed_requests,
+        COALESCE(SUM(CASE WHEN funding_source = 'platform' THEN 1 ELSE 0 END), 0) AS platform_requests,
+        COALESCE(SUM(CASE WHEN funding_source = 'personal' THEN 1 ELSE 0 END), 0) AS personal_requests,
+        COALESCE(SUM(CASE WHEN funding_source = 'subscription' THEN 1 ELSE 0 END), 0) AS subscription_requests,
+        COALESCE(SUM(CASE WHEN funding_source = 'infrastructure' OR record_kind IS NOT NULL THEN 1 ELSE 0 END), 0) AS infra_requests,
+        COALESCE(SUM(COALESCE(supplier_micro_cny, 0)), 0) AS supplier_micro,
+        COALESCE(SUM(COALESCE(user_charged_micro_cny, 0)), 0) AS user_micro,
+        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS input_tokens,
+        COALESCE(SUM(COALESCE(cache_hit_tokens, 0)), 0) AS cache_hit_tokens,
+        COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens
+      FROM website_physical_requests
+      WHERE user_id = ? AND test_run_id IS NULL
+    `).get(userId) as Record<string, number>;
+    const inputTokens = totals?.input_tokens ?? 0;
+    const cacheHitTokens = totals?.cache_hit_tokens ?? 0;
+    return {
+      totalRequests: totals?.total_requests ?? 0,
+      completedRequests: totals?.completed_requests ?? 0,
+      failedRequests: totals?.failed_requests ?? 0,
+      platformRequests: totals?.platform_requests ?? 0,
+      personalRequests: totals?.personal_requests ?? 0,
+      subscriptionRequests: totals?.subscription_requests ?? 0,
+      infraRequests: totals?.infra_requests ?? 0,
+      totalSupplierSpendCny: Math.round(totals?.supplier_micro ?? 0) / MONEY_SCALE,
+      totalUserChargedCny: Math.round(totals?.user_micro ?? 0) / MONEY_SCALE,
+      totalInputTokens: inputTokens,
+      totalCacheHitTokens: cacheHitTokens,
+      totalOutputTokens: totals?.output_tokens ?? 0,
+      weightedCacheHitRate: inputTokens > 0 ? cacheHitTokens / inputTokens : 0,
+      byPurpose: [],
+      byModel: [],
+      dailySeries: [],
+    };
+  }
+  callStatusBreakdown(fromIso: string, toIso: string): Array<{ status: string; reasonCode: string | null; count: number }> {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.callStatusBreakdown(fromIso, toIso);
+    }
+    return (this.database.prepare(`
+      SELECT COALESCE(status, 'unknown') AS status, reason_code, COUNT(*) AS count
+      FROM website_physical_requests
+      WHERE test_run_id IS NULL AND created_at >= ? AND created_at <= ?
+      GROUP BY status, reason_code
+      ORDER BY count DESC LIMIT 30
+    `).all(fromIso, toIso) as Array<{ status: string; reason_code: string | null; count: number }>).map((r) => ({
+      status: r.status,
+      reasonCode: r.reason_code,
+      count: r.count,
+    }));
+  }
+  historicalForegroundQuestionCountsByUser(fromIso: string, toIso: string): Map<string, number> {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.historicalForegroundQuestionCountsByUser(fromIso, toIso);
+    }
+    const out = new Map<string, number>();
+    const placeholders = FOREGROUND_QA_PURPOSES.map(() => "?").join(", ");
+    const rows = this.database.prepare(`
+      SELECT user_id, COUNT(*) AS n
+      FROM website_physical_requests
+      WHERE test_run_id IS NULL
+        AND record_kind IS NULL
+        AND status != 'local_rejected'
+        AND purpose IN (${placeholders})
+        AND created_at >= ? AND created_at <= ?
+      GROUP BY user_id
+    `).all(...FOREGROUND_QA_PURPOSES, fromIso, toIso) as Array<{ user_id: string; n: number }>;
+    for (const r of rows) {
+      if (r.user_id && r.n > 0) out.set(r.user_id, r.n);
+    }
+    return out;
+  }
+  firstUsageDayByUser(toIso: string): Map<string, string> {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.firstUsageDayByUser(toIso);
+    }
+    const out = new Map<string, string>();
+    const rows = this.database.prepare(`
+      SELECT user_id, MIN(substr(created_at, 1, 10)) AS first_day
+      FROM website_physical_requests
+      WHERE test_run_id IS NULL AND created_at IS NOT NULL AND created_at <= ?
+      GROUP BY user_id
+    `).all(toIso) as Array<{ user_id: string; first_day: string | null }>;
+    for (const r of rows) {
+      if (r.user_id && r.first_day) out.set(r.user_id, r.first_day);
+    }
+    return out;
+  }
+  historicalDailyUsageActivity(fromDay: string, toDay: string): Map<string, { users: Set<string>; requests: number }> {
+    if (this.audit) {
+      this.flushAudit();
+      return this.audit.historicalDailyUsageActivity(fromDay, toDay);
+    }
+    const out = new Map<string, { users: Set<string>; requests: number }>();
+    const iter = this.database.prepare(`
+      SELECT substr(created_at, 1, 10) AS day_utc, user_id, COUNT(*) AS n
+      FROM website_physical_requests
+      WHERE test_run_id IS NULL AND created_at >= ? AND created_at <= ?
+      GROUP BY day_utc, user_id
+    `).iterate(`${fromDay}T00:00:00.000Z`, `${toDay}T23:59:59.999Z`) as IterableIterator<{ day_utc: string; user_id: string; n: number }>;
+    for (const row of iter) {
+      let bucket = out.get(row.day_utc);
+      if (!bucket) { bucket = { users: new Set(), requests: 0 }; out.set(row.day_utc, bucket); }
+      bucket.users.add(row.user_id);
+      bucket.requests += row.n;
+    }
+    return out;
+  }
+  listBillingAdjustments(options: { userId?: string; kind?: string; page?: number; pageSize?: number } = {}): {
+    items: AdminBillingAdjustmentRow[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  } {
+    const pageSize = Math.min(100, Math.max(1, options.pageSize ?? 30));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.userId) {
+      where.push("c.user_id = ?");
+      params.push(options.userId);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const uFlags = this.userTableFlags();
+    const emailSelect = uFlags.exists && uFlags.hasEmail
+      ? (uFlags.hasEmailVerified ? "CASE WHEN u.emailVerified THEN u.email ELSE NULL END" : "u.email")
+      : "NULL";
+    const userJoin = uFlags.exists ? 'LEFT JOIN "user" u ON u.id = c.user_id' : "";
+    const rawRows = this.database.prepare(`
+      SELECT
+        adj.id,
+        adj.request_id AS requestId,
+        adj.evidence,
+        adj.amount_cny AS amountCny,
+        adj.created_at AS createdAt,
+        c.user_id AS userId,
+        c.model AS model,
+        ${emailSelect} AS accountEmail
+      FROM website_billing_adjustments adj
+      LEFT JOIN website_calls c ON c.id = adj.request_id
+      ${userJoin}
+      ${whereSql}
+      ORDER BY adj.created_at DESC, adj.rowid DESC
+    `).all(...params) as Array<{
+      id: string;
+      requestId: string;
+      evidence: string;
+      amountCny: string;
+      createdAt: string;
+      userId: string | null;
+      model: string | null;
+      accountEmail: string | null;
+    }>;
+
+    const mapped: AdminBillingAdjustmentRow[] = rawRows.map((r) => {
+      let kind = "adjustment";
+      let reference = r.evidence;
+      try {
+        const parsed = JSON.parse(r.evidence) as { kind?: unknown; reference?: unknown };
+        if (typeof parsed.kind === "string" && parsed.kind) kind = parsed.kind;
+        if (typeof parsed.reference === "string") reference = parsed.reference;
+      } catch { /* keep raw evidence string */ }
+      return {
+        id: r.id,
+        requestId: r.requestId,
+        userId: r.userId,
+        accountEmail: r.accountEmail,
+        model: r.model,
+        kind,
+        reference,
+        amountCny: r.amountCny,
+        createdAt: r.createdAt,
+      };
+    }).filter((item) => !options.kind || options.kind === "all" || item.kind === options.kind);
+
+    const total = mapped.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(1, options.page ?? 1), totalPages);
+    const offset = (page - 1) * pageSize;
+    return {
+      items: mapped.slice(offset, offset + pageSize),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+  listInviteClaims(inviteId: string): AdminInviteClaimRow[] {
+    const trimmed = inviteId.trim();
+    if (!trimmed) throw new WebsiteError(400, "invalid_request", "缺少邀请链接 ID。");
+    const uFlags = this.userTableFlags();
+    const emailExpr = uFlags.exists && uFlags.hasEmail
+      ? (uFlags.hasEmailVerified
+          ? "CASE WHEN a.status NOT IN ('deleted','deleting') AND u.emailVerified THEN u.email ELSE NULL END"
+          : "CASE WHEN a.status NOT IN ('deleted','deleting') AND u.email IS NOT NULL AND u.email != '' THEN u.email ELSE NULL END")
+      : "NULL";
+    const typeExpr = uFlags.exists && uFlags.hasEmail
+      ? (uFlags.hasEmailVerified
+          ? "CASE WHEN a.status IN ('deleted','deleting') THEN 'deleted' WHEN u.emailVerified THEN 'email' ELSE 'guest' END"
+          : "CASE WHEN a.status IN ('deleted','deleting') THEN 'deleted' WHEN u.email IS NOT NULL AND u.email != '' THEN 'email' ELSE 'guest' END")
+      : "CASE WHEN a.status IN ('deleted','deleting') THEN 'deleted' ELSE 'guest' END";
+    const userJoin = uFlags.exists ? 'LEFT JOIN "user" u ON u.id = ic.user_id' : "";
+    const rows = this.database.prepare(`
+      SELECT
+        ic.id,
+        ic.invite_id AS inviteId,
+        ic.user_id AS userId,
+        ic.granted_micro_cny AS grantedMicro,
+        ic.created_at AS claimedAt,
+        COALESCE(a.status, 'deleted') AS status,
+        ${emailExpr} AS email,
+        ${typeExpr} AS accountType,
+        COALESCE(w.charged, 0) AS spentMicro
+      FROM website_invite_claims ic
+      LEFT JOIN website_accounts a ON a.user_id = ic.user_id
+      ${userJoin}
+      LEFT JOIN website_wallets w ON w.user_id = ic.user_id
+      WHERE ic.invite_id = ?
+      ORDER BY ic.created_at DESC
+      LIMIT 200
+    `).all(trimmed) as Array<{
+      id: string;
+      inviteId: string;
+      userId: string;
+      grantedMicro: number;
+      claimedAt: string;
+      status: string;
+      email: string | null;
+      accountType: "email" | "guest" | "deleted";
+      spentMicro: number;
+    }>;
+    const requestCountByUser = new Map<string, number>();
+    if (rows.length > 0) {
+      const uniqueUserIds = [...new Set(rows.map((r) => r.userId))];
+      const placeholders = uniqueUserIds.map(() => "?").join(", ");
+      const callRows = this.database.prepare(`
+        SELECT user_id, COUNT(*) AS request_count
+        FROM website_calls
+        WHERE is_test = 0 AND user_id IN (${placeholders})
+        GROUP BY user_id
+      `).all(...uniqueUserIds) as Array<{ user_id: string; request_count: number }>;
+      for (const cr of callRows) {
+        requestCountByUser.set(cr.user_id, cr.request_count);
+      }
+    }
+    return rows.map((r) => ({
+      id: r.id,
+      inviteId: r.inviteId,
+      userId: r.userId,
+      email: r.email,
+      accountLabel: r.accountType === "deleted"
+        ? `已注销 ${r.userId.slice(0, 8)}`
+        : r.accountType === "email" && r.email
+          ? r.email
+          : `访客 ${r.userId.slice(0, 8)}`,
+      accountType: r.accountType,
+      status: r.status,
+      grantedCny: r.grantedMicro / MONEY_SCALE,
+      spentCny: r.spentMicro / MONEY_SCALE,
+      requestCount: requestCountByUser.get(r.userId) ?? 0,
+      claimedAt: r.claimedAt,
+    }));
+  }
+  antiAbuseDecisionStats(fromIso?: string, toIso?: string): Array<{ decision: string; count: number; grantedCny: number }> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (fromIso) { clauses.push("created_at >= ?"); params.push(fromIso); }
+    if (toIso) { clauses.push("created_at <= ?"); params.push(toIso); }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.database.prepare(`
+      SELECT decision, COUNT(*) AS count, COALESCE(SUM(granted_micro_cny), 0) AS granted_micro
+      FROM website_trial_grants
+      ${whereSql}
+      GROUP BY decision
+      ORDER BY count DESC
+    `).all(...params) as Array<{ decision: string; count: number; granted_micro: number }>;
+    return rows.map((r) => ({
+      decision: r.decision,
+      count: r.count,
+      grantedCny: Math.round(r.granted_micro) / MONEY_SCALE,
+    }));
+  }
+  costMetrics(options: {
+    days?: number;
+    range?: AdminTimeRangePreset;
+    from?: string;
+    to?: string;
+    granularity?: AdminTimeGranularity;
+    source?: string;
+    now?: Date;
+  } = {}): CostMetricsReport {
+    const allowedDays = new Set([1, 7, 30, 90, 180, 365]);
+    if (options.days !== undefined && !allowedDays.has(options.days)) {
+      throw new WebsiteError(400, "invalid_request", "days 仅支持 1、7、30、90、180 或 365。");
     }
     const rawSource = options.source ?? "platform";
     if (rawSource !== "platform" && rawSource !== "personal" && rawSource !== "all") {
       throw new WebsiteError(400, "invalid_request", "source 仅支持 platform、personal 或 all。");
     }
+    if (options.from !== undefined && !parseStrictUtcDay(options.from)) {
+      throw new WebsiteError(400, "invalid_request", "from 日期格式无效，应为有效的 YYYY-MM-DD。");
+    }
+    if (options.to !== undefined && !parseStrictUtcDay(options.to)) {
+      throw new WebsiteError(400, "invalid_request", "to 日期格式无效，应为有效的 YYYY-MM-DD。");
+    }
+    const queryOpts = {
+      days: options.days,
+      range: options.range,
+      from: options.from,
+      to: options.to,
+      granularity: options.granularity,
+      source: rawSource as "platform" | "personal" | "all",
+      now: options.now,
+    };
     const report = this.audit
-      ? (this.flushAudit(), this.audit.costMetrics({ days: rawDays, source: rawSource, now: options.now }))
-      : computeCostMetricsFromTable(this.database, "website_physical_requests", { days: rawDays, source: rawSource, now: options.now });
+      ? (this.flushAudit(), this.audit.costMetrics(queryOpts))
+      : computeCostMetricsFromTable(this.database, "website_physical_requests", queryOpts);
     if (report.topAccounts.length > 0) {
       const userCols = (this.database.prepare('PRAGMA table_info("user")').all() as { name: string }[]).map((c) => c.name);
       if (userCols.includes("id") && userCols.includes("email")) {
-        const verifiedClause = userCols.includes("emailVerified") ? "emailVerified != 0 AND " : "";
+        const verifiedClause = userCols.includes("emailVerified") ? "u.emailVerified != 0 AND " : "";
         const ids = report.topAccounts.map((item) => item.userId);
         const placeholders = ids.map(() => "?").join(", ");
         const rows = this.database.prepare(
-          `SELECT id, email FROM "user" WHERE ${verifiedClause}id IN (${placeholders})`,
+          `SELECT u.id, u.email FROM "user" u JOIN website_accounts a ON a.user_id = u.id WHERE a.status NOT IN ('deleted','deleting') AND ${verifiedClause}u.id IN (${placeholders})`,
         ).all(...ids) as Array<{ id: string; email: string }>;
         const emailById = new Map(rows.map((row) => [row.id, row.email]));
         report.topAccounts = report.topAccounts.map((item) => ({
@@ -1563,10 +2443,15 @@ export class WebsiteBilling {
     }
     if (typeof input.original !== "string") throw new WebsiteError(400, "invalid_request", "请填写原币种金额。");
     const billed = billAmount(input.original, input.currency, input.cnyPerUnit);
-    const frozen = existing?.price as FrozenPrice | undefined;
-    const amount = input.usage && frozen ? priceUsage(input.usage, frozen.prices) : undefined;
     this.transaction(() => {
       const call = this.call(id);
+      if (call.state === "started") {
+        throw new WebsiteError(409, "call_in_progress", "请求仍在执行中，暂不能核对账单。");
+      }
+      const freshExisting = this.metadata(id);
+      if (freshExisting?.fundingSource === "subscription") throw new WebsiteError(400, "subscription_amount", "订阅通道没有 API 单次账单金额。");
+      const frozen = freshExisting?.price as FrozenPrice | undefined;
+      const amount = input.usage && frozen ? priceUsage(input.usage, frozen.prices) : undefined;
       const before = this.database.prepare("SELECT request_id,evidence,amount_cny FROM website_billing_adjustments WHERE id=?").get(input.eventId) as { request_id: string; evidence: string; amount_cny: string } | undefined;
       const evidence = JSON.stringify({ kind: "supplier_bill", reference: input.evidence, billed, usage: input.usage });
       if (before) {
@@ -1576,8 +2461,20 @@ export class WebsiteBilling {
       this.database.prepare("INSERT INTO website_billing_adjustments VALUES (?,?,?,?,?)").run(input.eventId, id, evidence, billed.cny, new Date().toISOString());
       this.database.prepare("UPDATE website_calls SET supplier_confirmed=? WHERE id=?").run(billed.microCny, id);
       // A bill alone cannot establish user token charges. Only evidenced usage can settle a hold.
-      if (call.state === "unknown" && amount && existing) {
-        this.settleInTransaction(id, amount.microCny, { ...existing, usage: input.usage, usageFinal: true, userSettlementAmount: amount } as PhysicalRequestRecord, existing.supplierUsageAmount?.microCny);
+      if (call.state === "unknown" && amount && freshExisting) {
+        this.settleInTransaction(
+          id,
+          amount.microCny,
+          {
+            ...freshExisting,
+            status: "completed",
+            completedAt: freshExisting.completedAt ?? new Date().toISOString(),
+            usage: input.usage,
+            usageFinal: true,
+            userSettlementAmount: amount,
+          } as PhysicalRequestRecord,
+          freshExisting.supplierUsageAmount?.microCny,
+        );
       }
       const charged = this.call(id).charged;
       this.record({ ...(this.metadata(id) ?? { physicalRequestId: id, userId: call.user_id, requestedModel: "legacy", status: "unknown" }),
@@ -1588,12 +2485,14 @@ export class WebsiteBilling {
   }
   refund(id: string, input: { eventId: string; evidence: string; amountCny: string }): void {
     const refund = billAmount(input.amountCny);
+    if (refund.microCny <= 0) throw new WebsiteError(400, "invalid_refund", "退款金额必须大于 0。");
     if (!input.eventId?.trim() || !input.evidence?.trim()) throw new WebsiteError(400, "evidence_required", "历史调整需要依据和唯一标识。");
     this.transaction(() => {
       const evidence = JSON.stringify({ kind: "user_refund", reference: input.evidence });
       const before = this.database.prepare("SELECT request_id,evidence,amount_cny FROM website_billing_adjustments WHERE id=?").get(input.eventId) as any;
       if (before) { if (before.request_id !== id || before.evidence !== evidence || before.amount_cny !== refund.cny) throw new WebsiteError(409, "idempotency_conflict", "调整标识已使用。"); return; }
       const call = this.call(id);
+      if (call.source !== "platform" || call.is_test) throw new WebsiteError(400, "invalid_refund", "仅正式平台扣费请求支持退款。");
       if (call.state !== "settled" || refund.microCny > call.charged) throw new WebsiteError(400, "invalid_refund", "退款不能超过此请求实际扣减。");
       this.database.prepare("INSERT INTO website_billing_adjustments VALUES (?,?,?,?,?)").run(input.eventId, id, evidence, refund.cny, new Date().toISOString());
       this.database.prepare("UPDATE website_calls SET charged=charged-? WHERE id=?").run(refund.microCny, id);
@@ -1617,7 +2516,7 @@ export class WebsiteBilling {
     const rows = this.database.prepare(`
       SELECT substr(created_at, 1, 10) AS day,
         COUNT(*) AS requests,
-        COALESCE(SUM(CASE WHEN state='settled' AND is_estimated=1 THEN COALESCE(supplier_confirmed,0) WHEN state='settled' THEN COALESCE(supplier_confirmed,supplier_actual,actual,0) ELSE reserved END), 0) AS spent,
+        COALESCE(SUM(CASE WHEN state='settled' AND is_estimated=1 THEN COALESCE(supplier_confirmed,0) WHEN state='settled' THEN COALESCE(supplier_confirmed,supplier_actual,actual,0) ELSE MAX(COALESCE(supplier_confirmed,supplier_actual,0), reserved) END), 0) AS spent,
         COALESCE(SUM(charged), 0) AS charged
       FROM website_calls
       WHERE source='platform' AND is_test=0 AND created_at >= ?
@@ -1639,7 +2538,34 @@ export class WebsiteBilling {
     const statusRows = this.database.prepare("SELECT status, COUNT(*) AS n FROM website_accounts GROUP BY status").all() as Array<{ status: string; n: number }>;
     const active = statusRows.find((row) => row.status === "active")?.n ?? 0;
     const disabled = statusRows.find((row) => row.status === "disabled")?.n ?? 0;
+    const deleting = statusRows.find((row) => row.status === "deleting")?.n ?? 0;
+    const deletedOnly = statusRows.find((row) => row.status === "deleted")?.n ?? 0;
+    const deleted = deletedOnly + deleting;
     const total = statusRows.reduce((sum, row) => sum + row.n, 0);
+    const uFlags = this.userTableFlags();
+    const emailCond = uFlags.exists && uFlags.hasEmailVerified
+      ? "u.emailVerified = 1"
+      : uFlags.exists && uFlags.hasEmail
+        ? "(u.email IS NOT NULL AND u.email != '')"
+        : "0";
+    const guestCond = uFlags.exists && uFlags.hasEmailVerified
+      ? "COALESCE(u.emailVerified, 0) = 0"
+      : uFlags.exists && uFlags.hasEmail
+        ? "(u.email IS NULL OR u.email = '')"
+        : "1";
+    const userJoin = uFlags.exists ? 'LEFT JOIN "user" u ON u.id = a.user_id' : "";
+    const breakdownRow = this.database.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN a.status IN ('active','disabled') AND ${emailCond} THEN 1 ELSE 0 END), 0) AS email_count,
+        COALESCE(SUM(CASE WHEN a.status IN ('active','disabled') AND ${guestCond} THEN 1 ELSE 0 END), 0) AS guest_count,
+        COALESCE(SUM(CASE WHEN a.status IN ('active','disabled') AND COALESCE(a.has_personal_provider, 0) = 1 THEN 1 ELSE 0 END), 0) AS personal_key_count
+      FROM website_accounts a
+      ${userJoin}
+    `).get() as { email_count: number; guest_count: number; personal_key_count: number } | undefined;
+    const inFlightCallsCount = this.sum("SELECT COUNT(*) AS total FROM website_calls WHERE state='started' AND is_test=0");
+    const emailBonusRow = this.database.prepare(
+      "SELECT COUNT(*) AS cnt, COALESCE(SUM(granted_micro_cny), 0) AS sum_micro FROM website_email_bonus_claims",
+    ).get() as { cnt: number; sum_micro: number } | undefined;
     const unknownRows = this.database.prepare(
       "SELECT c.id, c.user_id AS userId, c.source, c.model, c.reserved / 1000000.0 AS reservedCny, c.created_at AS createdAt, r.payload AS payload FROM website_calls c LEFT JOIN website_physical_requests r ON r.id = c.id WHERE c.state='unknown' AND c.source='platform' AND c.is_test=0 ORDER BY c.created_at",
     ).all() as Array<{ id: string; userId: string; source: string; model: string; reservedCny: number; createdAt: string; payload: string | null }>;
@@ -1662,8 +2588,24 @@ export class WebsiteBilling {
       availableCny: this.globalAvailable() / MONEY_SCALE,
       spentCny,
       estimatedSettledCny: this.globalEstimatedSettledMicroCny() / MONEY_SCALE,
+      inFlightCallsCount,
+      emailBonusSummary: {
+        claimsCount: emailBonusRow?.cnt ?? 0,
+        totalGrantedCny: Math.round(emailBonusRow?.sum_micro ?? 0) / MONEY_SCALE,
+      },
       dailyTrend: this.dailyTrend(30),
-      accountSummary: { total, active, disabled },
+      accountSummary: {
+        total,
+        active,
+        disabled,
+        deleted,
+      },
+      accountBreakdown: {
+        deleting,
+        email: breakdownRow?.email_count ?? 0,
+        guest: breakdownRow?.guest_count ?? 0,
+        withPersonalKey: breakdownRow?.personal_key_count ?? 0,
+      },
       unknown,
     };
   }
@@ -1676,6 +2618,14 @@ export class WebsiteBilling {
     const call = this.database.prepare("SELECT * FROM website_calls WHERE id=?").get(id) as unknown as Call | undefined;
     if (!call) throw new WebsiteError(404, "not_found", "调用记录不存在。");
     return call;
+  }
+  private userTableFlags(): { exists: boolean; hasEmail: boolean; hasEmailVerified: boolean } {
+    const cols = (this.database.prepare('PRAGMA table_info("user")').all() as Array<{ name: string }>).map((c) => c.name);
+    return {
+      exists: cols.length > 0 && cols.includes("id"),
+      hasEmail: cols.includes("email"),
+      hasEmailVerified: cols.includes("emailVerified"),
+    };
   }
   private sum(sql: string, ...parameters: string[]): number { return (this.database.prepare(sql).get(...parameters) as { total: number }).total; }
   private transaction<T>(run: () => T): T {

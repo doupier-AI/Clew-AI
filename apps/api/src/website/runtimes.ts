@@ -340,7 +340,7 @@ export class WebsiteRuntimes {
         },
         deferBackgroundRecovery: true,
         researchProvider: this.options.researchProvider,
-        documentParser: meterDocumentParser(this.options.documentParser ?? createDocumentParserFromEnvironment(), this.billing, account.userId),
+        documentParser: meterDocumentParser(this.options.documentParser ?? createDocumentParserFromEnvironment({ fetch: this.network.fetch }), this.billing, account.userId),
         autoRunResearchTasks: this.options.autoRunTasks,
         autoRunResearchImports: this.options.autoRunTasks,
       });
@@ -539,11 +539,15 @@ export class WebsiteRuntimes {
     const responseText = outputMessage?.content ?? "";
     const toolsDegraded = Boolean(outputMessage?.toolsDegradedNotice);
 
+    const resolvedNodeId = task.nodeId ?? task.sessionId;
+    const sessionRec = store.getResearchSession(task.sessionId);
+    const nodeRec = store.getResearchNode(resolvedNodeId);
+
     telemetry.recordTurn({
       id: `${task.id}:${attempt}`,
       userId,
       sessionId: task.sessionId,
-      nodeId: task.nodeId ?? task.sessionId,
+      nodeId: resolvedNodeId,
       taskId: task.id,
       generationAttempt: attempt,
       purpose,
@@ -560,6 +564,11 @@ export class WebsiteRuntimes {
       isQuotaStopped: quotaStopped,
       isFailed: task.status === "failed",
       isToolsDegraded: toolsDegraded,
+      sessionTitle: sessionRec?.title ?? null,
+      nodeTitle: nodeRec?.displayName ?? null,
+      nodeKind: nodeRec?.nodeKind ?? (resolvedNodeId === task.sessionId ? "root" : null),
+      parentNodeId: nodeRec?.parentNodeId ?? null,
+      sourceMessageId: task.outputMessageId ?? null,
     });
 
     telemetry.recordDailyActive(userId, submittedAt);
@@ -619,6 +628,9 @@ export class WebsiteRuntimes {
     const responseText = preview.content ?? "";
     const model = preview.executionIntent?.model.model ?? preview.model ?? "unknown";
 
+    const sessionRec = store.getResearchSession(preview.sessionId);
+    const nodeRec = store.getResearchNode(preview.nodeId);
+
     telemetry.recordTurn({
       id: `${preview.id}:${attempt}`,
       userId,
@@ -639,6 +651,12 @@ export class WebsiteRuntimes {
       isRegenerated: attempt > 1,
       isQuotaStopped: quotaStopped,
       isFailed: preview.status === "failed",
+      sessionTitle: sessionRec?.title ?? null,
+      nodeTitle: nodeRec?.displayName ?? null,
+      nodeKind: nodeRec?.nodeKind ?? null,
+      parentNodeId: nodeRec?.parentNodeId ?? null,
+      sourceMessageId: preview.messageId ?? null,
+      markerText: preview.marker?.text ?? null,
     });
     telemetry.recordDailyActive(userId, submittedAt);
     telemetry.recordEvent({
@@ -676,6 +694,9 @@ export class WebsiteRuntimes {
     const responseText = explanation.content ?? "";
     const model = explanation.executionIntent?.model.model ?? explanation.model?.model ?? "unknown";
 
+    const sessionRec = store.getResearchSession(explanation.sessionId);
+    const nodeRec = store.getResearchNode(explanation.nodeId);
+
     telemetry.recordTurn({
       id: `${explanation.id}:1`,
       userId,
@@ -695,6 +716,11 @@ export class WebsiteRuntimes {
       isStopped: false,
       isQuotaStopped: quotaStopped,
       isFailed: explanation.status === "failed",
+      sessionTitle: sessionRec?.title ?? null,
+      nodeTitle: nodeRec?.displayName ?? null,
+      nodeKind: nodeRec?.nodeKind ?? null,
+      parentNodeId: nodeRec?.parentNodeId ?? null,
+      markerText: explanation.marker?.text ?? null,
     });
     telemetry.recordDailyActive(userId, submittedAt);
     telemetry.recordEvent({
@@ -876,10 +902,13 @@ export class WebsiteRuntimes {
     const now = Date.now();
     const candidates = [...this.loaded.entries()]
       .filter(([userId, runtime]) => userId !== protectUserId && (this.inGet.get(userId) ?? 0) === 0 && runtime.isIdle());
+    const snapshotAccessOrder = new Map(candidates.map(([userId, runtime]) => [userId, runtime.accessOrder]));
     const toEvict = new Set<string>();
+    const ttlEvict = new Set<string>();
     if (this.idleTtlMs > 0) {
       for (const [userId, runtime] of candidates) {
         if (now - runtime.lastAccessTime >= this.idleTtlMs) {
+          ttlEvict.add(userId);
           toEvict.add(userId);
         }
       }
@@ -898,9 +927,15 @@ export class WebsiteRuntimes {
     let evicted = 0;
     for (const userId of toEvict) {
       if (this.closing) break;
+      if (userId === protectUserId) continue;
       if ((this.inGet.get(userId) ?? 0) > 0) continue;
       const runtime = this.loaded.get(userId);
       if (!runtime?.isIdle()) continue;
+      // 若在等待前一个用户 closeUser 期间该用户被新请求触碰（accessOrder 增长），立即跳过避免并发驱逐误报 503。
+      if (runtime.accessOrder !== snapshotAccessOrder.get(userId)) continue;
+      const stillExpired = ttlEvict.has(userId) && this.idleTtlMs > 0 && (Date.now() - runtime.lastAccessTime >= this.idleTtlMs);
+      const stillOverLimit = this.loaded.size > this.maxActiveRuntimes;
+      if (!stillExpired && !stillOverLimit) continue;
       await this.closeUser(userId);
       evicted += 1;
     }

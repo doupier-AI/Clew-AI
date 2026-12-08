@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-export const WEBSITE_SCHEMA_VERSION = 12;
+export const WEBSITE_SCHEMA_VERSION = 14;
 export function migrateWebsite(database: DatabaseSync): void {
   database.exec("CREATE TABLE IF NOT EXISTS website_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const version = (database.prepare("SELECT COALESCE(MAX(version),0) AS version FROM website_migrations").get() as { version: number }).version;
@@ -199,6 +199,28 @@ export function migrateWebsite(database: DatabaseSync): void {
         CREATE UNIQUE INDEX IF NOT EXISTS website_invite_claims_device_uidx
           ON website_invite_claims(invite_id, device_nonce_hmac) WHERE device_nonce_hmac IS NOT NULL;
         INSERT INTO website_migrations VALUES (12,datetime('now'));
+      `);
+    }
+    if (version < 13) {
+      const claimCols = database.prepare("PRAGMA table_info(website_invite_claims)").all() as { name: string }[];
+      if (!claimCols.some(column => column.name === "fingerprint_hmac")) {
+        database.exec("ALTER TABLE website_invite_claims ADD COLUMN fingerprint_hmac TEXT");
+      }
+      database.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS website_invite_claims_fp_uidx
+          ON website_invite_claims(invite_id, fingerprint_hmac) WHERE fingerprint_hmac IS NOT NULL;
+        INSERT INTO website_migrations VALUES (13,datetime('now'));
+      `);
+    }
+    if (version < 14) {
+      const bonusCols = database.prepare("PRAGMA table_info(website_email_bonus_claims)").all() as { name: string }[];
+      if (!bonusCols.some(column => column.name === "fingerprint_hmac")) {
+        database.exec("ALTER TABLE website_email_bonus_claims ADD COLUMN fingerprint_hmac TEXT");
+      }
+      database.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS website_email_bonus_claims_fp_uidx
+          ON website_email_bonus_claims(fingerprint_hmac) WHERE fingerprint_hmac IS NOT NULL;
+        INSERT INTO website_migrations VALUES (14,datetime('now'));
       `);
     }
     database.exec("COMMIT");

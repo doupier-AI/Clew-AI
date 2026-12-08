@@ -13,6 +13,7 @@ import {
   WebsiteTelemetry,
   maskEmailForAdmin,
   sanitizeAuditMultilineText,
+  sanitizeAuditText,
   truncateUtf8,
 } from "../apps/api/dist/website/telemetry.js";
 import { migrateWebsite } from "../apps/api/dist/website/schema.js";
@@ -191,12 +192,56 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
   assert.ok(tSecret.anomalies.includes("stopped"));
   assert.ok(tSecret.anomalies.includes("regenerated"));
 
-  // 4. Verify 90-day retention pruning + incremental_vacuum
+  // 4. Verify 90-day hot-body pruning (retains metadata rows & events forever, prunes >90d bodies in bounded batches)
   const pruned = reopened.pruneExpired(new Date("2026-12-04T12:00:00.000Z"));
-  assert.equal(pruned.deletedTurns, 1);
-  assert.equal(pruned.deletedEvents, 1);
-  assert.equal(reopened.getTurnByTask("u-old", "t-old"), null);
-  assert.ok(reopened.getTurnByTask("u-1", "t-1"), "recent turn must remain after prune");
+  assert.equal(pruned.deletedTurns, 0, "Metadata rows must NEVER be auto-deleted by age");
+  assert.equal(pruned.deletedEvents, 0, "Events must NEVER be auto-deleted by age");
+  assert.equal(pruned.prunedBodies, 1, "Expired (>90d) turn body must be pruned");
+  const prunedOldTurn = reopened.getTurnByTask("u-old", "t-old");
+  assert.ok(prunedOldTurn, "Historical turn (>90d) metadata row must remain until account deletion");
+  assert.equal(prunedOldTurn.bodyPruned, true, "Pruned turn must set bodyPruned=true");
+  assert.equal(prunedOldTurn.responseText, "", "Pruned turn responseText must be cleared");
+  assert.equal(prunedOldTurn.responseTruncated, true);
+  assert.ok(prunedOldTurn.promptText.length <= 121, "Pruned turn promptText must be summarized");
+  const recentTurn = reopened.getTurnByTask("u-1", "t-1");
+  assert.ok(recentTurn, "recent turn must remain");
+  assert.equal(recentTurn.bodyPruned, false, "recent turn body must NOT be pruned");
+  assert.ok(recentTurn.responseText.length > 0, "recent turn responseText must stay intact");
+
+  // Re-running pruneExpired must be idempotent (0 newly pruned bodies)
+  const prunedAgain = reopened.pruneExpired(new Date("2026-12-04T12:00:00.000Z"));
+  assert.equal(prunedAgain.prunedBodies, 0);
+
+  // Explicit retentionDays: 0 disables automatic body pruning
+  const optOutDbPath = join(root, "opt-out-telemetry.sqlite");
+  const optOut = new WebsiteTelemetry(optOutDbPath, { retentionDays: 0, flushIntervalMs: 60_000 });
+  try {
+    assert.equal(optOut.retentionDays, 0);
+    optOut.recordTurn({
+      userId: "u-keep",
+      sessionId: "s-keep",
+      nodeId: "n-keep",
+      taskId: "t-keep",
+      purpose: "direct_chat",
+      fundingSource: "platform",
+      model: "deepseek-chat",
+      submittedAt: "2025-01-01T00:00:00.000Z",
+      status: "completed",
+      promptText: "very old prompt",
+      responseText: "very old response body kept intact",
+    });
+    optOut.flush({ force: true });
+    const optOutPruned = optOut.pruneExpired(new Date("2026-12-04T12:00:00.000Z"));
+    assert.equal(optOutPruned.prunedBodies, 0);
+    assert.equal(optOut.getTurnByTask("u-keep", "t-keep")?.responseText, "very old response body kept intact");
+  } finally {
+    optOut.close();
+  }
+
+  reopened.deleteUserTurns("u-old");
+  assert.equal(reopened.getTurnByTask("u-old", "t-old"), null, "Account deletion must immediately erase user turns");
+  assert.ok(reopened.getTurnByTask("u-1", "t-1"), "Other users' turns must remain after account deletion");
+  reopened.pruneExpired(new Date("2026-12-04T12:00:00.000Z"));
 
   // 5. Verify EXPLAIN QUERY PLAN for hot queries on telemetry_turns & telemetry_events
   const explain = (sql: string, ...params: Array<string | number>): string =>
@@ -209,6 +254,7 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
     ["turns by user_id + task_id", "telemetry_turns", "SELECT id FROM telemetry_turns WHERE user_id = ? AND task_id = ?", ["u-1", "t-1"]],
     ["turns by funding_source", "telemetry_turns", "SELECT id FROM telemetry_turns WHERE funding_source = ? ORDER BY submitted_at DESC", ["platform"]],
     ["turns by is_failed anomaly", "telemetry_turns", "SELECT id FROM telemetry_turns WHERE is_failed = 1 ORDER BY submitted_at DESC", []],
+    ["turns body prune batch", "telemetry_turns", "SELECT id, prompt_text FROM telemetry_turns WHERE body_pruned = 0 AND submitted_at < ? ORDER BY submitted_at ASC LIMIT 200", ["2026-09-05T00:00:00.000Z"]],
     ["events by occurred_at range", "telemetry_events", "SELECT event_type FROM telemetry_events WHERE occurred_at >= ? AND occurred_at <= ?", ["2026-12-01T00:00:00.000Z", "2026-12-05T00:00:00.000Z"]],
     ["events by day_utc range", "telemetry_events", "SELECT DISTINCT user_id, day_utc FROM telemetry_events WHERE day_utc >= ? AND day_utc <= ?", ["2026-12-01", "2026-12-04"]],
   ];
@@ -218,16 +264,22 @@ test("WebsiteTelemetry: PRAGMA auto_vacuum=INCREMENTAL, micro-batch flush, grace
     assert.match(plan, /\bSEARCH\b/i, `Query "${name}" must use index SEARCH: ${plan}`);
   }
 
-  // 6. Verify surrogate-pair safe UTF-8 truncation and email masking helpers
+  // 6. Verify surrogate-pair safe UTF-8 truncation, redact-before-truncate, code indentation preservation, and email masking
   const emojis = "😀".repeat(10); // 40 UTF-8 bytes
   const truncatedEmoji = truncateUtf8(emojis, 10);
   assert.equal(truncatedEmoji.truncated, true);
   assert.equal(truncatedEmoji.text, "😀😀"); // 8 bytes, no broken surrogate!
   assert.equal(maskEmailForAdmin("alice@example.com"), "al***@example.com");
   assert.equal(maskEmailForAdmin("a@b.cn"), "a***@b.cn");
-  const multi = sanitizeAuditMultilineText(`line1\n${fakeMulti}\nline3`, 200);
-  assert.ok(!multi.text.includes(fakeMulti));
-  assert.ok(multi.text.includes("line1\n"));
+  const codeBlock = `\`\`\`python\ndef greet():\n    if True:\n        return "${fakeMulti}"\n\`\`\`\n  - nested item for alice@corp.cn`;
+  const multi = sanitizeAuditMultilineText(codeBlock, 400, { maskEmails: true });
+  assert.ok(!multi.text.includes(fakeMulti), "Secret inside code block must be redacted");
+  assert.ok(!multi.text.includes("alice@corp.cn"), "Email in multiline text must be masked");
+  assert.ok(multi.text.includes("    if True:\n        return "), "Python 4-space/8-space indentation must be preserved");
+  assert.ok(multi.text.includes("  - nested item"), "Markdown nested list indentation must be preserved");
+  const boundaryJwt = "prefix-text-here eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.sigValue1234567890";
+  const safeShort = sanitizeAuditText(boundaryJwt, 32, { maskEmails: true });
+  assert.ok(!safeShort.includes("eyJhbGci"), "JWT crossing maxLength boundary must be redacted BEFORE truncation");
 });
 
 test("WebsiteTelemetry: 5-layer denoised funnel, retention, exhausted->personal conversion, and empty DB zero-division safety", async (t) => {

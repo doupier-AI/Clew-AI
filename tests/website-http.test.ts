@@ -38,6 +38,7 @@ async function websiteHarness(options: Parameters<typeof createWebsiteServer>[1]
   const app = await createWebsiteServer(config, {
     autoRunTasks: false,
     antiAbuseDefaults: { powBaseDifficulty: 2, powMaxDifficulty: 4, maxGrantsPerIp: 50, maxGrantsPerSubnet: 100 },
+    emailOtpCooldownMs: 0,
     sendOtp: async (email, otp) => { mail.set(email, otp); },
     ...options,
   });
@@ -850,12 +851,14 @@ test("/v1/site reflects guestAccessEnabled and emailAvailable dynamically", asyn
     authentication: "guest",
     guestAccessEnabled: true,
     emailAvailable: true,
+    platformAvailable: false,
   });
   withEmail.billing.configure({ enabled: false, trialCny: 0, totalBudgetCny: 0, guestAccessEnabled: false });
   assert.deepEqual(await (await withEmail.request("/v1/site")).json(), {
     authentication: "guest",
     guestAccessEnabled: false,
     emailAvailable: true,
+    platformAvailable: false,
   });
 
   const withoutEmail = await websiteHarness({ sendOtp: undefined });
@@ -864,6 +867,7 @@ test("/v1/site reflects guestAccessEnabled and emailAvailable dynamically", asyn
     authentication: "guest",
     guestAccessEnabled: true,
     emailAvailable: false,
+    platformAvailable: false,
   });
 });
 
@@ -943,7 +947,7 @@ test("production auth rate limiting resolves direct peer IPs cleanly, strips spo
   assert.ok(rateRows.some(row => row.key.startsWith("127.0.0.1|")));
   assert.equal(rateRows.some(row => row.key.includes("no-trusted-ip")), false);
 
-  const untrustedProxy = await websiteHarness({}, config => {
+  const untrustedProxy = await websiteHarness({ emailOtpCooldownMs: 0 }, config => {
     config.production = true;
     config.trustedProxies = ["10.0.0.0/8"];
   });
@@ -970,7 +974,7 @@ test("production auth rate limiting resolves direct peer IPs cleanly, strips spo
 });
 
 test("production auth rate limiting strips trustedProxies right-to-left and ignores spoofed leftmost X-Forwarded-For", async t => {
-  const proxied = await websiteHarness({}, config => {
+  const proxied = await websiteHarness({ emailOtpCooldownMs: 0 }, config => {
     config.production = true;
     config.trustedProxies = ["127.0.0.1", "10.0.0.0/8"];
   });
@@ -1011,52 +1015,210 @@ test("production auth rate limiting strips trustedProxies right-to-left and igno
   assert.equal(keys.some(key => key.includes("1.1.1.1") || key.includes("198.51.100") || key.includes("no-trusted-ip")), false);
 });
 
-test("closed-guest mode rejects anonymous sign-in, blocks unregistered sign-up, and rate-limits /sign-in/email-otp at 15/60s", async t => {
+test("decoupled guest vs email auth: closed-guest allows direct email signup, guest login-switch rejects unregistered email, disabled account drops session with 403, OTP cooldown enforces 429, and /sign-in/email-otp rate-limits at 15/60s", async t => {
   const h = await websiteHarness({}, config => {
     config.production = true;
     config.trustedProxies = ["127.0.0.1"];
   });
   t.after(() => h.dispose());
 
-  // Bind a legitimate user while guest access is open, then disable guest access.
-  const bound = await h.login("registered@example.com");
-  h.billing.configure({ enabled: false, trialCny: 0, totalBudgetCny: 0, guestAccessEnabled: false });
-  assert.equal((await (await h.request("/v1/site")).json() as { guestAccessEnabled: boolean }).guestAccessEnabled, false);
+  // Bind an existing user + create an anonymous guest while guest access is open, then disable guest access.
+  const bound = await h.login("registered@qq.com");
+  const activeGuest = await h.guest();
+  h.billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 50, guestAccessEnabled: false, emailBindBonusCny: 2 });
+  const siteState = await (await h.request("/v1/site")).json() as {
+    guestAccessEnabled: boolean;
+    platformAvailable: boolean;
+    emailBindBonusCny?: number;
+  };
+  assert.equal(siteState.guestAccessEnabled, false);
+  assert.equal(siteState.platformAvailable, true);
+  assert.equal(siteState.emailBindBonusCny, 2);
 
-  // Anonymous sign-in is rejected with 403 guest_access_disabled.
+  // 1) Anonymous sign-in is rejected with 403 guest_access_disabled.
   const anon = await h.request("/v1/auth/sign-in/anonymous", "", "POST", {}, { "X-Forwarded-For": "203.0.113.20" });
   assert.equal(anon.status, 403);
   assert.equal((await anon.json() as { error: { code: string } }).error.code, "guest_access_disabled");
 
-  // Unregistered email must NOT silently auto-register (disableSignUp: true).
-  const userCountBefore = h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n;
-  const unregSend = await h.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
-    email: "unregistered@example.com",
+  // 2) Authenticated anonymous guest trying "登录已有账号" with an unregistered email is rejected (404 email_not_registered),
+  //    never sends OTP, never creates a blank user, and preserves the guest session intact!
+  const userCountBeforeGuestSwitch = h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n;
+  const guestSwitchSend = await h.request("/v1/auth/email-otp/send-verification-otp", activeGuest.cookie, "POST", {
+    email: "not-registered-yet@qq.com",
     type: "sign-in",
   }, { "X-Forwarded-For": "203.0.113.20" });
-  assert.equal(unregSend.status, 200);
-  assert.equal(h.mail.get("unregistered@example.com"), undefined);
-  const unregVerify = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
-    email: "unregistered@example.com",
+  assert.equal(guestSwitchSend.status, 404);
+  const guestSwitchErr = await guestSwitchSend.json() as { error: { code: string; message: string } };
+  assert.equal(guestSwitchErr.error.code, "email_not_registered");
+  assert.match(guestSwitchErr.error.message, /绑定邮箱保存当前记录/);
+  assert.equal(h.mail.get("not-registered-yet@qq.com"), undefined);
+
+  const guestSwitchVerify = await h.request("/v1/auth/sign-in/email-otp", activeGuest.cookie, "POST", {
+    email: "not-registered-yet@qq.com",
     otp: "123456",
   }, { "X-Forwarded-For": "203.0.113.20" });
-  assert.equal(unregVerify.status, 400);
-  assert.equal(h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, userCountBefore);
+  assert.equal(guestSwitchVerify.status, 404);
+  assert.equal((await guestSwitchVerify.json() as { error: { code: string } }).error.code, "email_not_registered");
+  assert.equal(h.database.prepare('SELECT COUNT(*) AS n FROM "user"').get()?.n, userCountBeforeGuestSwitch);
+  assert.equal((await h.request("/v1/me", activeGuest.cookie)).status, 200, "rejected guest switch must preserve original guest session");
 
-  // Registered user can still log in via email OTP when guest access is closed.
-  const loggedIn = await h.login("registered@example.com");
-  assert.equal(loggedIn.user.id, bound.user.id);
+  // 3) Unauthenticated new user CAN directly sign up via email OTP even when guestAccessEnabled=false,
+  //    receiving emailBindBonusCny once.
+  const directEmail = "brandnew@qq.com";
+  const directSend = await h.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: directEmail,
+    type: "sign-in",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(directSend.status, 200);
+  const directOtp = h.mail.get(directEmail);
+  assert.ok(directOtp, "unauthenticated direct email signup must send OTP");
 
-  // /sign-in/email-otp allows 15 attempts/60s per client IP, blocking the 16th.
+  const directVerify = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
+    email: directEmail,
+    otp: directOtp,
+    fingerprint: "fp-direct-signup-01",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(directVerify.status, 200);
+  const directCookie = directVerify.headers.getSetCookie().map(v => v.split(";")[0]).join("; ");
+  assert.ok(directCookie);
+  const directPayload = await directVerify.json() as { success: boolean; emailBindBonusCny?: number };
+  assert.equal(directPayload.emailBindBonusCny, 2);
+  const directMe = await (await h.request("/v1/me", directCookie)).json() as { id: string; email: string; guest: boolean };
+  assert.equal(directMe.email, directEmail);
+  assert.equal(directMe.guest, false);
+  assert.equal(h.billing.view(directMe.id).grantedCny, 2);
+
+  // 4) Existing legacy email account re-logging in while emailBindBonusCny > 0 must NEVER receive bonus!
+  const reloginSend = await h.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "registered@qq.com",
+    type: "sign-in",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(reloginSend.status, 200);
+  const reloginRes = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
+    email: "registered@qq.com",
+    otp: h.mail.get("registered@qq.com"),
+    fingerprint: "fp-relogin-existing-01",
+  }, { "X-Forwarded-For": "203.0.113.20" });
+  assert.equal(reloginRes.status, 200);
+  const reloginBody = await reloginRes.json() as { emailBindBonusCny?: number };
+  assert.equal(reloginBody.emailBindBonusCny, undefined, "existing email account re-login must never receive first-time email bonus");
+  const reloginCookie = reloginRes.headers.getSetCookie().map(v => v.split(";")[0]).join("; ");
+  const reloginMe = await (await h.request("/v1/me", reloginCookie)).json() as { id: string };
+  assert.equal(reloginMe.id, bound.user.id);
+  assert.equal(h.billing.view(bound.user.id).grantedCny, 0);
+
+  // 5) Disabled account calling /sign-in/email-otp with a valid OTP must immediately delete newly created session row,
+  //    emit ZERO Set-Cookie, and return 403 account_unavailable!
+  //    (Use a clean harness with emailOtpCooldownMs: 0 so bind + immediate re-login on the same email tests disabled purge cleanly.)
+  const hDisabled = await websiteHarness({ emailOtpCooldownMs: 0 });
+  t.after(() => hDisabled.dispose());
+  hDisabled.billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 50, guestAccessEnabled: true, emailBindBonusCny: 2 });
+  const toDisableGuest = await hDisabled.guest();
+  const toDisableBound = await hDisabled.bind(toDisableGuest.cookie, "will-disable@qq.com");
+  hDisabled.accounts.disable(toDisableBound.user.id, true);
+  hDisabled.billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 50, guestAccessEnabled: false, emailBindBonusCny: 2 });
+
+  const disabledOtpSend = await hDisabled.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "will-disable@qq.com",
+    type: "sign-in",
+  });
+  assert.equal(disabledOtpSend.status, 200);
+  const disabledSignIn = await hDisabled.request("/v1/auth/sign-in/email-otp", "", "POST", {
+    email: "will-disable@qq.com",
+    otp: hDisabled.mail.get("will-disable@qq.com"),
+  });
+  assert.equal(disabledSignIn.status, 403);
+  assert.equal((await disabledSignIn.json() as { error: { code: string } }).error.code, "account_unavailable");
+  assert.equal(disabledSignIn.headers.getSetCookie().length, 0, "disabled account login must never emit Set-Cookie");
+  assert.equal(
+    (hDisabled.database.prepare('SELECT COUNT(*) AS n FROM "session" WHERE "userId" = ?').get(toDisableBound.user.id) as { n: number }).n,
+    0,
+    "disabled account login must immediately purge the newly created Better Auth session row",
+  );
+
+  // 5b) Red-team regressions (using real default 60s emailOtpCooldownMs):
+  //     - /send-verification-otp enforces 60s cooldown including +tag alias and returns Retry-After.
+  //     - /request-email-change enforces 60s cooldown and shares the cooldown bucket with /send-verification-otp (including Gmail dot/googlemail aliases).
+  //     - Pre-DB IP rate limit stops silent unregistered-email enumeration with 429 email_auth_rate_limited.
+  //     - Legacy better-auth.session_token cookie works directly on /v1/auth/email-otp/request-email-change & /v1/auth/sign-out without prior /v1/me.
+  const redTeamH = await websiteHarness({ emailOtpCooldownMs: undefined, emailAuthRateLimit: { windowMs: 60_000, maxRequests: 10 } });
+  t.after(() => redTeamH.dispose());
+  redTeamH.billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 50, guestAccessEnabled: true, emailBindBonusCny: 2 });
+
+  const otpSend1 = await redTeamH.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "cooldown-user@qq.com",
+    type: "sign-in",
+  });
+  assert.equal(otpSend1.status, 200);
+  const otpSendPlusHit = await redTeamH.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "cooldown-user+tag@qq.com",
+    type: "sign-in",
+  });
+  assert.equal(otpSendPlusHit.status, 429, "default 60s per-email HMAC cooldown must throttle repeat send including +tag alias");
+  assert.equal((await otpSendPlusHit.json() as { error: { code: string } }).error.code, "email_otp_cooldown");
+  assert.ok(Number(otpSendPlusHit.headers.get("retry-after")) >= 1);
+
+  const bindCooldownGuest = await redTeamH.guest();
+  const bindSend1 = await redTeamH.request("/v1/auth/email-otp/request-email-change", bindCooldownGuest.cookie, "POST", {
+    newEmail: "d.ot.user@gmail.com",
+  });
+  assert.equal(bindSend1.status, 200);
+  const bindSend2 = await redTeamH.request("/v1/auth/email-otp/request-email-change", bindCooldownGuest.cookie, "POST", {
+    newEmail: "dotuser@googlemail.com",
+  });
+  assert.equal(bindSend2.status, 429, "/request-email-change must enforce 60s cooldown across Gmail dot & googlemail aliases");
+  assert.equal((await bindSend2.json() as { error: { code: string } }).error.code, "email_otp_cooldown");
+  const crossRouteSend = await redTeamH.request("/v1/auth/email-otp/send-verification-otp", "", "POST", {
+    email: "dot.user@gmail.com",
+    type: "sign-in",
+  });
+  assert.equal(crossRouteSend.status, 429, "/send-verification-otp must share cooldown bucket with /request-email-change");
+  assert.equal((await crossRouteSend.json() as { error: { code: string } }).error.code, "email_otp_cooldown");
+
+  // Pre-DB IP rate limit blocks silent guest enumeration on 404 email_not_registered.
+  const enumH = await websiteHarness({ emailAuthRateLimit: { windowMs: 60_000, maxRequests: 3 } }, config => {
+    config.production = true;
+    config.trustedProxies = ["127.0.0.1"];
+  });
+  t.after(() => enumH.dispose());
+  const enumGuest = await enumH.guest("", { "X-Forwarded-For": "203.0.113.90" });
+  for (let i = 0; i < 3; i++) {
+    const probe = await enumH.request("/v1/auth/sign-in/email-otp", enumGuest.cookie, "POST", {
+      email: `probe-${i}@qq.com`,
+      otp: "000000",
+    }, { "X-Forwarded-For": "203.0.113.90" });
+    assert.equal(probe.status, 404);
+  }
+  const enumBlocked = await enumH.request("/v1/auth/sign-in/email-otp", enumGuest.cookie, "POST", {
+    email: "probe-3@qq.com",
+    otp: "000000",
+  }, { "X-Forwarded-For": "203.0.113.90" });
+  assert.equal(enumBlocked.status, 429, "pre-DB IP rate limit must throttle unregistered-email enumeration");
+  assert.equal((await enumBlocked.json() as { error: { code: string } }).error.code, "email_auth_rate_limited");
+
+  // Legacy cookie (better-auth.session_token) directly calling /request-email-change & /sign-out migrates without 401.
+  const legacyH = await websiteHarness();
+  t.after(() => legacyH.dispose());
+  const legacyGuest = await legacyH.guest();
+  const tokenVal = legacyGuest.cookie.split("=").slice(1).join("=");
+  const legacyCookie = `better-auth.session_token=${tokenVal}`;
+  const legacyReqChange = await legacyH.request("/v1/auth/email-otp/request-email-change", legacyCookie, "POST", {
+    newEmail: "legacy-migrated@qq.com",
+  });
+  assert.equal(legacyReqChange.status, 200, "legacy cookie calling /request-email-change directly must migrate cleanly without 401");
+  const legacySignOut = await legacyH.request("/v1/auth/sign-out", legacyCookie, "POST", {});
+  assert.equal(legacySignOut.status, 200, "legacy cookie calling /sign-out directly must migrate cleanly without 401");
+
+  // 6) /sign-in/email-otp allows 15 attempts/60s per client IP, blocking the 16th.
   for (let i = 0; i < 15; i++) {
     const attempt = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
-      email: "registered@example.com",
+      email: "registered@qq.com",
       otp: "000000",
     }, { "X-Forwarded-For": "203.0.113.21" });
     assert.notEqual(attempt.status, 429, `/sign-in/email-otp attempt #${i + 1} should not be rate-limited under 15/60s`);
   }
   const rateLimited = await h.request("/v1/auth/sign-in/email-otp", "", "POST", {
-    email: "registered@example.com",
+    email: "registered@qq.com",
     otp: "000000",
   }, { "X-Forwarded-For": "203.0.113.21" });
   assert.equal(rateLimited.status, 429);
@@ -1352,8 +1514,9 @@ test("admin /v1/admin/accounts and /v1/admin/usage support keyset cursor paginat
 
   // Validation errors.
   assert.equal((await h.request("/v1/admin/accounts?limit=0", admin.cookie)).status, 400);
-  assert.equal((await h.request("/v1/admin/accounts?status=deleted", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/accounts?status=bogus", admin.cookie)).status, 400);
   assert.equal((await h.request("/v1/admin/accounts?cursor=not-base64-json", admin.cookie)).status, 400);
+  assert.equal((await h.request("/v1/admin/accounts?status=deleted", admin.cookie)).status, 200);
 
   // Usage audit pagination & filtering.
   const models = ["deepseek-flash", "deepseek-v4-pro", "deepseek-flash", "deepseek-v4-pro", "deepseek-flash"] as const;
@@ -1642,6 +1805,7 @@ test("CLEW_ONBOARDING_MEDIA_BASE_URL validates origin/protocol, normalizes trail
     authentication: "guest",
     guestAccessEnabled: true,
     emailAvailable: true,
+    platformAvailable: false,
     onboardingMediaBaseUrl: "https://cdn.example.com/clew/onboarding-media",
   });
 
@@ -1718,6 +1882,7 @@ test("CLEW_ICP_NUMBER and CLEW_PSB_RECORD omit blank values, reject control char
     authentication: "guest",
     guestAccessEnabled: true,
     emailAvailable: true,
+    platformAvailable: false,
     icpNumber: "京ICP备00000001号-1",
     psbRecord: "京公网安备 11010502000001号",
   });
@@ -2315,41 +2480,71 @@ test("manual admin quota adjustment (audited, idempotent & charged-floor guarded
   assert.equal(historyBody.adjustments[0]!.id, "quota-evt-2");
   assert.equal(historyBody.adjustments[1]!.id, "quota-evt-1");
 
-  // 3) Optional emailBindBonusCny defaults to 0; when enabled, exposed via /v1/site & /v1/account/usage and grants once per email_hmac & user_id.
+  // 3) Optional emailBindBonusCny defaults to 0; gated on platformAvailable in /v1/site & /v1/account/usage,
+  //    and enforced by mainstream trusted domain, +tag-stripped email_hmac, user_id, and L2 fingerprint.
   assert.equal(h.billing.config().emailBindBonusCny, 0);
   const siteZeroBonus = await (await h.request("/v1/site")).json() as Record<string, unknown>;
   assert.equal(Object.hasOwn(siteZeroBonus, "emailBindBonusCny"), false);
   const zeroBonusGuest = await h.guest();
-  await h.bind(zeroBonusGuest.cookie, "zero-bonus@example.com");
+  await h.bind(zeroBonusGuest.cookie, "zero-bonus@qq.com");
   assert.equal(h.billing.view(zeroBonusGuest.user.id).grantedCny, 0);
 
-  // Configure emailBindBonusCny = 1.5 via /v1/admin/billing.
-  const cfgPut = await h.request("/v1/admin/billing", admin.cookie, "PUT", {
+  // Configure emailBindBonusCny = 1.5 while platform is still disabled -> /v1/site & /v1/account/usage MUST omit emailBindBonusCny!
+  const cfgDisabledPut = await h.request("/v1/admin/billing", admin.cookie, "PUT", {
     ...h.billing.config(),
+    enabled: false,
+    totalBudgetCny: 50,
     emailBindBonusCny: 1.5,
   });
-  assert.equal(cfgPut.status, 200);
-  const cfgAfter = await cfgPut.json() as { config: { emailBindBonusCny: number } };
-  assert.equal(cfgAfter.config.emailBindBonusCny, 1.5);
-  assert.equal((await (await h.request("/v1/site")).json() as { emailBindBonusCny?: number }).emailBindBonusCny, 1.5);
+  assert.equal(cfgDisabledPut.status, 200);
+  const sitePlatformOff = await (await h.request("/v1/site")).json() as { platformAvailable: boolean; emailBindBonusCny?: number };
+  assert.equal(sitePlatformOff.platformAvailable, false);
+  assert.equal(sitePlatformOff.emailBindBonusCny, undefined, "/v1/site must hide emailBindBonusCny when platformAvailable=false");
+
+  // Enable platform billing with budget -> /v1/site & /v1/account/usage expose emailBindBonusCny = 1.5.
+  h.billing.configure({ ...h.billing.config(), enabled: true, totalBudgetCny: 50, emailBindBonusCny: 1.5 });
+  const sitePlatformOn = await (await h.request("/v1/site")).json() as { platformAvailable: boolean; emailBindBonusCny?: number };
+  assert.equal(sitePlatformOn.platformAvailable, true);
+  assert.equal(sitePlatformOn.emailBindBonusCny, 1.5);
 
   const bonusGuest1 = await h.guest();
-  const bonusEmail = "lifetime-bonus@example.com";
-  const usageBeforeBind = await (await h.request("/v1/account/usage", bonusGuest1.cookie)).json() as { emailBindBonusCny?: number };
+  const bonusEmail = "lifetime-bonus@qq.com";
+  const usageBeforeBind = await (await h.request("/v1/account/usage", bonusGuest1.cookie)).json() as { emailBindBonusCny?: number; platformAvailable: boolean };
+  assert.equal(usageBeforeBind.platformAvailable, true);
   assert.equal(usageBeforeBind.emailBindBonusCny, 1.5);
   const sentOtp = await h.request("/v1/auth/email-otp/request-email-change", bonusGuest1.cookie, "POST", { newEmail: bonusEmail });
   assert.equal(sentOtp.status, 200);
   const bindRes = await h.request("/v1/auth/email-otp/change-email", bonusGuest1.cookie, "POST", {
     newEmail: bonusEmail,
     otp: h.mail.get(bonusEmail),
+    fingerprint: "fp-bonus-device-1",
   });
   assert.equal(bindRes.status, 200);
   assert.equal((await bindRes.json() as { emailBindBonusCny?: number }).emailBindBonusCny, 1.5);
   assert.equal(h.billing.view(bonusGuest1.user.id).grantedCny, 1.5);
 
-  // Verify email_hmac storage contains zero plaintext email.
+  // Verify email_hmac & fingerprint_hmac storage contains zero plaintext email or fingerprint.
   const bonusTableDump = JSON.stringify(h.database.prepare("SELECT * FROM website_email_bonus_claims").all());
   assert.equal(bonusTableDump.includes(bonusEmail), false, "website_email_bonus_claims must never store plaintext email");
+  assert.equal(bonusTableDump.includes("fp-bonus-device-1"), false, "website_email_bonus_claims must never store plaintext fingerprint");
+
+  // Another guest binding a different trusted email with the SAME L2 fingerprint succeeds with ¥0 bonus!
+  const sameFpGuest = await h.guest();
+  const sameFpEmail = "other-trusted@163.com";
+  assert.equal((await h.request("/v1/auth/email-otp/request-email-change", sameFpGuest.cookie, "POST", { newEmail: sameFpEmail })).status, 200);
+  const sameFpBind = await h.request("/v1/auth/email-otp/change-email", sameFpGuest.cookie, "POST", {
+    newEmail: sameFpEmail,
+    otp: h.mail.get(sameFpEmail),
+    fingerprint: "fp-bonus-device-1",
+  });
+  assert.equal(sameFpBind.status, 200);
+  assert.equal((await sameFpBind.json() as { emailBindBonusCny?: number }).emailBindBonusCny, undefined);
+  assert.equal(h.billing.view(sameFpGuest.user.id).grantedCny, 0);
+
+  // Another guest binding a custom/non-mainstream domain succeeds with ¥0 bonus!
+  const customDomainGuest = await h.guest();
+  await h.bind(customDomainGuest.cookie, "custom@example.com");
+  assert.equal(h.billing.view(customDomainGuest.user.id).grantedCny, 0);
 
   // Delete bonusGuest1 -> admin quota adjustment on deleted account must be rejected with 409!
   const delRes = await h.request("/v1/me", bonusGuest1.cookie, "DELETE", { confirmation: bonusEmail });
@@ -2362,10 +2557,10 @@ test("manual admin quota adjustment (audited, idempotent & charged-floor guarded
   });
   assert.equal(deletedQuotaRes.status, 409);
 
-  // Create a fresh guest and bind the exact same email -> MUST NOT grant bonus again!
+  // Create a fresh guest and bind the exact same email OR a +tag alias -> MUST NOT grant bonus again!
   const bonusGuest2 = await h.guest();
-  await h.bind(bonusGuest2.cookie, bonusEmail);
-  assert.equal(h.billing.view(bonusGuest2.user.id).grantedCny, 0, "re-binding the same email after deletion must never re-grant bonus");
+  await h.bind(bonusGuest2.cookie, "lifetime-bonus+retry@qq.com");
+  assert.equal(h.billing.view(bonusGuest2.user.id).grantedCny, 0, "re-binding via +tag alias after deletion must never re-grant bonus");
 });
 
 test("failed platform task retries cleanly after platform API key rotation, admin connection test works, usage testOnly filters server-side, and users list exposes short device/fingerprint tags", async t => {

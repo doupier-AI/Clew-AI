@@ -28,7 +28,7 @@ async function ready(page: Page) {
 async function emailAccess(page: Page, email: string, mode: "bind" | "login") {
   await page.goto("/settings/account");
   await ready(page);
-  await page.getByRole("radio", { name: mode === "bind" ? "注册并保存当前记录" : "登录已有账号", exact: true }).click();
+  await page.getByRole("radio", { name: mode === "bind" ? "绑定邮箱保存当前记录" : "登录已有账号", exact: true }).click();
   await page.getByLabel("邮箱", { exact: true }).fill(email);
   await page.getByRole("button", { name: "发送验证码", exact: true }).click();
   await expect(page.getByLabel("邮箱验证码")).toBeVisible();
@@ -301,7 +301,7 @@ test("4-layer anti-abuse grants trial once via WebCrypto PoW + lazy FingerprintJ
     const secondUsage = await (await page.request.get(`${origin}/v1/account/usage`)).json();
     expect(secondUsage.grantedCny).toBe(0);
     expect(secondUsage.trialGrant?.decision).toBe("duplicate_device");
-    await expect(page.getByText(/当前设备已领取过免费体验额度/).first()).toBeVisible();
+    await expect(page.getByText(/当前设备已领取过访客免费额度/).first()).toBeVisible();
   } finally {
     await server.close();
     await rm(root, { recursive: true, force: true });
@@ -374,6 +374,61 @@ test("resume invite link (?invite=...) strips URL immediately, bypasses closed p
     await expect(noticeBanner).toBeHidden();
     const hasHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     expect(hasHorizontalOverflow).toBe(false);
+  } finally {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("closed-guest mode allows direct email OTP signup with bonus guidance and displays topbar arrival notice after login", async ({ page }) => {
+  const root = await mkdtemp(join(resolve("e2e/.runtime"), "website-direct-email-e2e-"));
+  const reservation = createServer();
+  await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
+  const port = (reservation.address() as { port: number }).port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const otps = new Map<string, string>();
+  const server = await createWebsiteServer({
+    origin,
+    dataRoot: root,
+    port,
+    host: "127.0.0.1",
+    secret: "synthetic-direct-email-e2e-secret-".repeat(3),
+    production: false,
+    adminEmails: [],
+    webRoot: resolve("dist"),
+  }, {
+    autoRunTasks: false,
+    sendOtp: async (email, otp) => { otps.set(email, otp); },
+  });
+  server.billing.configure({
+    trialCny: 0,
+    totalBudgetCny: 50,
+    enabled: true,
+    guestAccessEnabled: false,
+    emailBindBonusCny: 2,
+  });
+  try {
+    await new Promise<void>(resolve => server.server.listen(port, "127.0.0.1", resolve));
+    await page.goto(`${origin}/research/new`);
+    await expect(page.getByText("使用邮箱验证码登录/注册，首次可获赠 ¥2 免费体验额度")).toBeVisible();
+    await page.getByLabel("邮箱", { exact: true }).fill("direct-signup@qq.com");
+    await page.getByRole("button", { name: "发送验证码", exact: true }).click();
+    await expect(page.getByLabel("邮箱验证码")).toBeVisible();
+    await expect.poll(() => otps.get("direct-signup@qq.com")).toBeTruthy();
+    await page.getByLabel("邮箱验证码").fill(otps.get("direct-signup@qq.com")!);
+    await page.getByRole("button", { name: "登录 / 注册", exact: true }).click();
+    await ready(page);
+    const noticeBanner = page.locator(".website-usage");
+    await expect(noticeBanner).toBeVisible();
+    await expect(noticeBanner).toContainText("邮箱账号已开通：已获赠 ¥2 首次邮箱体验额度");
+    const me = await (await page.request.get(`${origin}/v1/me`)).json();
+    expect(me.email).toBe("direct-signup@qq.com");
+    expect(me.guest).toBe(false);
+    const usage = await (await page.request.get(`${origin}/v1/account/usage`)).json();
+    expect(usage.grantedCny).toBe(2);
+    await page.getByRole("button", { name: "关闭奖励提示" }).click();
+    await expect(noticeBanner).toBeHidden();
   } finally {
     await server.close();
     await rm(root, { recursive: true, force: true });

@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { WebsiteSecrets } from "../apps/api/dist/website/crypto.js";
+import {
+  WebsiteAntiAbuse,
+  canonicalizeEmailForBonus,
+  emailBonusLookupHmacs,
+  hmacDeviceNonce,
+  hmacEmail,
+  hmacEmailForBonus,
+  hmacInviteCode,
+  isTrustedBonusEmailDomain,
+} from "../apps/api/dist/website/anti-abuse.js";
 import { WebsiteAccounts } from "../apps/api/dist/website/accounts.js";
 import { WebsiteBilling, money } from "../apps/api/dist/website/billing.js";
 import { WebsiteMeter } from "../apps/api/dist/website/meter.js";
@@ -248,7 +258,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
   try {
     db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY,email TEXT);');
     migrateWebsite(db);
-    assert.equal(WEBSITE_SCHEMA_VERSION, 12);
+    assert.equal(WEBSITE_SCHEMA_VERSION, 14);
 
     db.prepare("INSERT INTO website_usage_outbox (id, request_id, payload, collected_at) VALUES (?, ?, ?, ?)")
       .run("out-collected", "req-old", JSON.stringify({ physicalRequestId: "req-old" }), "2026-11-01T00:00:00.000Z");
@@ -260,7 +270,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
     `);
 
     migrateWebsite(db);
-    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
+    assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
     const outboxIndexes = (db.prepare("PRAGMA index_list(website_usage_outbox)").all() as Array<{ name: string }>).map((row) => row.name);
     assert.ok(outboxIndexes.includes("website_usage_outbox_pending_idx"));
     const remainingOutbox = db.prepare("SELECT id FROM website_usage_outbox").all() as Array<{ id: string }>;
@@ -369,7 +379,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
         UPDATE website_physical_requests SET created_at = NULL, status = NULL, user_id = NULL WHERE id = 'req-by-task';
       `);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
       const accountCols = (db.prepare("PRAGMA table_info(website_accounts)").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(accountCols.includes("has_personal_provider"));
       const replayedBilling = new WebsiteBilling(db, accounts);
@@ -393,7 +403,7 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
       const v9Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v9Tables.has("website_trial_grants"));
       assert.ok(v9Tables.has("website_trial_challenges"));
@@ -407,22 +417,23 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       `);
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
       const v10Tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       assert.ok(v10Tables.has("website_wallet_adjustments"));
       assert.ok(v10Tables.has("website_email_bonus_claims"));
 
-      // Simulate v10 -> v11 upgrade with duplicate user_id rows in website_email_bonus_claims.
+      // Simulate v10 -> v11 -> v12 -> v13 -> v14 upgrade with duplicate user_id rows in website_email_bonus_claims.
       db.exec(`
         DROP INDEX IF EXISTS website_trial_challenges_ip_pending_idx;
         DROP INDEX IF EXISTS website_email_bonus_claims_user_uidx;
+        DROP INDEX IF EXISTS website_email_bonus_claims_fp_uidx;
         DELETE FROM website_migrations WHERE version >= 11;
       `);
-      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('hmac-1', 'alice', 1000000, '2026-12-01T00:00:00.000Z')").run();
-      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('hmac-2', 'alice', 1000000, '2026-12-02T00:00:00.000Z')").run();
+      db.prepare("INSERT INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at) VALUES ('hmac-1', 'alice', 1000000, '2026-12-01T00:00:00.000Z')").run();
+      db.prepare("INSERT INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at) VALUES ('hmac-2', 'alice', 1000000, '2026-12-02T00:00:00.000Z')").run();
       migrateWebsite(db);
       migrateWebsite(db);
-      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 12);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
       assert.equal(
         (db.prepare("SELECT COUNT(*) AS n FROM website_email_bonus_claims WHERE user_id = 'alice'").get() as { n: number }).n,
         1,
@@ -434,11 +445,170 @@ test("website schema v5 -> v6 cleans collected outbox rows, flushAudit deletes f
       assert.ok(v12Tables.has("website_invites"));
       assert.ok(v12Tables.has("website_invite_claims"));
 
+      // Real v12 -> v13 migration replay: recreate legacy v12 website_invite_claims (no fingerprint_hmac column)
+      // with multiple historical rows under the same invite_id, then upgrade to v13 twice and verify partial UNIQUE index.
+      db.exec(`
+        DROP TABLE IF EXISTS website_invite_claims;
+        DROP TABLE IF EXISTS website_invites;
+        DELETE FROM website_migrations WHERE version >= 12;
+        CREATE TABLE website_invites (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          code_hmac TEXT NOT NULL UNIQUE,
+          code_prefix TEXT NOT NULL,
+          grant_micro_cny INTEGER NOT NULL CHECK(grant_micro_cny >= 0),
+          max_uses INTEGER NOT NULL CHECK(max_uses >= 1),
+          used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0),
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+          expires_at TEXT,
+          created_by_user_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        );
+        CREATE TABLE website_invite_claims (
+          id TEXT PRIMARY KEY,
+          invite_id TEXT NOT NULL REFERENCES website_invites(id),
+          user_id TEXT NOT NULL REFERENCES website_accounts(user_id),
+          device_nonce_hmac TEXT,
+          granted_micro_cny INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(invite_id, user_id)
+        );
+        CREATE INDEX website_invite_claims_invite_idx ON website_invite_claims(invite_id, created_at);
+        CREATE UNIQUE INDEX website_invite_claims_device_uidx
+          ON website_invite_claims(invite_id, device_nonce_hmac) WHERE device_nonce_hmac IS NOT NULL;
+        INSERT INTO website_migrations VALUES (12, datetime('now'));
+      `);
+      const migrationSecrets = new WebsiteSecrets("v12-to-v13-migration-secret-".repeat(3));
+      const legacyInviteCode = "clw_legacy_v12_invite_01";
+      const legacyDeviceNonce = "legacy-v12-device-001";
+      const legacyInviteHmac = hmacInviteCode(migrationSecrets, legacyInviteCode)!;
+      const legacyDeviceHmac = hmacDeviceNonce(migrationSecrets, legacyDeviceNonce)!;
+      db.prepare(`
+        INSERT INTO website_invites(id, label, code_hmac, code_prefix, grant_micro_cny, max_uses, used_count, enabled, expires_at, created_by_user_id, created_at, revoked_at)
+        VALUES ('inv-v12', '历史v12通道', ?, 'clw_legacy', 2000000, 10, 2, 1, NULL, 'alice', '2026-12-05T00:00:00.000Z', NULL)
+      `).run(legacyInviteHmac);
+      db.prepare(`
+        INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, granted_micro_cny, created_at)
+        VALUES ('claim-v12-1', 'inv-v12', 'alice', ?, 2000000, '2026-12-05T00:01:00.000Z')
+      `).run(legacyDeviceHmac);
+      db.prepare(`
+        INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, granted_micro_cny, created_at)
+        VALUES ('claim-v12-2', 'inv-v12', 'bob', 'dev-hmac-2', 2000000, '2026-12-05T00:02:00.000Z')
+      `).run();
+
+      migrateWebsite(db);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
+      const claimCols = (db.prepare("PRAGMA table_info(website_invite_claims)").all() as Array<{ name: string }>).map(c => c.name);
+      assert.ok(claimCols.includes("fingerprint_hmac"), "v13 migration must add fingerprint_hmac column");
+      const legacyClaims = (db.prepare("SELECT id, fingerprint_hmac FROM website_invite_claims WHERE invite_id = 'inv-v12' ORDER BY id").all() as Array<{ id: string; fingerprint_hmac: string | null }>)
+        .map(r => ({ id: r.id, fingerprint_hmac: r.fingerprint_hmac }));
+      assert.deepEqual(legacyClaims, [
+        { id: "claim-v12-1", fingerprint_hmac: null },
+        { id: "claim-v12-2", fingerprint_hmac: null },
+      ], "v13 partial unique index must preserve multiple historical NULL fingerprint_hmac rows under same invite_id");
+      const v13ClaimIndexes = db.prepare("PRAGMA index_list(website_invite_claims)").all() as Array<{ name: string; unique: number }>;
+      assert.ok(v13ClaimIndexes.some(idx => idx.name === "website_invite_claims_fp_uidx" && idx.unique === 1));
+      db.prepare('INSERT INTO "user" VALUES (?,?)').run("carol", "carol@example.com");
+      db.prepare('INSERT INTO "user" VALUES (?,?)').run("dave", "dave@example.com");
+      accounts.ensure({ id: "carol", email: "carol@example.com", emailVerified: false });
+      accounts.ensure({ id: "dave", email: "dave@example.com", emailVerified: false });
+      db.prepare(`
+        INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, fingerprint_hmac, granted_micro_cny, created_at)
+        VALUES ('claim-v13-1', 'inv-v12', 'carol', 'dev-hmac-3', 'fp-hmac-shared', 2000000, '2026-12-06T00:01:00.000Z')
+      `).run();
+      assert.throws(() => {
+        db.prepare(`
+          INSERT INTO website_invite_claims(id, invite_id, user_id, device_nonce_hmac, fingerprint_hmac, granted_micro_cny, created_at)
+          VALUES ('claim-v13-2', 'inv-v12', 'dave', 'dev-hmac-4', 'fp-hmac-shared', 2000000, '2026-12-06T00:02:00.000Z')
+        `).run();
+      }, /UNIQUE constraint failed/, "v13 partial unique index must reject duplicate non-NULL (invite_id, fingerprint_hmac)");
+
+      // Business-layer continuity on migrated inv-v12:
+      // 1) Historical v12 L1 device_nonce_hmac still blocks replay via inspectInviteForGuestGate.
+      // 2) New v13 guest redeems inv-v12, persists fingerprint_hmac, and blocks subsequent L2 incognito replay.
+      const migrationAntiAbuse = new WebsiteAntiAbuse(db, migrationSecrets);
+      billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 100, guestAccessEnabled: true });
+      const legacyL1Gate = billing.inspectInviteForGuestGate(legacyInviteCode, migrationSecrets, legacyDeviceNonce);
+      assert.equal(legacyL1Gate.active, false);
+      assert.equal(legacyL1Gate.status, "already_claimed");
+
+      db.prepare('INSERT INTO "user" VALUES (?,?)').run("eve", "eve@example.com");
+      const eveProvision = billing.provisionGuestAccount({
+        user: { id: "eve", email: "eve@example.com", emailVerified: false },
+        antiAbuse: migrationAntiAbuse,
+        antiAbuseInput: { deviceNonce: "v13-eve-device-001", fingerprint: "v13-eve-fp-001" },
+        verifierResult: { ok: true },
+        inviteCode: legacyInviteCode,
+        secrets: migrationSecrets,
+      });
+      assert.equal(eveProvision.decision, "invite_granted");
+      assert.equal(eveProvision.grantedCny, 2);
+      assert.equal(eveProvision.inviteResult?.status, "redeemed");
+
+      const v13L2Gate = billing.inspectInviteForGuestGate(
+        legacyInviteCode,
+        migrationSecrets,
+        "v13-incognito-device-002",
+        undefined,
+        "v13-eve-fp-001",
+      );
+      assert.equal(v13L2Gate.active, false);
+      assert.equal(v13L2Gate.status, "already_claimed");
+      assert.match(v13L2Gate.reason ?? "", /浏览器环境已领取过/);
+
+      db.prepare('INSERT INTO "user" VALUES (?,?)').run("frank", "frank@example.com");
+      const frankProvision = billing.provisionGuestAccount({
+        user: { id: "frank", email: "frank@example.com", emailVerified: false },
+        antiAbuse: migrationAntiAbuse,
+        antiAbuseInput: { deviceNonce: "v13-incognito-device-002", fingerprint: "v13-eve-fp-001" },
+        verifierResult: { ok: true },
+        inviteCode: legacyInviteCode,
+        secrets: migrationSecrets,
+      });
+      assert.equal(frankProvision.decision, "already_claimed");
+      assert.equal(frankProvision.grantedCny, 0);
+      assert.equal(frankProvision.inviteResult?.status, "already_claimed");
+
       db.prepare('INSERT INTO "user" VALUES (?,?)').run("lazy-check", "lazy@example.com");
       accounts.ensure({ id: "lazy-check", email: "lazy@example.com", emailVerified: true });
       billing.ensureWallet("lazy-check");
       assert.equal(billing.view("lazy-check").grantedCny, 0, "ensureWallet must only ensure an empty (0, 0) wallet row");
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM website_claims WHERE subject_id='lazy-check'").get()?.n, 0);
+
+      // Real v13 -> v14 migration replay: recreate legacy v13 website_email_bonus_claims (without fingerprint_hmac)
+      // with multiple historical rows, upgrade to v14 idempotently twice, and verify partial UNIQUE index preserves NULLs and blocks duplicate non-NULL fingerprints.
+      db.exec(`
+        DROP TABLE IF EXISTS website_email_bonus_claims;
+        DELETE FROM website_migrations WHERE version >= 14;
+        CREATE TABLE website_email_bonus_claims (
+          email_hmac TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          granted_micro_cny INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX website_email_bonus_claims_user_uidx ON website_email_bonus_claims(user_id);
+      `);
+      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('v13-email-1', 'alice', 1000000, '2026-12-05T00:00:00.000Z')").run();
+      db.prepare("INSERT INTO website_email_bonus_claims VALUES ('v13-email-2', 'bob', 1000000, '2026-12-05T01:00:00.000Z')").run();
+      migrateWebsite(db);
+      migrateWebsite(db);
+      assert.equal((db.prepare("SELECT MAX(version) AS version FROM website_migrations").get() as { version: number }).version, 14);
+      const v14BonusCols = (db.prepare("PRAGMA table_info(website_email_bonus_claims)").all() as Array<{ name: string }>).map(c => c.name);
+      assert.ok(v14BonusCols.includes("fingerprint_hmac"), "v14 migration must add fingerprint_hmac column");
+      const v14LegacyRows = (db.prepare("SELECT email_hmac, fingerprint_hmac FROM website_email_bonus_claims ORDER BY email_hmac").all() as Array<{ email_hmac: string; fingerprint_hmac: string | null }>)
+        .map(r => ({ email_hmac: r.email_hmac, fingerprint_hmac: r.fingerprint_hmac }));
+      assert.deepEqual(v14LegacyRows, [
+        { email_hmac: "v13-email-1", fingerprint_hmac: null },
+        { email_hmac: "v13-email-2", fingerprint_hmac: null },
+      ], "v14 partial unique index must preserve multiple historical NULL fingerprint_hmac rows");
+      const v14BonusIndexes = db.prepare("PRAGMA index_list(website_email_bonus_claims)").all() as Array<{ name: string; unique: number }>;
+      assert.ok(v14BonusIndexes.some(idx => idx.name === "website_email_bonus_claims_fp_uidx" && idx.unique === 1));
+      db.prepare("INSERT INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at, fingerprint_hmac) VALUES ('v14-email-1', 'carol', 1000000, '2026-12-06T00:00:00.000Z', 'fp-bonus-shared')").run();
+      assert.throws(() => {
+        db.prepare("INSERT INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at, fingerprint_hmac) VALUES ('v14-email-2', 'dave', 1000000, '2026-12-06T00:01:00.000Z', 'fp-bonus-shared')").run();
+      }, /UNIQUE constraint failed/, "v14 partial unique index must reject duplicate non-NULL fingerprint_hmac");
     } finally {
       billing.close();
     }
@@ -560,6 +730,302 @@ test("billing hardening: legacy config compatibility, cross-field PoW validation
     assert.equal(secondDifferentEmailSameUser.grantedCny, 0);
     assert.equal(secondDifferentEmailSameUser.alreadyClaimed, true);
     assert.equal(billing.view("alice").grantedCny, 3.5);
+
+    // 5) overview().accountSummary merges deleting + deleted into deleted and always reconciles active + disabled + deleted === total.
+    db.exec('CREATE TABLE IF NOT EXISTS "account"("userId" TEXT); CREATE TABLE IF NOT EXISTS "verification"(identifier TEXT);');
+    db.prepare('INSERT INTO "user" VALUES (?,?)').run("carol", "carol@example.com");
+    db.prepare('INSERT INTO "user" VALUES (?,?)').run("dave", "dave@example.com");
+    accounts.ensure({ id: "carol", email: "carol@example.com", emailVerified: true });
+    accounts.ensure({ id: "dave", email: "dave@example.com", emailVerified: true });
+    accounts.disable("carol", true);
+    accounts.beginDeletion("dave");
+    accounts.finishDeletion("dave");
+    // At this point: alice=active, carol=disabled, bob=deleting, dave=deleted.
+    const summary = billing.overview().accountSummary;
+    assert.deepEqual(summary, { total: 4, active: 1, disabled: 1, deleted: 2 });
+    assert.equal(summary.active + summary.disabled + summary.deleted, summary.total);
+  } finally {
+    db.close();
+  }
+});
+
+test("email bonus eligibility & provisionEmailAccount: trusted domains, +tag canonicalization, L2 fingerprint dedup, old-account guard, platformAvailable gate, and disabled account block", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec('CREATE TABLE "user"(id TEXT PRIMARY KEY, email TEXT, emailVerified INTEGER DEFAULT 1, isAnonymous INTEGER DEFAULT 0);');
+    db.exec('CREATE TABLE "session"(id TEXT PRIMARY KEY, "userId" TEXT);');
+    const accounts = new WebsiteAccounts(db, ["admin@qq.com"]);
+    const billing = new WebsiteBilling(db, accounts);
+    const secrets = new WebsiteSecrets("email-bonus-unit-test-secret-".repeat(3));
+
+    // 1) +tag, Gmail dot/googlemail, and Proton domain/separator canonicalization + legacy dual-lookup compatibility.
+    assert.equal(canonicalizeEmailForBonus("Alice@QQ.com"), "alice@qq.com");
+    assert.equal(canonicalizeEmailForBonus("Alice+promo@QQ.com"), "alice@qq.com");
+    assert.equal(canonicalizeEmailForBonus("M.y.User+promo@GoogleMail.com"), "myuser@gmail.com");
+    assert.equal(canonicalizeEmailForBonus("A.b-c_d+tag@pm.me"), "abcd@proton.me");
+    assert.equal(canonicalizeEmailForBonus("a.b@protonmail.com"), "ab@proton.me");
+    assert.equal(hmacEmailForBonus(secrets, "alice@qq.com"), hmacEmail(secrets, "alice@qq.com"));
+    assert.equal(hmacEmailForBonus(secrets, "alice+tag1@qq.com"), hmacEmail(secrets, "alice@qq.com"));
+    assert.equal(hmacEmailForBonus(secrets, "m.y.user@gmail.com"), hmacEmailForBonus(secrets, "myuser@googlemail.com"));
+    const dottedLookup = emailBonusLookupHmacs(secrets, "legacy.user@gmail.com");
+    assert.equal(dottedLookup.length, 2);
+    assert.ok(dottedLookup.includes(hmacEmail(secrets, "legacy.user@gmail.com")), "lookup keys must retain legacy dotted Gmail HMAC for v10-v13 compatibility");
+    assert.ok(dottedLookup.includes(hmacEmail(secrets, "legacyuser@gmail.com")));
+
+    // 2) Trusted mainstream domain whitelist (includes .edu / .edu.cn / .ac.cn; excludes custom/example/disposable domains).
+    for (const trusted of ["a@qq.com", "b@163.com", "c@126.com", "d@gmail.com", "e@outlook.com", "f@icloud.com", "g@mails.tsinghua.edu.cn", "h@mit.edu", "i@ucas.ac.cn"]) {
+      assert.equal(isTrustedBonusEmailDomain(trusted), true, `${trusted} should be trusted for automatic bonus`);
+    }
+    for (const untrusted of ["a@example.com", "b@my-catchall.xyz", "c@mailinator.com", "d@edu.cn", "not-an-email"]) {
+      assert.equal(isTrustedBonusEmailDomain(untrusted), false, `${untrusted} should NOT receive automatic bonus`);
+    }
+
+    // 3) platformAvailable gate: when enabled=false or budget=0, provisionEmailAccount still creates the account cleanly with ¥0 bonus.
+    billing.configure({ enabled: false, trialCny: 0, totalBudgetCny: 50, emailBindBonusCny: 2 });
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-off", "off@qq.com");
+    const offRes = billing.provisionEmailAccount({
+      user: { id: "u-off", email: "off@qq.com", emailVerified: true },
+      secrets,
+      fingerprint: "fp-off-01",
+    });
+    assert.equal(offRes.isNewAccount, true);
+    assert.equal(offRes.grantedCny, 0);
+    assert.equal(offRes.bonusDecision, "platform_unavailable");
+    assert.equal(billing.view("u-off").grantedCny, 0);
+    assert.equal(Object.hasOwn(billing.view("u-off"), "emailBindBonusCny"), false);
+
+    // Enable platform billing with budget.
+    billing.configure({ enabled: true, trialCny: 0, totalBudgetCny: 50, emailBindBonusCny: 2 });
+
+    // 4) Existing legacy account / admin re-login (isNewAccount === false) must NEVER claim email bonus!
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-admin", "admin@qq.com");
+    accounts.ensure({ id: "u-admin", email: "admin@qq.com", emailVerified: true });
+    billing.ensureWallet("u-admin");
+    const adminRelogin = billing.provisionEmailAccount({
+      user: { id: "u-admin", email: "admin@qq.com", emailVerified: true },
+      secrets,
+      fingerprint: "fp-admin-01",
+    });
+    assert.equal(adminRelogin.isNewAccount, false);
+    assert.equal(adminRelogin.grantedCny, 0);
+    assert.equal(billing.view("u-admin").grantedCny, 0);
+
+    // 5) New trusted email account claims bonus once, records fingerprint_hmac; +tag alias and same L2 fingerprint still register with ¥0.
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-new-1", "alice@qq.com");
+    const new1 = billing.provisionEmailAccount({
+      user: { id: "u-new-1", email: "alice@qq.com", emailVerified: true },
+      secrets,
+      fingerprint: "fp-device-A",
+    });
+    assert.equal(new1.isNewAccount, true);
+    assert.equal(new1.grantedCny, 2);
+    assert.equal(new1.bonusDecision, "granted");
+    assert.equal(billing.view("u-new-1").grantedCny, 2);
+
+    // +tag alias with a DIFFERENT fingerprint is still blocked from bonus by canonical email_hmac.
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-plus-tag", "alice+alias@qq.com");
+    const plusRes = billing.provisionEmailAccount({
+      user: { id: "u-plus-tag", email: "alice+alias@qq.com", emailVerified: true },
+      secrets,
+      fingerprint: "fp-device-B",
+    });
+    assert.equal(plusRes.isNewAccount, true);
+    assert.equal(plusRes.grantedCny, 0);
+    assert.equal(plusRes.bonusDecision, "already_claimed_email");
+
+    // Different trusted email on the SAME L2 fingerprint is blocked from bonus (but account creation succeeds!).
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-same-fp", "bob@163.com");
+    const sameFpRes = billing.provisionEmailAccount({
+      user: { id: "u-same-fp", email: "bob@163.com", emailVerified: true },
+      secrets,
+      fingerprint: "fp-device-A",
+    });
+    assert.equal(sameFpRes.isNewAccount, true);
+    assert.equal(sameFpRes.grantedCny, 0);
+    assert.equal(sameFpRes.bonusDecision, "already_claimed_fingerprint");
+    assert.equal(billing.view("u-same-fp").grantedCny, 0);
+
+    // Custom/untrusted domain still creates account cleanly with ¥0 bonus.
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-custom", "user@my-custom-domain.io");
+    const customRes = billing.provisionEmailAccount({
+      user: { id: "u-custom", email: "user@my-custom-domain.io", emailVerified: true },
+      secrets,
+      fingerprint: "fp-device-C",
+    });
+    assert.equal(customRes.isNewAccount, true);
+    assert.equal(customRes.grantedCny, 0);
+    assert.equal(customRes.bonusDecision, "untrusted_domain");
+
+    // 6) Gmail dot/googlemail variants & legacy dotted Gmail row compatibility + optional IP network cap (Option A).
+    // Seed a legacy v10-v13 dotted Gmail row directly to prove backward-compatible lookup prevents re-claiming.
+    db.prepare(
+      "INSERT INTO website_email_bonus_claims(email_hmac, user_id, granted_micro_cny, created_at, fingerprint_hmac) VALUES (?,?,?,?,NULL)",
+    ).run(hmacEmail(secrets, "legacy.dotted@gmail.com"), "u-legacy-gmail", 2_000_000, "2026-12-01T00:00:00.000Z");
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-legacy-retry", "legacy.dotted@gmail.com");
+    const legacyGmailRetry = billing.provisionEmailAccount({
+      user: { id: "u-legacy-retry", email: "legacy.dotted@gmail.com", emailVerified: true },
+      secrets,
+    });
+    assert.equal(legacyGmailRetry.grantedCny, 0);
+    assert.equal(legacyGmailRetry.bonusDecision, "already_claimed_email");
+
+    // Fresh Gmail claim stores dotless canonical key, blocking all dot & googlemail.com variants even when fingerprint is omitted.
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-gmail-1", "m.yclew@gmail.com");
+    const gmail1 = billing.provisionEmailAccount({
+      user: { id: "u-gmail-1", email: "m.yclew@gmail.com", emailVerified: true },
+      secrets,
+    });
+    assert.equal(gmail1.grantedCny, 2);
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-gmail-2", "my.clew@googlemail.com");
+    const gmail2 = billing.provisionEmailAccount({
+      user: { id: "u-gmail-2", email: "my.clew@googlemail.com", emailVerified: true },
+      secrets,
+    });
+    assert.equal(gmail2.isNewAccount, true);
+    assert.equal(gmail2.grantedCny, 0);
+    assert.equal(gmail2.bonusDecision, "already_claimed_email");
+
+    // Option A: when admin enables maxGrantsPerIp > 0, email bonus respects IP cap without blocking account creation (even if fingerprint is omitted).
+    const antiAbuse = new WebsiteAntiAbuse(db, secrets);
+    billing.configure({
+      enabled: true,
+      trialCny: 0,
+      totalBudgetCny: 50,
+      emailBindBonusCny: 2,
+      antiAbuse: { enabled: true, maxGrantsPerIp: 1, maxGrantsPerSubnet: 0, windowHours: 24 },
+    });
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-ip-1", "ipuser1@qq.com");
+    const ip1 = billing.provisionEmailAccount({
+      user: { id: "u-ip-1", email: "ipuser1@qq.com", emailVerified: true },
+      secrets,
+      antiAbuse,
+      clientIp: "203.0.113.50",
+    });
+    assert.equal(ip1.grantedCny, 2);
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-ip-2", "ipuser2@163.com");
+    const ip2 = billing.provisionEmailAccount({
+      user: { id: "u-ip-2", email: "ipuser2@163.com", emailVerified: true },
+      secrets,
+      antiAbuse,
+      clientIp: "203.0.113.50",
+    });
+    assert.equal(ip2.isNewAccount, true);
+    assert.equal(ip2.grantedCny, 0);
+    assert.equal(ip2.bonusDecision, "ip_rate_limited");
+    db.prepare('INSERT INTO "user" VALUES (?, ?, 1, 0)').run("u-ip-3", "ipuser3@163.com");
+    const ip3 = billing.provisionEmailAccount({
+      user: { id: "u-ip-3", email: "ipuser3@163.com", emailVerified: true },
+      secrets,
+      antiAbuse,
+      clientIp: "203.0.113.51",
+    });
+    assert.equal(ip3.grantedCny, 2);
+
+    // 7) Disabled account throws 403 account_unavailable.
+    accounts.disable("u-new-1", true);
+    assert.throws(
+      () => billing.provisionEmailAccount({
+        user: { id: "u-new-1", email: "alice@qq.com", emailVerified: true },
+        secrets,
+      }),
+      (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 403 && (err as { code?: string }).code === "account_unavailable",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("Pre-release billing regressions: Layer-3 global cutoff in loose mode, background_quota_skipped on zero budget, and independent MinerU daily quota", () => {
+  const { db, billing, accounts } = fixture();
+  try {
+    // 1) Loose mode (allowOverrunLastTask: true) MUST still honor Layer-3 global budget cutoff.
+    billing.configure({ enabled: true, trialCny: 10, totalBudgetCny: 0.5, allowOverrunLastTask: true });
+    const first = billing.planAdmission({
+      userId: "alice",
+      source: "platform",
+      model: "chat",
+      category: "foreground_stream",
+      inputCost: money(0.1),
+      estimatedInputTokens: 100,
+      estimatedOutputCost: money(0.4),
+    });
+    billing.settle(first.id, money(0.5));
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "bob",
+        source: "platform",
+        model: "chat",
+        category: "foreground_stream",
+        inputCost: money(0.05),
+        estimatedInputTokens: 100,
+        estimatedOutputCost: money(0.05),
+      }),
+      (err: unknown) => err instanceof Error && (err as { code?: string; status?: number }).status === 402,
+      "exhausted global budget must block even when allowOverrunLastTask=true",
+    );
+
+    // 2) background_auxiliary returns background_quota_skipped when global budget is exhausted or platform disabled.
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "bob",
+        source: "platform",
+        model: "term_markers",
+        category: "background_auxiliary",
+        inputCost: money(0.02),
+        estimatedInputTokens: 100,
+        estimatedOutputCost: money(0.03),
+      }),
+      (err: unknown) => err instanceof Error && (err as { code?: string }).code === "background_quota_skipped",
+    );
+    billing.configure({ enabled: false, trialCny: 10, totalBudgetCny: 10 });
+    assert.throws(
+      () => billing.planAdmission({
+        userId: "bob",
+        source: "platform",
+        model: "term_markers",
+        category: "background_auxiliary",
+        inputCost: money(0.02),
+        estimatedInputTokens: 100,
+        estimatedOutputCost: money(0.03),
+      }),
+      (err: unknown) => err instanceof Error && (err as { code?: string }).code === "background_quota_skipped",
+    );
+
+    // 3) Independent MinerU official API daily quota allows ¥0-wallet user up to daily limit, then rejects.
+    const prevGuestLimit = process.env.CLEW_MINERU_GUEST_DAILY_LIMIT;
+    const prevGlobalLimit = process.env.CLEW_MINERU_GLOBAL_DAILY_LIMIT;
+    process.env.CLEW_MINERU_GUEST_DAILY_LIMIT = "2";
+    process.env.CLEW_MINERU_GLOBAL_DAILY_LIMIT = "10";
+    try {
+      db.prepare('INSERT INTO "user" VALUES (?, ?)').run("guest-zero", "");
+      accounts.ensure({ id: "guest-zero", email: "", emailVerified: false });
+      billing.ensureWallet("guest-zero");
+      assert.equal(billing.view("guest-zero").availableCny, 0);
+
+      const baseRec = (id: string) => ({
+        physicalRequestId: id,
+        userId: "guest-zero",
+        requestedModel: "mineru-api",
+        purpose: "document_parsing",
+        fundingSource: "infrastructure",
+        recordKind: "parser_operation",
+        status: "started",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const r1 = billing.admitParserOperation("guest-zero", "mineru-api", baseRec("mineru-1"));
+      const r2 = billing.admitParserOperation("guest-zero", "mineru-api", baseRec("mineru-2"));
+      const r3 = billing.admitParserOperation("guest-zero", "mineru-api", baseRec("mineru-3"));
+      assert.equal(r1.allowed, true);
+      assert.equal(r2.allowed, true);
+      assert.equal(r3.allowed, false);
+      if (!r3.allowed) assert.equal(r3.code, "parser_guest_quota");
+    } finally {
+      if (prevGuestLimit === undefined) delete process.env.CLEW_MINERU_GUEST_DAILY_LIMIT;
+      else process.env.CLEW_MINERU_GUEST_DAILY_LIMIT = prevGuestLimit;
+      if (prevGlobalLimit === undefined) delete process.env.CLEW_MINERU_GLOBAL_DAILY_LIMIT;
+      else process.env.CLEW_MINERU_GLOBAL_DAILY_LIMIT = prevGlobalLimit;
+    }
   } finally {
     db.close();
   }
