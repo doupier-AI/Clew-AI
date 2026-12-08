@@ -80,6 +80,34 @@ jobs:
           echo "" >> "${GITHUB_STEP_SUMMARY}"
           echo "${{ steps.gate.outputs.skip_reason }}" >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Harden Docker DNS and upload concurrency for cross-region registries
+        if: steps.gate.outputs.should_build == 'true'
+        env:
+          REGISTRY: ${{ steps.gate.outputs.registry }}
+        run: |
+          set -euo pipefail
+          # Resolve registry via reliable public DNS (bypassing intermittent Azure 168.63.129.16 NXDOMAIN) and pin IPv4 in /etc/hosts.
+          resolved_ip=""
+          for dns_server in 223.5.5.5 8.8.8.8 1.1.1.1; do
+            resolved_ip="$(dig +short +time=3 +tries=2 @"${dns_server}" A "${REGISTRY}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+            if [[ -n "${resolved_ip}" ]]; then
+              echo "Pinned registry IPv4 via ${dns_server} for upload stability."
+              echo "${resolved_ip} ${REGISTRY}" | sudo tee -a /etc/hosts >/dev/null
+              break
+            fi
+          done
+
+          # Configure Docker daemon with redundant DNS and conservative upload concurrency for cross-Pacific pushes.
+          sudo python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("/etc/docker/daemon.json")
+          data = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          data["dns"] = ["223.5.5.5", "8.8.8.8", "1.1.1.1"]
+          data["max-concurrent-uploads"] = 2
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+          sudo systemctl restart docker
+
       - name: Set up Docker Buildx
         if: steps.gate.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v3
@@ -92,15 +120,15 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push immutable linux/amd64 image
-        id: build
+      - name: Build linux/amd64 image into local Docker daemon
         if: steps.gate.outputs.should_build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
           provenance: false
           sbom: false
           build-args: |
@@ -111,11 +139,41 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Push immutable image tags with retry
+        id: push
+        if: steps.gate.outputs.should_build == 'true'
+        env:
+          IMAGE: ${{ steps.gate.outputs.image }}
+          SHORT_SHA: ${{ steps.gate.outputs.short_sha }}
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          push_with_retry() {
+            local ref="$1"
+            for attempt in 1 2 3 4; do
+              if docker push "${ref}"; then
+                return 0
+              fi
+              echo "docker push attempt ${attempt}/4 failed; retrying..." >&2
+              sleep "$((attempt * 5))"
+            done
+            return 1
+          }
+          push_with_retry "${IMAGE}:${SHORT_SHA}"
+          push_with_retry "${IMAGE}:sha-${FULL_SHA}"
+          repo_digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${SHORT_SHA}")"
+          digest="${repo_digest##*@}"
+          if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Failed to resolve immutable sha256 digest after push."
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
       - name: Publish immutable release digest summary
         if: steps.gate.outputs.should_build == 'true'
         env:
           SHORT_SHA: ${{ steps.gate.outputs.short_sha }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
           {
