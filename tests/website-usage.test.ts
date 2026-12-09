@@ -576,8 +576,9 @@ test("UsageAudit upgrades legacy table, backfills indexed columns, filters witho
       assert.equal(report.topAccounts[0]!.email, "alice@example.com");
 
       // days=1 uses rolling 24h window across UTC midnight (e.g. at 00:05Z, a call 6h earlier must still be counted).
-      const crossMidnightNow = new Date("2026-12-10T00:05:00.000Z");
-      const sixHoursAgo = new Date("2026-12-09T18:05:00.000Z").toISOString();
+      const baseNow = new Date(nowIso);
+      const crossMidnightNow = new Date(Date.UTC(baseNow.getUTCFullYear(), baseNow.getUTCMonth(), baseNow.getUTCDate() + 10, 0, 5, 0, 0));
+      const sixHoursAgo = new Date(crossMidnightNow.getTime() - 6 * 60 * 60 * 1000).toISOString();
       const rollingAudit = new UsageAudit(auditPath);
       try {
         rollingAudit.collect({
