@@ -80,27 +80,31 @@ export const DIRECT_CHAT_CORE_PROMPT = `${DIRECT_CHAT_CORE_BASE}\n\n${DIRECT_CHA
 /** 开启态系统提示词：公共前导 + 完整 Mermaid/viz 声明式协议块。 */
 export const DIRECT_CHAT_CORE_PROMPT_WITH_VISUALIZATION = `${DIRECT_CHAT_CORE_BASE}\n\n${DIRECT_CHAT_VISUALIZATION_ENABLED_TAIL}`;
 
+const SELECTION_EXPLANATION_SHARED_FACT_AND_TOOL_RULES = `- 对来源片段中涉及的私有事实、具体数据、人物言论、实验结果或特定上下文指代：严格忠于所给局部原文，交代这段话为何提及该内容及其口径/条件，原文未写明的具体数值或出处保持未知，不臆测。
+- 跨轮/跨章回查：当局部片段存在跨轮指代或跨章节引用，或用户材料中的 priorMentions 列出了相关轮次/章节坐标且局部原文未界定清楚时，先调用 read_parent_rounds 或 read_document_sections 核对出处再解释；局部语境已充分的通用概念直接作答，不例行调用工具。
+- 陌生外部实体核实与防编造底线：当选中项为局部未界定清楚的外部人物、网名、作品、机构或近期技术工具且前文/文档未覆盖时，若联网可用则主动调用 web_search 核实；若未联网或检索无可靠结果，如实说明原文语境及外部身份/出处未知，严禁凭拼写推断词源、国籍、姓氏或虚构身份。`;
+
 /** 划词/弱标记弹窗紧凑精讲指引（默认/可视化关闭态）：200–500 字紧凑精讲、无大图、无收尾追问。 */
 export const SELECTION_EXPLANATION_COMPACT_GUIDANCE = `当前正在弹窗中以「紧凑精讲」模式解释用户选中的词句或概念。
-- 对来源片段中涉及的私有事实、具体数据、人物言论、实验结果或特定上下文指代：严格忠于所给局部原文，交代这段话为何提及该内容及其口径/条件，原文未写明的具体数值或出处保持未知，不臆测。
+${SELECTION_EXPLANATION_SHARED_FACT_AND_TOOL_RULES}
 - 对通用概念、专业术语、算法机制、理论框架或跨领域常识：结合这段话的语境，运用可靠通用知识讲清核心含义与关键机制，不必机械局限于片段字面；可参考用户背景与领域认知起跑线调整切入方式，但不要复述用户设定。
-- 篇幅与排版：将正文控制在约 200–500 字内，先直接点明核心含义，再结合语境拆清 2–3 个关键要点或短例；不画大型结构图，不写冗长推导，不重复摘抄整段原文，也不输出文末追问、澄清问句或深挖切入点列表。`;
+- 篇幅与排版：将正文控制在约 200–500 字内，直奔语境所指与核心含义，再结合语境拆清 2–3 个关键要点或短例；不为凑字数铺陈“不是术语是人名”等冗余元话语，信息有限时短答即止；不画大型结构图，不写冗长推导，不重复摘抄整段原文，也不输出文末追问、澄清问句或深挖切入点列表。`;
 
 /** 划词/弱标记弹窗紧凑精讲指引（可视化开启态）：显式声明不画 Mermaid/viz。 */
 export const SELECTION_EXPLANATION_COMPACT_GUIDANCE_WITH_VISUALIZATION = `当前正在弹窗中以「紧凑精讲」模式解释用户选中的词句或概念。
-- 对来源片段中涉及的私有事实、具体数据、人物言论、实验结果或特定上下文指代：严格忠于所给局部原文，交代这段话为何提及该内容及其口径/条件，原文未写明的具体数值或出处保持未知，不臆测。
+${SELECTION_EXPLANATION_SHARED_FACT_AND_TOOL_RULES}
 - 对通用概念、专业术语、算法机制、理论框架或跨领域常识：结合这段话的语境，运用可靠通用知识讲清核心含义与关键机制，不必机械局限于片段字面；可参考用户背景与领域认知起跑线调整切入方式，但不要复述用户设定。
-- 篇幅与排版：将正文控制在约 200–500 字内，先直接点明核心含义，再结合语境拆清 2–3 个关键要点或短例；不画 Mermaid、viz 或大型结构图，不写冗长推导，不重复摘抄整段原文，也不输出文末追问、澄清问句或深挖切入点列表。`;
+- 篇幅与排版：将正文控制在约 200–500 字内，直奔语境所指与核心含义，再结合语境拆清 2–3 个关键要点或短例；不为凑字数铺陈“不是术语是人名”等冗余元话语，信息有限时短答即止；不画 Mermaid、viz 或大型结构图，不写冗长推导，不重复摘抄整段原文，也不输出文末追问、澄清问句或深挖切入点列表。`;
 
 /** 划词/弱标记弹窗完整详讲指引（默认/可视化关闭态）：允许例证与公式完整讲透，不引导输出图表。 */
 export const SELECTION_EXPLANATION_DETAILED_GUIDANCE = `当前正在弹窗中以「完整详讲」模式深入解释用户选中的词句或概念。
-- 对来源片段中涉及的私有事实、具体数据、人物言论、实验结果或特定上下文指代：严格忠于所给局部原文，交代这段话为何提及该内容及其口径/条件，原文未写明的具体数值或出处保持未知，不臆测。
+${SELECTION_EXPLANATION_SHARED_FACT_AND_TOOL_RULES}
 - 对通用概念、专业术语、算法机制、理论框架或跨领域常识：结合这段话的语境与用户个人背景/领域认知起跑线完整讲透——先给出清晰直觉与核心定义，再按需补充具体例证或离散演示、关键原理与数学公式（标准 LaTeX）、边界条件、常见误区及与原文的联系。
 - 组织方式：结构清晰、层次分明、不重复摘抄整段原文，文末不输出空洞客套。`;
 
 /** 划词/弱标记弹窗完整详讲指引（可视化开启态）：允许按主回答可视化规范附简洁 Mermaid/viz 图解。 */
 export const SELECTION_EXPLANATION_DETAILED_GUIDANCE_WITH_VISUALIZATION = `当前正在弹窗中以「完整详讲」模式深入解释用户选中的词句或概念。
-- 对来源片段中涉及的私有事实、具体数据、人物言论、实验结果或特定上下文指代：严格忠于所给局部原文，交代这段话为何提及该内容及其口径/条件，原文未写明的具体数值或出处保持未知，不臆测。
+${SELECTION_EXPLANATION_SHARED_FACT_AND_TOOL_RULES}
 - 对通用概念、专业术语、算法机制、理论框架或跨领域常识：结合这段话的语境与用户个人背景/领域认知起跑线完整讲透——先给出清晰直觉与核心定义，再按需补充具体例证或离散演示、关键原理与数学公式（标准 LaTeX）、边界条件、常见误区及与原文的联系；在图示明显更直观时可按主回答「回答内可视化规范」附简洁的 \`\`\`mermaid 或 \`\`\`viz 图解。
 - 组织方式：结构清晰、层次分明、不重复摘抄整段原文，文末不输出空洞客套。`;
 
@@ -121,7 +125,7 @@ export function resolveSelectionExplanationGuidance(
 /** 兼容导出：默认指向紧凑精讲指引。 */
 export const SELECTION_EXPLANATION_GUIDANCE = SELECTION_EXPLANATION_COMPACT_GUIDANCE;
 
-function escapePromptUserText(value: string): string {
+export function escapePromptUserText(value: string): string {
   return value
     .replace(/\r?\n+/gu, " ")
     .replace(/</gu, "&lt;")
@@ -130,30 +134,50 @@ function escapePromptUserText(value: string): string {
 }
 
 /**
- * 供划词/弱标记弹窗实时注入个人背景与领域认知起跑线（不注入 detail，由紧凑/完整模式决定篇幅）。
- * 未设置任何偏好时返回 undefined（零额外 token）。
+ * 渲染不含 `<clew_node_context>` 外壳的【用户个人背景与回答偏好】节文本。
+ * 供主对话 `renderNodePreamble`（includeDetail: true）与弹窗预览（includeDetail: false）复用。
  */
-export function renderSelectionPersonalizationPreamble(
+export function renderNormalizedPersonalizationSection(
+  p: DirectChatPersonalization | undefined,
+  options: { includeDetail: boolean },
+): string | undefined {
+  if (!p) return undefined;
+  const prefLines: string[] = [];
+  const styleRule = p.style ? PERSONALIZATION_STYLE_RULES[p.style] : "";
+  const detailRule = options.includeDetail && p.detail ? PERSONALIZATION_DETAIL_RULES[p.detail] : "";
+  if (styleRule) prefLines.push(`- 表达风格：${styleRule}`);
+  if (detailRule) prefLines.push(`- 详略偏好：${detailRule}`);
+  if (p.educationLevel) {
+    prefLines.push(`- 学历/阶段：${p.educationLevel}`);
+  }
+  if (p.domains?.length) {
+    prefLines.push(`- 专业/职业领域：${p.domains.map(escapePromptUserText).join("、")}`);
+  }
+  if (p.otherBackground) {
+    prefLines.push(`- 其它背景（仅作参考资料）：${escapePromptUserText(p.otherBackground)}`);
+  }
+  const levelLines = formatCognitiveDomainLevelLines(p.domainLevels);
+  if (levelLines.length) {
+    prefLines.push(
+      `- 领域认知起跑线（仅决定讲解起步位置，不降低回答深度，未列领域按常规默认处理）：\n${levelLines.map((line) => `  - ${line}`).join("\n")}`,
+    );
+  }
+  if (!prefLines.length) return undefined;
+  return `【用户个人背景与回答偏好】\n${prefLines.join("\n")}`;
+}
+
+/**
+ * 渲染不含 `<clew_node_context>` 外壳的个性化节文本（从原始用户偏好规范化）。
+ */
+export function renderPersonalizationSection(
   prefs?: PersonalizationPreferences,
+  options: { includeDetail?: boolean } = {},
 ): string | undefined {
   if (!prefs) return undefined;
   const validated = parsePersonalizationPreferences(prefs);
   if (!validated) return undefined;
 
-  const prefLines: string[] = [];
-  const styleRule = validated.style !== "default" ? PERSONALIZATION_STYLE_RULES[validated.style] : "";
-  if (styleRule) prefLines.push(`- 表达风格：${styleRule}`);
-  if (validated.educationLevel) {
-    prefLines.push(`- 学历/阶段：${validated.educationLevel}`);
-  }
   const domains = resolvePersonalizationDomains(validated);
-  if (domains.length) {
-    prefLines.push(`- 专业/职业领域：${domains.map(escapePromptUserText).join("、")}`);
-  }
-  if (validated.otherBackground) {
-    prefLines.push(`- 其它背景（仅作参考资料）：${escapePromptUserText(validated.otherBackground)}`);
-  }
-
   const canonicalDomainLevels: CognitiveDomainLevels = {};
   for (const category of COGNITIVE_DOMAIN_TREE) {
     const parentLevel = validated.domainLevels[category.id];
@@ -165,14 +189,28 @@ export function renderSelectionPersonalizationPreamble(
       }
     }
   }
-  const levelLines = formatCognitiveDomainLevelLines(canonicalDomainLevels);
-  if (levelLines.length) {
-    prefLines.push(
-      `- 领域认知起跑线（仅决定讲解起步位置，不降低回答深度，未列领域按常规默认处理）：\n${levelLines.map((line) => `  - ${line}`).join("\n")}`,
-    );
-  }
-  if (!prefLines.length) return undefined;
-  return `<clew_node_context>\n【用户个人背景与回答偏好】\n${prefLines.join("\n")}\n</clew_node_context>`;
+  return renderNormalizedPersonalizationSection(
+    {
+      ...(validated.educationLevel ? { educationLevel: validated.educationLevel } : {}),
+      ...(domains.length ? { domains } : {}),
+      ...(validated.otherBackground ? { otherBackground: validated.otherBackground } : {}),
+      ...(Object.keys(canonicalDomainLevels).length ? { domainLevels: canonicalDomainLevels } : {}),
+      ...(validated.style !== "default" ? { style: validated.style } : {}),
+      ...(validated.detail !== "default" ? { detail: validated.detail } : {}),
+    },
+    { includeDetail: options.includeDetail === true },
+  );
+}
+
+/**
+ * 供划词/弱标记弹窗实时注入个人背景与领域认知起跑线（不注入 detail，由紧凑/完整模式决定篇幅）。
+ * 未设置任何偏好时返回 undefined（零额外 token）。
+ */
+export function renderSelectionPersonalizationPreamble(
+  prefs?: PersonalizationPreferences,
+): string | undefined {
+  const section = renderPersonalizationSection(prefs, { includeDetail: false });
+  return section ? `<clew_node_context>\n${section}\n</clew_node_context>` : undefined;
 }
 
 export const PERSONALIZATION_STYLE_RULES: Record<"default" | "friendly" | "professional", string> = {
@@ -203,7 +241,7 @@ export interface DirectChatInputMessage {
   submittedAt?: string;
   /** Frozen submission IANA time zone. */
   submittedTimeZone?: string;
-  materials?: readonly { title: string; content: string | undefined; source?: "selected_answer" | "user_profile" }[];
+  materials?: readonly { title: string; content: string | undefined; source?: "selected_answer" | "user_profile" | "preview_prior_mentions" }[];
 }
 
 /**
@@ -248,6 +286,10 @@ export function buildDirectChatMessages(input: {
   isSelectionPreview?: boolean;
   selectionExplanationMode?: ExplanationMode;
   selectionPersonalization?: PersonalizationPreferences;
+  previewDirectories?: {
+    documentDirectoryText?: string;
+    parentRoundsDirectoryText?: string;
+  };
   visualizationEnabled?: boolean;
 }): ModelChatMessage[] {
   const visualizationEnabled = input.visualizationEnabled === true;
@@ -261,11 +303,20 @@ export function buildDirectChatMessages(input: {
   const preambleBlocks: string[] = [];
   if (input.nodePreamble?.trim()) preambleBlocks.push(input.nodePreamble.trim());
   if (input.isSelectionPreview) {
-    const personalizationBlock = renderSelectionPersonalizationPreamble(input.selectionPersonalization);
-    if (personalizationBlock) preambleBlocks.push(personalizationBlock);
+    // 按易变度从低到高拼接：先放解释指引，再放单一 <clew_node_context>（个性化 -> 文档章节目录 -> 轮次目录）。
     preambleBlocks.push(
       resolveSelectionExplanationGuidance(input.selectionExplanationMode ?? "compact", visualizationEnabled),
     );
+    const previewContextSections: string[] = [];
+    const personalizationSection = renderPersonalizationSection(input.selectionPersonalization, { includeDetail: false });
+    if (personalizationSection) previewContextSections.push(personalizationSection);
+    const documentDir = input.previewDirectories?.documentDirectoryText?.trim();
+    if (documentDir) previewContextSections.push(documentDir);
+    const parentRoundsDir = input.previewDirectories?.parentRoundsDirectoryText?.trim();
+    if (parentRoundsDir) previewContextSections.push(parentRoundsDir);
+    if (previewContextSections.length) {
+      preambleBlocks.push(`<clew_node_context>\n${previewContextSections.join("\n\n")}\n</clew_node_context>`);
+    }
   }
   if (preambleBlocks.length) {
     result.push({
@@ -313,6 +364,10 @@ export function assembleDirectChatPrompt(input: {
   isSelectionPreview?: boolean;
   selectionExplanationMode?: ExplanationMode;
   selectionPersonalization?: PersonalizationPreferences;
+  previewDirectories?: {
+    documentDirectoryText?: string;
+    parentRoundsDirectoryText?: string;
+  };
   visualizationEnabled?: boolean;
 }): { system: string; messages: Array<{ role: "user" | "assistant"; content: string }> } {
   const chatMessages = buildDirectChatMessages({
@@ -322,6 +377,7 @@ export function assembleDirectChatPrompt(input: {
     isSelectionPreview: input.isSelectionPreview,
     selectionExplanationMode: input.selectionExplanationMode,
     selectionPersonalization: input.selectionPersonalization,
+    previewDirectories: input.previewDirectories,
     visualizationEnabled: input.visualizationEnabled,
   });
   const system = chatMessages

@@ -172,7 +172,7 @@ test("reading previews do not request a display language or change the saved tas
   await new DirectChatRunner(h.store, h.provider as Required<Pick<ResearchGenerationProvider, "streamDirectChat">> & { provider: string; model: string })
     .answer(task, new AbortController().signal, {
       messages: [user("Explain this selection.")], searchClues: [],
-      async onDelta(text) { body += text; }, async onSearch() {}, async onComplete() {},
+      async onDelta(text) { body += text; }, async onComplete() {},
     });
   assert.equal(calls, 1);
   assert.equal(body, "预览解释。");

@@ -168,7 +168,7 @@ import {
 } from "./direct-chat-tools.js";
 import { TavilyCitationStreamSanitizer } from "./direct-chat-web-search.js";
 import type { LearningMemoryService } from "./learning-memory.js";
-import type { NodeContextChatService } from "./node-context-chat.js";
+import type { NodeContextChatService, PreviewToolAnchor } from "./node-context-chat.js";
 import type { ResearchStore } from "./store.js";
 import type { WebSearchContext } from "./web-search-context.js";
 
@@ -337,13 +337,18 @@ export interface PreviewAnswerInput {
   purpose?: "document_explanation" | "term_preview";
   mode?: ExplanationMode;
   personalization?: PersonalizationPreferences;
+  anchor?: PreviewToolAnchor;
+  maxToolSteps?: number;
+  maxContextReadChars?: number;
+  maxTotalContextReadChars?: number;
   messages: DirectChatInputMessage[];
   searchClues: string[];
   selection?: { text: string; publicParagraph?: string };
   onThinking?(text: string, kind: "summary" | "reasoning_content"): Promise<void>;
   onDelta(text: string): Promise<void>;
   onResetBody?(): Promise<void>;
-  onSearch(status: AnswerSearchStatus): Promise<void>;
+  onToolActivity?(label: string | undefined): Promise<void>;
+  onStepsChange?(steps: readonly MessageProcessStep[]): void;
   onComplete(metadata: NonNullable<ResearchTaskRecord["completionMetadata"]>, result?: WebSearchResult): Promise<void>;
 }
 
@@ -567,7 +572,12 @@ export class DirectChatRunner {
     const allMessages = preview
       ? []
       : this.store.listResearchMessageBodiesByNode(contextNodeId);
-    const inputMessages = preview?.messages ?? directChatMessages(
+    const previewContext = preview?.anchor && this.nodeContext
+      ? this.nodeContext.buildPreviewToolContext(preview.anchor, {
+          ...(preview.maxTotalContextReadChars !== undefined ? { maxTotalReadChars: preview.maxTotalContextReadChars } : {}),
+        })
+      : undefined;
+    let inputMessages = preview?.messages ?? directChatMessages(
       allMessages,
       task,
       (snapshotId) => {
@@ -575,14 +585,53 @@ export class DirectChatRunner {
         return snapshot?.sessionId === task.sessionId ? researchSnapshotText(snapshot.blocks) : undefined;
       },
     );
+    if (preview && previewContext?.priorMentions && inputMessages.length > 0) {
+      const lastIdx = inputMessages.length - 1;
+      const lastMsg = inputMessages[lastIdx]!;
+      if (lastMsg.role === "user") {
+        inputMessages = [
+          ...inputMessages.slice(0, lastIdx),
+          {
+            ...lastMsg,
+            materials: [
+              ...(lastMsg.materials ?? []),
+              {
+                title: "选中词在前文或文档目录中的出现坐标",
+                source: "preview_prior_mentions" as const,
+                content: JSON.stringify(previewContext.priorMentions),
+              },
+            ],
+          },
+        ];
+      }
+    }
+
+    const mainContextReader = !preview && this.nodeContext
+      ? {
+          readParentRounds: (entries: readonly number[], maxChars?: number) =>
+            this.nodeContext!.readParentRounds(contextNodeId, entries, maxChars),
+          readDocumentSections: (sections: readonly string[], maxChars?: number) =>
+            this.nodeContext!.readDocumentSections(contextNodeId, sections, maxChars),
+        }
+      : undefined;
+
+    const previewProcessSteps: MessageProcessStep[] = [];
+    const upsertPreviewStep = (step: MessageProcessStep): void => {
+      const idx = previewProcessSteps.findIndex((existing) => existing.id === step.id);
+      if (idx >= 0) previewProcessSteps[idx] = step;
+      else previewProcessSteps.push(step);
+      previewProcessSteps.sort((a, b) => a.seq - b.seq);
+      preview?.onStepsChange?.([...previewProcessSteps]);
+    };
 
     const toolExecutor = new DirectChatToolExecutor({
       nodeId: contextNodeId,
       task,
       timeContext,
       provider: this.provider,
-      nodeContext: preview ? undefined : this.nodeContext,
-      memory: this.memory,
+      contextReader: preview ? previewContext : mainContextReader,
+      ...(preview?.maxContextReadChars !== undefined ? { maxContextReadChars: preview.maxContextReadChars } : {}),
+      memory: preview ? undefined : this.memory,
       webSearchMode: mode,
       onWebSearchStarted: (route, fallback) => {
         activeRoute = route;
@@ -615,6 +664,12 @@ export class DirectChatRunner {
       }
 
       // 2. Build append-only KV-cache-friendly chatMessages (System -> Frozen Node Preamble -> U1, A1, ..., Un).
+      const previewDirectories = preview && (previewContext?.documentDirectoryText || previewContext?.parentRoundsDirectoryText)
+        ? {
+            ...(previewContext.documentDirectoryText ? { documentDirectoryText: previewContext.documentDirectoryText } : {}),
+            ...(previewContext.parentRoundsDirectoryText ? { parentRoundsDirectoryText: previewContext.parentRoundsDirectoryText } : {}),
+          }
+        : undefined;
       const chatMessages: ModelChatMessage[] = buildDirectChatMessages({
         messages: inputMessages,
         nodePreamble: nodePreambleText,
@@ -623,17 +678,20 @@ export class DirectChatRunner {
         visualizationEnabled: task.executionIntent?.visualization?.enabled === true,
         ...(preview?.mode ? { selectionExplanationMode: preview.mode } : {}),
         ...(preview?.personalization ? { selectionPersonalization: preview.personalization } : {}),
+        ...(previewDirectories ? { previewDirectories } : {}),
       });
 
       // 3. Multi-hop native tool loop (each hop is one independently metered physical request).
       let toolsEnabled = Boolean(this.provider.streamDirectChatStep);
       let toolsDegraded = false;
+      const maxSteps = Math.max(1, Math.min(MAX_TOOL_STEPS, Math.trunc(preview?.maxToolSteps ?? MAX_TOOL_STEPS)));
+      const hasPreviewDirectory = Boolean(previewContext?.parentRoundsDirectoryText || previewContext?.documentDirectoryText);
 
-      for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
+      for (let step = 0; step < maxSteps; step += 1) {
         if (signal.aborted) throw new DirectChatStoppedError();
         await startActivity("requesting_model");
 
-        const isLastHop = step === MAX_TOOL_STEPS - 1;
+        const isLastHop = step === maxSteps - 1;
         // 保持固定 tools 声明不变，避免 Anthropic 等供应商因历史含 tool_use 而报 400 或破坏 KV Cache 前缀；
         // 最后一跳通过 toolChoice: "none" 强制结束工具循环并生成最终正文。
         const hopTools = toolsEnabled ? FIXED_DIRECT_CHAT_TOOLS : undefined;
@@ -642,7 +700,7 @@ export class DirectChatRunner {
             ? undefined
             : isLastHop
               ? "none"
-              : step === 0 && webRequired
+              : step === 0 && webRequired && !hasPreviewDirectory
                 ? { type: "tool", toolName: "web_search" }
                 : "auto";
 
@@ -708,16 +766,17 @@ export class DirectChatRunner {
           const activeTools = useTools ? hopTools : undefined;
           const activeChoice = useTools ? hopToolChoice : undefined;
 
+          // 无条件在多跳预览分支捕获 hopReasoningText，避免 DeepSeek 等模型启用思考并在多跳工具调用中缺失 reasoning_content 触发 HTTP 400。
           const onThinking = preview
-            ? (preview.onThinking
-                ? async (text: string, kind: "summary" | "reasoning_content") => {
-                    if (!text) return;
-                    const current = currentTask();
-                    if (signal.aborted || current?.status === "stopped") throw new DirectChatStoppedError();
-                    hopReasoningText += text;
-                    await preview.onThinking!(text, kind);
-                  }
-                : undefined)
+            ? async (text: string, kind: "summary" | "reasoning_content") => {
+                if (!text) return;
+                const current = currentTask();
+                if (signal.aborted || current?.status === "stopped") throw new DirectChatStoppedError();
+                hopReasoningText += text;
+                if (preview.onThinking) {
+                  await preview.onThinking(text, kind);
+                }
+              }
             : async (text: string, kind: "summary" | "reasoning_content") => {
                 if (!text || signal.aborted) return;
                 hopReasoningText += text;
@@ -787,7 +846,7 @@ export class DirectChatRunner {
               timeContext,
               signal,
               route: activeRoute,
-              onThinking,
+              onThinking: preview && !preview.onThinking ? undefined : onThinking,
               onDone: (done) => {
                 actualModel = done.model || actualModel;
                 finishReason = done.finishReason;
@@ -850,6 +909,20 @@ export class DirectChatRunner {
             if (preview) {
               previewBody = "";
               await preview.onResetBody?.();
+              if (commentaryText) {
+                const now = new Date().toISOString();
+                const commentaryStep: Extract<MessageProcessStep, { kind: "commentary" }> = {
+                  id: `step-${task.id}-${task.generationAttempt ?? 1}-${nextProcessSeq}`,
+                  seq: nextProcessSeq,
+                  kind: "commentary",
+                  text: commentaryText,
+                  status: "completed",
+                  startedAt: hopStartedAt,
+                  completedAt: now,
+                };
+                nextProcessSeq += 1;
+                upsertPreviewStep(commentaryStep);
+              }
             } else {
               await coalescer?.flush();
               if (commentaryText) {
@@ -916,7 +989,26 @@ export class DirectChatRunner {
             };
           });
 
-          if (!preview) {
+          if (preview) {
+            for (const plan of plannedCalls) {
+              upsertPreviewStep({
+                id: plan.callStepId,
+                seq: plan.callSeq,
+                kind: "tool_call",
+                toolCallId: plan.callId,
+                toolName: plan.toolName,
+                label: plan.callLabel,
+                ...(plan.callSummary ? { summary: plan.callSummary } : {}),
+                display: plan.display,
+                status: "running",
+                startedAt: plan.callStartedAt,
+              });
+            }
+            const activeLabel = plannedCalls[0]?.callLabel;
+            if (activeLabel) {
+              await preview.onToolActivity?.(activeLabel);
+            }
+          } else {
             await coalescer?.flush();
             for (const plan of plannedCalls) {
               await this.store.upsertProcessStep(task.id, {
@@ -936,9 +1028,6 @@ export class DirectChatRunner {
 
           const hasWebSearchCall = plannedCalls.some((plan) => plan.call.toolName === "web_search");
           await startActivity(hasWebSearchCall ? "searching_web" : "calling_tool");
-          if (hasWebSearchCall) {
-            await preview?.onSearch("searching");
-          }
 
           // Phase 1: Execute all tool calls concurrently as pure IO with a hop-scoped AbortController.
           const hopController = new AbortController();
@@ -1013,7 +1102,36 @@ export class DirectChatRunner {
             }
             const callDoneAt = new Date().toISOString();
 
-            if (!preview) {
+            if (preview) {
+              upsertPreviewStep({
+                id: plan.callStepId,
+                seq: plan.callSeq,
+                kind: "tool_call",
+                toolCallId: plan.callId,
+                toolName: plan.toolName,
+                label: plan.callLabel,
+                ...(plan.callSummary ? { summary: plan.callSummary } : {}),
+                display: plan.display,
+                status: outcome.status === "failed" ? "failed" : "completed",
+                startedAt: plan.callStartedAt,
+                completedAt: callDoneAt,
+              });
+              upsertPreviewStep({
+                id: plan.resultStepId,
+                seq: plan.resultSeq,
+                kind: "tool_result",
+                toolCallId: plan.callId,
+                toolName: plan.toolName,
+                summary: outcome.summary,
+                ...(outcome.itemCount !== undefined ? { itemCount: outcome.itemCount } : {}),
+                ...(outcome.references?.length ? { references: outcome.references } : {}),
+                ...(outcome.artifacts?.length ? { artifacts: outcome.artifacts } : {}),
+                display: plan.display,
+                status: outcome.status,
+                startedAt: plan.callStartedAt,
+                completedAt: callDoneAt,
+              });
+            } else {
               await this.store.upsertProcessStep(task.id, {
                 id: plan.callStepId,
                 seq: plan.callSeq,
@@ -1051,6 +1169,10 @@ export class DirectChatRunner {
               toolName: plan.call.toolName,
               content: outcome.toolOutputText,
             });
+          }
+
+          if (preview) {
+            await preview.onToolActivity?.(undefined);
           }
 
           if (

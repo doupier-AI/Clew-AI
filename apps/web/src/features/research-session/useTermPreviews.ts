@@ -11,6 +11,7 @@ import { useServices } from "../../app/services";
 import {
   applyTermPreviewEvent,
   isExplanationStreamActive,
+  preserveActiveToolLabelOnHydration,
   type TermPreviewEventStream,
 } from "../../api/term-preview-events";
 
@@ -76,11 +77,11 @@ export function useTermPreviews(nodeId: string, onError?: (error: unknown) => vo
       },
       onEvent: (event) => {
         if (scope !== scopeRef.current) return;
-        const targetId = event.type === "delta" || event.type === "thinking_delta"
+        const targetId = event.type === "delta" || event.type === "thinking_delta" || event.type === "activity"
           ? event.previewId
           : event.preview.id;
         if (targetId !== preview.id) return;
-        if (event.type !== "delta" && event.type !== "thinking_delta") {
+        if (event.type !== "delta" && event.type !== "thinking_delta" && event.type !== "activity") {
           if (event.preview.nodeId !== preview.nodeId
             || termPreviewClientKey(event.preview.messageId, event.preview.marker) !== key) return;
           if (event.type === "snapshot") {
@@ -103,7 +104,8 @@ export function useTermPreviews(nodeId: string, onError?: (error: unknown) => vo
       onTask: (updated) => {
         if (scope !== scopeRef.current || updated.id !== preview.id
           || updated.nodeId !== preview.nodeId || termPreviewClientKey(updated.messageId, updated.marker) !== key) return;
-        updatePreview(updated);
+        const current = previewsRef.current[key];
+        updatePreview(preserveActiveToolLabelOnHydration(current, updated));
         if (!isExplanationStreamActive(updated)) closeStream(preview.id);
       },
       onReconnecting: () => undefined,
@@ -136,8 +138,9 @@ export function useTermPreviews(nodeId: string, onError?: (error: unknown) => vo
       const key = termPreviewClientKey(preview.messageId, preview.marker);
       const current = previewsRef.current[key];
       if (current && current.updatedAt >= preview.updatedAt) continue;
-      updatePreview(preview);
-      connect(preview);
+      const hydrated = preserveActiveToolLabelOnHydration(current, preview);
+      updatePreview(hydrated);
+      connect(hydrated);
     }
   }, [connect, nodeId, savedPreviews, updatePreview]);
 

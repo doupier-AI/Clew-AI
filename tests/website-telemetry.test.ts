@@ -797,8 +797,15 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
 
   // P1-2: Seed real-schema research_term_previews and research_document_explanations in user clew.sqlite and verify diagnostics/export extracts real fields!
   const nowIso = new Date().toISOString();
+  const longCommentary = `先核对一下 dev@example.com 提到的上下文细节。${"甲".repeat(400)}`;
   const db = (rt.store as any).db();
   db.exec("PRAGMA foreign_keys = OFF;");
+  // Also ensure research_tasks executionIntent.thinking.control.value is tested on turnBody.task.id
+  db.prepare(`
+    UPDATE research_tasks
+    SET record_json = json_set(record_json, '$.executionIntent.thinking', json('{"requested":true,"applied":true,"control":{"value":"low"}}'))
+    WHERE id = ?
+  `).run(turnBody.task.id);
   db.prepare(`
     INSERT INTO research_term_previews(
       id, session_id, node_id, message_id, selection_id, marker_key, idempotency_key,
@@ -814,7 +821,15 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
       marker: { text: "拉格朗日乘子" },
       answerInput: { question: "什么是拉格朗日乘子？" },
       generationAttempt: 1,
-      executionIntent: { model: { provider: "deepseek", model: "deepseek-chat" } },
+      executionIntent: {
+        model: { provider: "deepseek", model: "deepseek-chat" },
+        thinking: { requested: false, applied: false, control: { value: "off" } },
+      },
+      processSteps: [
+        { id: "s0", seq: 0, kind: "commentary", text: longCommentary, status: "completed", startedAt: nowIso, completedAt: nowIso },
+        { id: "s1", seq: 1, kind: "tool_call", toolCallId: "tc-1", toolName: "read_parent_rounds", label: "回查父链", summary: "轮次 #1 · 核对 dev@example.com", status: "completed", startedAt: nowIso, completedAt: nowIso },
+        { id: "s2", seq: 2, kind: "tool_result", toolCallId: "tc-1", toolName: "read_parent_rounds", summary: "已读取 1 条父链原文", itemCount: 1, status: "completed", startedAt: nowIso, completedAt: nowIso },
+      ],
     }),
   );
   db.prepare(`
@@ -832,17 +847,35 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
       marker: { text: "Attention Is All You Need" },
       content: "自注意力机制核心解释 CLEW_SMTP_PASSWORD=leakSmtpPwd",
       model: { provider: "openai", model: "gpt-4.1-mini" },
+      executionIntent: {
+        model: { provider: "openai", model: "gpt-4.1-mini" },
+        thinking: { requested: false, applied: false },
+      },
+      processSteps: [
+        { id: "ds0", seq: 0, kind: "tool_call", toolCallId: "dtc-1", toolName: "read_document_sections", label: "查阅文档", summary: "2", status: "completed", startedAt: nowIso, completedAt: nowIso },
+        { id: "ds1", seq: 1, kind: "tool_result", toolCallId: "dtc-1", toolName: "read_document_sections", summary: "已查阅 1 个文档章节", itemCount: 1, status: "completed", startedAt: nowIso, completedAt: nowIso },
+      ],
     }),
   );
   db.exec("PRAGMA foreign_keys = ON;");
   const userDbPath = join(rt.root, "clew.sqlite");
   await app.runtimes.closeUser(userMe.id);
 
+  // Verify WebsiteRuntimes LRU bypass: runtime stays evicted after diagnostic exports
+  const taskDiag = await (await get(`/v1/admin/diagnostics/export?userId=${encodeURIComponent(userMe.id)}&taskId=${encodeURIComponent(turnBody.task.id)}`, adminCookie)).json() as any;
+  assert.equal(taskDiag.executionSnapshot?.thinking, "low", "research_tasks MUST extract executionIntent.thinking.control.value");
+
   const tpDiag = await (await get(`/v1/admin/diagnostics/export?userId=${encodeURIComponent(userMe.id)}&taskId=tp-1`, adminCookie)).json() as any;
   assert.equal(tpDiag.executionSnapshot?.source, "term_preview");
   assert.equal(tpDiag.executionSnapshot?.promptPreview, "什么是拉格朗日乘子？");
   assert.equal(tpDiag.executionSnapshot?.provider, "deepseek");
   assert.equal(tpDiag.executionSnapshot?.model, "deepseek-chat");
+  assert.equal(tpDiag.executionSnapshot?.thinking, "off", "term_preview MUST extract executionIntent.thinking.control.value");
+  assert.equal(tpDiag.executionSnapshot?.processSteps?.length, 3);
+  assert.equal(tpDiag.executionSnapshot?.processSteps?.[0]?.kind, "commentary");
+  assert.ok((tpDiag.executionSnapshot?.processSteps?.[0]?.summary?.length ?? 0) <= 325, "commentary summary truncated to <=320 chars");
+  assert.equal(tpDiag.executionSnapshot?.processSteps?.[1]?.toolName, "read_parent_rounds");
+  assert.equal(tpDiag.executionSnapshot?.processSteps?.[1]?.startedAt, nowIso);
   assert.ok(!JSON.stringify(tpDiag).includes("dev@example.com"));
 
   const deDiag = await (await get(`/v1/admin/diagnostics/export?userId=${encodeURIComponent(userMe.id)}&taskId=de-1`, adminCookie)).json() as any;
@@ -850,7 +883,11 @@ test("Adversarial fault injection: flush backoff prevents event-loop storm, pres
   assert.equal(deDiag.executionSnapshot?.promptPreview, "Attention Is All You Need");
   assert.equal(deDiag.executionSnapshot?.provider, "openai");
   assert.equal(deDiag.executionSnapshot?.model, "gpt-4.1-mini");
+  assert.equal(deDiag.executionSnapshot?.thinking, "false", "missing control falls back to applied boolean string");
+  assert.equal(deDiag.executionSnapshot?.processSteps?.length, 2);
+  assert.equal(deDiag.executionSnapshot?.processSteps?.[0]?.toolName, "read_document_sections");
   assert.ok(!JSON.stringify(deDiag).includes("leakSmtpPwd"));
+  assert.equal(app.runtimes.hasRuntime(userMe.id), false, "diagnostics export MUST continue bypassing WebsiteRuntimes LRU pool");
 
   // P1-3: Account in 'deleting' state must skip opening user DB cleanly (HTTP 200, userDatabaseAvailable: false)
   app.database.prepare("UPDATE website_accounts SET status = 'deleting' WHERE user_id = ?").run(userMe.id);

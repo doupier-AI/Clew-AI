@@ -9,8 +9,8 @@ import {
   researchContentIsMarkdown,
   resolveExplanationMode,
   resolveResearchStableLocation,
-  type ComposerPreferences,
   type ExplanationMode,
+  type MessageProcessStep,
   type ModelSelection,
   type DocumentTranslationModel,
   type DocumentTranslationIssue,
@@ -44,7 +44,7 @@ import {
   projectMarkdownDocument,
   projectMarkdownSourceRange,
 } from "@clew/markdown-projection";
-import type { ClewStore } from "./store.js";
+import { finalizePreviewProcessSteps, type ClewStore } from "./store.js";
 import type { ResearchImportService } from "./research-import.js";
 import { ResearchConflictError, ResearchNotFoundError, ResearchSessionService, ResearchValidationError, isTrashed } from "./research.js";
 import { BATCH_TRANSLATION_PROMPTS, BATCH_TRANSLATION_PROMPT_VERSION, isTranslationLengthError, joinTranslatedUnits, planTranslationBatches, preserveTranslationBlock, protectTranslationItem, restoreTranslationItem, splitTranslationBatch, translationBatchItems, translationUnits, TranslationLiteralError, TranslationResponseError, type TranslationBatchItem } from "./document-translation.js";
@@ -102,6 +102,7 @@ export class DocumentReadingService {
   private readonly running = new Map<string, Promise<void>>();
   private readonly pendingExplanationRerun = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
+  private readonly activeToolLabels = new Map<string, { target: "primary" | "expanding"; label: string }>();
   private readonly explanationEvents = new Map<string, { seq: number; events: ResearchDocumentExplanationEvent[] }>();
   private readonly explanationCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private activeResumes = 0;
@@ -516,17 +517,22 @@ export class DocumentReadingService {
       || (selection.nodeId ?? selection.sessionId) !== document.rootNodeId) {
       throw new ResearchValidationError("Selection must belong to the current saved document body");
     }
-    const marker = markerFromSelection(selection, snapshot);
-    const markerKey = documentMarkerKey(snapshot.id, marker);
+    const baseMarker = markerFromSelection(selection, snapshot);
+    const markerKey = documentMarkerKey(snapshot.id, baseMarker);
     const existing = this.store.findResearchDocumentExplanation(document.id, markerKey);
     if (existing) return existing;
+    const extractedMarker = this.store.getResearchDocumentMarkerTask(document.id, snapshot.id)?.markers
+      ?.find((candidate) => documentMarkerKey(snapshot.id, candidate) === markerKey);
+    const marker: TermMarker = extractedMarker
+      ? { ...extractedMarker, ...baseMarker, category: extractedMarker.category }
+      : baseMarker;
     const mode = resolveExplanationMode(this.options.markerPreferences?.());
     const savedRootPreferences = normalizeComposerPreferences(this.store.getResearchNode(document.rootNodeId)?.composerPreferences ?? DEFAULT_COMPOSER_PREFERENCES);
     const replacedSelection = this.research.fallbackDeletedPlatformSelection(savedRootPreferences.modelSelection);
     const rootPreferences = replacedSelection && replacedSelection !== savedRootPreferences.modelSelection
       ? { ...savedRootPreferences, modelSelection: replacedSelection }
       : savedRootPreferences;
-    const intent = await this.resolveExplanationExecutionIntent(rootPreferences, mode);
+    const intent = await this.research.resolveExplanationExecutionIntent(rootPreferences, mode);
     const now = new Date().toISOString();
     const record: ResearchDocumentExplanationRecord = {
       id: randomUUID(), documentId: document.id, sessionId: document.sessionId, nodeId: document.rootNodeId,
@@ -544,36 +550,6 @@ export class DocumentReadingService {
     return accepted;
   }
 
-  private async resolveExplanationExecutionIntent(
-    rootPreferences: ComposerPreferences,
-    mode: ExplanationMode,
-    options?: { omitPersonalization?: boolean; omitVisualization?: boolean },
-  ): Promise<ResearchExecutionIntent> {
-    if (mode === "compact") {
-      return this.research.resolveDirectChatExecutionIntent(
-        { ...rootPreferences, thinking: undefined, thinkingEnabled: false },
-        { preferDisableThinking: true, ...options },
-      );
-    }
-    const inheritedThinking = rootPreferences.thinking && rootPreferences.thinking !== "off"
-      ? rootPreferences.thinking
-      : undefined;
-    try {
-      return await this.research.resolveDirectChatExecutionIntent(
-        { ...rootPreferences, thinking: inheritedThinking, thinkingEnabled: true },
-        { preferDisableThinking: false, ...options },
-      );
-    } catch (error) {
-      if (inheritedThinking && error instanceof ResearchValidationError && error.code === "thinking_unavailable") {
-        return this.research.resolveDirectChatExecutionIntent(
-          { ...rootPreferences, thinking: undefined, thinkingEnabled: true },
-          { preferDisableThinking: false, ...options },
-        );
-      }
-      throw error;
-    }
-  }
-
   getExplanation(id: string): ResearchDocumentExplanationRecord {
     const record = this.store.getResearchDocumentExplanation(id);
     if (!record) throw new ResearchNotFoundError("Document explanation not found");
@@ -583,7 +559,16 @@ export class DocumentReadingService {
   }
 
   getExplanationSnapshot(id: string): Extract<ResearchDocumentExplanationEvent, { type: "snapshot" }> {
-    const explanation = this.getExplanation(id);
+    const stored = this.getExplanation(id);
+    const active = this.activeToolLabels.get(stored.id);
+    let explanation = stored;
+    if (active) {
+      if (active.target === "expanding" && stored.expanding?.status === "running") {
+        explanation = { ...stored, expanding: { ...stored.expanding, activeToolLabel: active.label } };
+      } else if (active.target === "primary" && stored.status === "running") {
+        explanation = { ...stored, activeToolLabel: active.label };
+      }
+    }
     const snapshotSeq = this.explanationEvents.get(id)?.seq ?? 0;
     return { type: "snapshot", snapshotSeq, explanation, createdAt: new Date().toISOString() };
   }
@@ -623,7 +608,7 @@ export class DocumentReadingService {
     const rootPreferences = replacedSelection && replacedSelection !== savedRootPreferences.modelSelection
       ? { ...savedRootPreferences, modelSelection: replacedSelection }
       : savedRootPreferences;
-    const intent = await this.resolveExplanationExecutionIntent(rootPreferences, "detailed");
+    const intent = await this.research.resolveExplanationExecutionIntent(rootPreferences, "detailed");
     const now = new Date().toISOString();
     const queued: ResearchDocumentExplanationRecord = {
       ...current,
@@ -655,7 +640,7 @@ export class DocumentReadingService {
     if (record.error?.code === "quota_exhausted") {
       const recovered = await this.research.resolveQuotaRecoveryPreferences(document.rootNodeId);
       if (recovered) {
-        const resolved = await this.resolveExplanationExecutionIntent(
+        const resolved = await this.research.resolveExplanationExecutionIntent(
           normalizeComposerPreferences(recovered),
           record.mode ?? "compact",
           { omitPersonalization: true, omitVisualization: true },
@@ -665,7 +650,7 @@ export class DocumentReadingService {
     }
     if (!reroutedIntent && record.executionIntent) {
       reroutedIntent = await this.research.refreshStaleModelIntent(record.executionIntent, (prefs) =>
-        this.resolveExplanationExecutionIntent(
+        this.research.resolveExplanationExecutionIntent(
           normalizeComposerPreferences(prefs),
           record.mode ?? "compact",
           { omitPersonalization: true, omitVisualization: true },
@@ -683,6 +668,7 @@ export class DocumentReadingService {
       reasoning: undefined,
       expanding: undefined,
       expansionError: undefined,
+      processSteps: undefined,
       executionId: undefined,
       startedAt: undefined,
       completedAt: undefined,
@@ -730,7 +716,7 @@ export class DocumentReadingService {
       outputMessage.webSearch = { ...explanation.webSearch, bodyVersionId: researchBodyVersionId(outputMessage.id, outputMessage.content) };
     }
     const task: ResearchTaskRecord = {
-      id: randomUUID(), sessionId: session.id, nodeId: node.id, inputMessageId: inputMessage.id,
+      id: explanation.id, sessionId: session.id, nodeId: node.id, inputMessageId: inputMessage.id,
       outputMessageId: outputMessage.id, idempotencyKey, status: "completed", retryable: false,
       generationAttempt: 1, provider: explanation.model.provider, model: explanation.model.model,
       executionIntent: explanation.executionIntent, completionMetadata: explanation.completionMetadata,
@@ -1086,7 +1072,8 @@ export class DocumentReadingService {
     payload:
       | { type: "snapshot"; explanation: ResearchDocumentExplanationRecord; createdAt?: string }
       | { type: "reset_body" | "completed" | "failed"; explanation: ResearchDocumentExplanationRecord; createdAt?: string }
-      | { type: "delta" | "thinking_delta"; explanationId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt?: string },
+      | { type: "delta" | "thinking_delta"; explanationId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt?: string }
+      | { type: "activity"; explanationId: string; target: "primary" | "expanding"; activeToolLabel?: string; updatedAt: string; createdAt?: string },
   ): void {
     this.clearExplanationCleanupTimer(id);
     let bucket = this.explanationEvents.get(id);
@@ -1107,6 +1094,17 @@ export class DocumentReadingService {
           target: payload.target,
           delta: payload.delta,
           offset: payload.offset,
+          updatedAt: payload.updatedAt,
+          createdAt,
+        };
+        break;
+      case "activity":
+        event = {
+          id: bucket.seq,
+          type: "activity",
+          explanationId: payload.explanationId,
+          target: payload.target,
+          ...(payload.activeToolLabel ? { activeToolLabel: payload.activeToolLabel } : {}),
           updatedAt: payload.updatedAt,
           createdAt,
         };
@@ -1171,8 +1169,10 @@ export class DocumentReadingService {
       throw new ResearchConflictError("Document explanation selection no longer matches its source");
     }
     const anchor = selection.anchor;
+    const hasExtractedCategory = Boolean(record.marker.mentionId || record.marker.entityId);
     const context = {
       selected: record.marker.text,
+      ...(hasExtractedCategory ? { category: record.marker.category } : {}),
       start: anchor.startOffset,
       end: anchor.endOffset,
       locationLabel: local.locationLabel,
@@ -1221,9 +1221,11 @@ export class DocumentReadingService {
     const controller = new AbortController();
     this.controllers.set(id, controller);
     const runMode: ExplanationMode = isExpanding ? "detailed" : (running.mode ?? "compact");
+    const target: "primary" | "expanding" = isExpanding ? "expanding" : "primary";
     const runIntent = isExpanding ? running.expanding?.executionIntent ?? running.executionIntent : running.executionIntent;
     const runModel = runIntent?.model ?? running.model;
     const livePersonalization = this.options.personalization?.();
+    let latestProcessSteps: MessageProcessStep[] = [];
     const ownsExecution = (current: ResearchDocumentExplanationRecord | undefined): current is ResearchDocumentExplanationRecord => {
       if (!current) return false;
       if (isExpanding) {
@@ -1248,6 +1250,16 @@ export class DocumentReadingService {
           purpose: "document_explanation",
           mode: runMode,
           personalization: livePersonalization,
+          anchor: {
+            kind: "document",
+            documentId: running.documentId,
+            snapshotId: running.snapshotId,
+            selectedText: running.marker.text,
+            currentBlockOrdinal: running.marker.blockOrdinal,
+          },
+          maxToolSteps: runMode === "compact" ? 3 : 5,
+          maxContextReadChars: runMode === "compact" ? 8_000 : undefined,
+          maxTotalContextReadChars: runMode === "compact" ? 12_000 : undefined,
           messages: [this.explanationMessage(running)],
           selection: { text: running.marker.text },
           searchClues: [running.marker.text],
@@ -1259,7 +1271,6 @@ export class DocumentReadingService {
                     controller.abort(createAbortReason("user_cancel", "document explanation execution changed"));
                     throw new Error("Document explanation execution changed");
                   }
-                  const target = isExpanding ? "expanding" as const : "primary" as const;
                   const offset = isExpanding
                     ? (current.expanding?.reasoning ?? "").length
                     : (current.reasoning ?? "").length;
@@ -1287,12 +1298,12 @@ export class DocumentReadingService {
               }
             : {}),
           onDelta: async (delta) => {
+            this.activeToolLabels.delete(id);
             const current = this.store.getResearchDocumentExplanation(id);
             if (!ownsExecution(current)) {
               controller.abort(createAbortReason("user_cancel", "document explanation execution changed"));
               throw new Error("Document explanation execution changed");
             }
-            const target = isExpanding ? "expanding" as const : "primary" as const;
             const offset = isExpanding ? current.expanding!.content.length : current.content.length;
             content += delta;
             const now = new Date().toISOString();
@@ -1334,22 +1345,26 @@ export class DocumentReadingService {
             this.pushExplanationEvent(id, { type: "reset_body", explanation: next, createdAt: now });
             await savePromise;
           },
-          onSearch: async (searchStatus) => {
+          onStepsChange: (steps) => {
+            latestProcessSteps = [...steps];
+          },
+          onToolActivity: async (label) => {
             const current = this.store.getResearchDocumentExplanation(id);
             if (!ownsExecution(current)) return;
+            if (label) this.activeToolLabels.set(id, { target, label });
+            else this.activeToolLabels.delete(id);
             const now = new Date().toISOString();
-            const next: ResearchDocumentExplanationRecord = isExpanding
-              ? {
-                  ...current,
-                  expanding: { ...current.expanding!, searchStatus, updatedAt: now },
-                  updatedAt: now,
-                }
-              : { ...current, searchStatus, updatedAt: now };
-            const savePromise = this.store.saveResearchDocumentExplanation(next);
-            this.pushExplanationEvent(id, { type: "snapshot", explanation: next, createdAt: now });
-            await savePromise;
+            this.pushExplanationEvent(id, {
+              type: "activity",
+              explanationId: id,
+              target,
+              ...(label ? { activeToolLabel: label } : {}),
+              updatedAt: now,
+              createdAt: now,
+            });
           },
           onComplete: async (completionMetadata, webSearch) => {
+            this.activeToolLabels.delete(id);
             const current = this.store.getResearchDocumentExplanation(id);
             if (!ownsExecution(current)) return;
             const session = this.store.getResearchSession(current.sessionId);
@@ -1367,10 +1382,12 @@ export class DocumentReadingService {
                 await savePromise;
                 return;
               }
+              const terminalSteps = finalizePreviewProcessSteps(latestProcessSteps, "failed", now);
               const failed: ResearchDocumentExplanationRecord = {
                 ...current,
                 status: "failed",
                 retryable: false,
+                ...(terminalSteps ? { processSteps: terminalSteps } : {}),
                 error: { code: "provider_error", message: "会话已关闭，解释结果没有写入。" },
                 updatedAt: now,
                 completedAt: now,
@@ -1380,6 +1397,7 @@ export class DocumentReadingService {
               await savePromise;
               return;
             }
+            const nextProcessSteps = latestProcessSteps.length ? [...latestProcessSteps] : undefined;
             const next: ResearchDocumentExplanationRecord = isExpanding
               ? {
                   ...current,
@@ -1395,6 +1413,7 @@ export class DocumentReadingService {
                   completionMetadata,
                   webSearch,
                   searchStatus: completionMetadata.searchStatus ?? (webSearch?.citations.length ? "cited" : "not_searched"),
+                  processSteps: nextProcessSteps,
                   error: undefined,
                   updatedAt: now,
                   completedAt: now,
@@ -1408,6 +1427,7 @@ export class DocumentReadingService {
                   completionMetadata,
                   webSearch,
                   searchStatus: completionMetadata.searchStatus ?? (webSearch?.citations.length ? "cited" : "not_searched"),
+                  processSteps: nextProcessSteps,
                   error: undefined,
                   updatedAt: now,
                   completedAt: now,
@@ -1425,6 +1445,7 @@ export class DocumentReadingService {
         controller.signal,
       );
     } catch (error) {
+      this.activeToolLabels.delete(id);
       const current = this.store.getResearchDocumentExplanation(id);
       if (!ownsExecution(current)) return;
       const failure = error instanceof AnswerExecutionError ? error.failure : subscriptionAnswerFailure(error);
@@ -1439,6 +1460,13 @@ export class DocumentReadingService {
           ? (this.closed ? "深度展开随服务停止而中断，已保留原紧凑解释，可重新展开。" : failure?.message ?? "深度展开失败，已保留原紧凑解释，可以稍后重试。")
           : (this.closed ? "解释随服务停止而中断，可以重试。" : failure?.message ?? "解释生成失败，可以重试。"),
       };
+      const terminalSteps = !isExpanding
+        ? finalizePreviewProcessSteps(
+            latestProcessSteps,
+            this.closed || controller.signal.aborted ? "stopped" : "failed",
+            now,
+          )
+        : undefined;
       const settled: ResearchDocumentExplanationRecord = isExpanding
         ? {
             ...current,
@@ -1450,6 +1478,7 @@ export class DocumentReadingService {
             ...current,
             status: "failed",
             retryable: true,
+            ...(terminalSteps ? { processSteps: terminalSteps } : {}),
             error: errorPayload,
             updatedAt: now,
             completedAt: now,
@@ -1465,7 +1494,10 @@ export class DocumentReadingService {
         }
       }
     } finally {
-      this.controllers.delete(id);
+      if (this.controllers.get(id) === controller) {
+        this.controllers.delete(id);
+        this.activeToolLabels.delete(id);
+      }
     }
   }
 

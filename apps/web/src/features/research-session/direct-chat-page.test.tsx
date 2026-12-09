@@ -2048,4 +2048,90 @@ describe("DirectChatPage 模型与联网执行信息", () => {
       });
     });
   });
+
+  it("TermExplanationSurface 按后端 activeToolLabel 展示首次与深度展开过渡提示，工具运行时思考按钮切回「思考过程」", async () => {
+    const user = userEvent.setup();
+    const now = "2026-11-05T00:00:00Z";
+    const marker: TermMarker = {
+      text: "poteto",
+      category: "entity",
+      blockOrdinal: 0,
+      startOffset: 0,
+      endOffset: 6,
+      mentionId: "m-poteto",
+      location: { contentId: "msg-act", bodyVersionId: "v-act", sourceRange: { startOffset: 0, endOffset: 6 }, exact: "poteto" },
+    };
+    const key = termPreviewClientKey("msg-act", marker);
+    const makePreview = (overrides: Partial<ResearchTermPreviewRecord>): ResearchTermPreviewRecord => ({
+      id: "prev-act",
+      sessionId: "sess-act",
+      nodeId: "node-act",
+      messageId: "msg-act",
+      marker,
+      markerKey: key,
+      idempotencyKey: "ik-act",
+      selectionId: "sel-act",
+      mode: "compact",
+      status: "running",
+      content: "",
+      retryable: false,
+      promptVersion: "term-preview-v19-anchor-tools",
+      createdAt: now,
+      updatedAt: now,
+      ...overrides,
+    });
+
+    const renderSurface = (preview: ResearchTermPreviewRecord) => (
+      <TermExplanationSurface contentId="msg-act" terms={[marker]} previews={{ [key]: preview }}>
+        <p>
+          <span
+            data-term-marker=""
+            data-term-text="poteto"
+            data-term-block-ordinal="0"
+            data-term-start-offset="0"
+            data-term-end-offset="6"
+          >
+            poteto
+          </span>
+        </p>
+      </TermExplanationSurface>
+    );
+
+    // 1. Primary running with activeToolLabel -> displays "正在回查父链，关闭弹窗会继续生成…"
+    const { rerender } = render(renderSurface(makePreview({ activeToolLabel: "回查父链" })));
+    await user.click(screen.getByText("poteto"));
+    const popover = await screen.findByTestId("term-preview-popover");
+    expect(popover).toHaveTextContent("正在回查父链，关闭弹窗会继续生成…");
+
+    // 2. While expanding with reasoning + activeToolLabel (before body streams):
+    //    hint shows "正在查阅文档并深度展开，关闭弹窗会继续生成…" AND thinking button shows "思考过程" (NOT "正在思考…")
+    rerender(renderSurface(makePreview({
+      status: "completed",
+      content: "原紧凑版。",
+      expanding: {
+        status: "running",
+        content: "",
+        reasoning: "先查一下前文",
+        activeToolLabel: "查阅文档",
+        updatedAt: now,
+      },
+    })));
+    expect(popover).toHaveTextContent("正在查阅文档并深度展开，关闭弹窗会继续生成…");
+    const thinkingBtnDuringTool = within(within(popover).getByTestId("explain-thinking")).getByRole("button");
+    expect(thinkingBtnDuringTool).toHaveTextContent("思考过程");
+
+    // 3. Once activeToolLabel clears (back to thinking before body streams), thinking button shows "正在思考…"
+    rerender(renderSurface(makePreview({
+      status: "completed",
+      content: "原紧凑版。",
+      expanding: {
+        status: "running",
+        content: "",
+        reasoning: "先查一下前文，现在整理结论",
+        updatedAt: now,
+      },
+    })));
+    expect(popover).toHaveTextContent("正在深度展开完整解释，关闭弹窗会继续生成…");
+    expect(within(within(popover).getByTestId("explain-thinking")).getByRole("button")).toHaveTextContent("正在思考…");
+  });
 });

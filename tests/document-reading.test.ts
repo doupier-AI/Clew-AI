@@ -15,6 +15,7 @@ import {
   LATEST_SCHEMA_VERSION,
   LocalAuth,
   MemoryStore,
+  NodeContextChatService,
   ResearchImportService,
   ResearchLaterService,
   ResearchSelectionService,
@@ -80,6 +81,7 @@ async function harness(provider: DocumentReadingProvider, explanations: Explanat
   const store = new MemoryStore();
   await store.init();
   const research = new ResearchSessionService(store, { autoRunTasks: false, autoRunSubmittedTasks: false,
+    nodeContext: new NodeContextChatService(store),
     provider: { provider: "mock", model: "chat", async *generate() { throw new Error("Unexpected legacy generation"); },
       async *streamDirectChat(input) {
         const raw = input.messages.at(-1)!.content;
@@ -1318,4 +1320,259 @@ test("document explanation freezes visualization on start/expand and preserves f
     store.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("document explanation anchor tools: read_document_sections with original comparison, priorMentions, category recovery, zero-write activity, terminal processSteps, and growExplanation task ID alignment", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "clew-doc-anchor-tools-"));
+  const store = new MemoryStore();
+  await store.init();
+
+  let runBehavior: "doc_recall" | "manual_plain" | "fail_after_tool" = "doc_recall";
+  const seenHops: Array<{ stepIndex: number; system1: string; userContent: string; toolMessages: string[] }> = [];
+  let snapshotDuringTool: ReturnType<DocumentReadingService["getExplanationSnapshot"]> | undefined;
+  let activeExplId = "";
+  let saveCallsDuringActivity = 0;
+  let insideActivity = false;
+
+  const origSaveExpl = store.saveResearchDocumentExplanation.bind(store);
+  store.saveResearchDocumentExplanation = async (record) => {
+    if (insideActivity) saveCallsDuringActivity += 1;
+    return origSaveExpl(record);
+  };
+
+  const nodeContext = new NodeContextChatService(store);
+  const research = new ResearchSessionService(store, {
+    autoRunTasks: false,
+    autoRunSubmittedTasks: false,
+    nodeContext,
+    provider: {
+      provider: "deepseek",
+      model: "deepseek-flash",
+      async resolveTaskRoute(_deep, thinking) {
+        return {
+          provider: "deepseek",
+          model: "deepseek-flash",
+          thinkingEnabled: thinking,
+          thinkingCapability: {
+            status: "supported",
+            protocol: "thinking_type",
+            values: ["off", "low"],
+            defaultValue: "low",
+            canDisable: true,
+            output: "reasoning_content",
+            source: "test",
+          },
+        };
+      },
+      async *generate() { throw new Error("unused"); },
+      async *streamDirectChatStep(input) {
+        const sys = input.messages.filter((m) => m.role === "system");
+        const firstUser = input.messages.find((m) => m.role === "user");
+        const toolMsgs = input.messages.filter((m) => m.role === "tool").map((m) => m.content);
+        seenHops.push({
+          stepIndex: input.stepIndex,
+          system1: sys[1]?.content ?? "",
+          userContent: firstUser?.content ?? "",
+          toolMessages: toolMsgs,
+        });
+
+        if (runBehavior === "doc_recall") {
+          if (input.stepIndex === 0) {
+            insideActivity = true;
+            await input.onToolCall?.({ toolCallId: "tc-doc-1", toolName: "read_document_sections", args: { sections: ["2"] } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          insideActivity = false;
+          assert.ok(toolMsgs.some((text) => text.includes("吞吐量除以延迟") && text.includes("throughput divided by latency")));
+          yield "ZetaScore 在第 2 章定义为吞吐量除以延迟。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (runBehavior === "manual_plain") {
+          yield "局部通用概念说明。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (runBehavior === "fail_after_tool") {
+          if (input.stepIndex === 0) {
+            await input.onToolCall?.({ toolCallId: "tc-doc-fail", toolName: "read_document_sections", args: { sections: ["2"] } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          throw new Error("simulated doc tool failure");
+        }
+      },
+    },
+  });
+  const imports = new ResearchImportService(store, root, { autoRunTasks: false, autoRunSubmittedTasks: false });
+  const documents = new DocumentReadingService(store, research, imports, {
+    provider: provider(),
+    autoRunTasks: false,
+    autoRunSubmittedTasks: false,
+  });
+  const selections = new ResearchSelectionService(store);
+  t.after(async () => {
+    await documents.shutdown();
+    await imports.shutdown();
+    await research.shutdown();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Seed translated document + original English snapshot
+  const created = await documents.create({
+    fileName: "metrics.md",
+    mimeType: "text/markdown",
+    bytes: new TextEncoder().encode("# Chapter 1 Intro\n\nBackground text.\n\n# Chapter 2 Metric\n\nZetaScore is defined as throughput divided by latency.\n\n# Chapter 3 Summary\n\nEarlier ZetaScore stays stable under load."),
+    translationMode: "none",
+    idempotencyKey: "doc-anchor-create",
+  });
+  await imports.processTask(created.document.importTaskId);
+  const origSnap = store.getResearchContentSnapshot(store.getResearchAttachment(created.document.attachmentId)!.contentSnapshotId!)!;
+  await documents.handleImportCompleted(origSnap);
+
+  // Create translated zh snapshot sharing block structure
+  const zhSnap = {
+    ...origSnap,
+    id: `snap-zh-${randomUUID()}`,
+    documentVersion: {
+      documentId: created.document.id,
+      kind: "translation" as const,
+      generation: 1,
+      language: "zh-CN" as const,
+      sourceSnapshotId: origSnap.id,
+    },
+    blocks: [
+      { ...origSnap.blocks[0]!, text: "# 第一章 引言" },
+      { ...origSnap.blocks[1]!, text: "背景说明。" },
+      { ...origSnap.blocks[2]!, text: "# 第二章 指标定义" },
+      { ...origSnap.blocks[3]!, text: "ZetaScore 定义为吞吐量除以延迟。" },
+      { ...origSnap.blocks[4]!, text: "# 第三章 总结" },
+      { ...origSnap.blocks[5]!, text: "前文提到的 ZetaScore 在高负载下保持稳定。" },
+    ],
+  };
+  await store.saveResearchDocumentSnapshot(zhSnap);
+  await store.saveResearchDocument({
+    ...store.getResearchDocument(created.document.id)!,
+    originalSnapshotId: origSnap.id,
+    currentSnapshotId: zhSnap.id,
+    translationMode: "zh-CN",
+    translationGeneration: 1,
+  });
+
+  // Save extracted document marker task marking ZetaScore in Chapter 3 as category: "abbreviation"
+  const ch3Block = zhSnap.blocks[5]!;
+  const zetaStart = ch3Block.text.indexOf("ZetaScore");
+  const now = new Date().toISOString();
+  await store.saveResearchDocumentMarkerTask({
+    id: randomUUID(),
+    documentId: created.document.id,
+    sessionId: created.document.sessionId,
+    nodeId: created.document.rootNodeId,
+    snapshotId: zhSnap.id,
+    status: "completed",
+    retryable: false,
+    markers: [{
+      text: "ZetaScore",
+      category: "abbreviation",
+      markerKind: "concept",
+      mentionId: "doc-mention-zeta",
+      blockOrdinal: ch3Block.ordinal,
+      startOffset: zetaStart,
+      endOffset: zetaStart + "ZetaScore".length,
+      location: { contentId: ch3Block.id, bodyVersionId: zhSnap.id, sourceRange: { startOffset: zetaStart, endOffset: zetaStart + "ZetaScore".length }, exact: "ZetaScore" },
+    }],
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+
+  // Spy on pushExplanationEvent to inspect live activity event and snapshot overlay
+  const origPushEvent = (documents as unknown as { pushExplanationEvent: (...args: unknown[]) => void }).pushExplanationEvent.bind(documents);
+  const seenActivityEvents: Array<{ target: string; activeToolLabel?: string }> = [];
+  (documents as unknown as { pushExplanationEvent: (id: string, payload: Record<string, unknown>) => void }).pushExplanationEvent = (id, payload) => {
+    origPushEvent(id, payload);
+    if (payload.type === "activity") {
+      seenActivityEvents.push({ target: String(payload.target), activeToolLabel: payload.activeToolLabel as string | undefined });
+      if (payload.activeToolLabel && id === activeExplId) {
+        snapshotDuringTool = documents.getExplanationSnapshot(id);
+      }
+    }
+  };
+
+  // 1) Extracted weak marker selection in Chapter 3 -> recovers category "abbreviation", injects priorMentions { sections: ["2"] }, calls read_document_sections with original comparison, 0 DB writes on activity, persists terminal processSteps
+  const selZeta = await selections.createSelection(created.document.sessionId, {
+    nodeId: created.document.rootNodeId,
+    anchor: {
+      kind: "snapshot",
+      contentSnapshotId: zhSnap.id,
+      blockId: ch3Block.id,
+      startOffset: zetaStart,
+      endOffset: zetaStart + "ZetaScore".length,
+      exact: "ZetaScore",
+      location: { contentId: ch3Block.id, bodyVersionId: zhSnap.id, sourceRange: { startOffset: zetaStart, endOffset: zetaStart + "ZetaScore".length }, exact: "ZetaScore" },
+    },
+  }, "sel-zeta");
+
+  runBehavior = "doc_recall";
+  const explZeta = await documents.startExplanation(created.document.id, selZeta.selection.id);
+  activeExplId = explZeta.id;
+  assert.equal(explZeta.marker.category, "abbreviation");
+  assert.equal(explZeta.marker.mentionId, "doc-mention-zeta");
+  await waitFor(() => store.getResearchDocumentExplanation(explZeta.id), (item) => item.status === "completed");
+  const doneZeta = store.getResearchDocumentExplanation(explZeta.id)!;
+
+  assert.match(doneZeta.content, /吞吐量除以延迟/);
+  assert.equal(seenHops.length, 2);
+  assert.match(seenHops[0]!.system1, /【当前关联文档章节目录/);
+  assert.match(seenHops[0]!.userContent, /"category":"abbreviation"/);
+  assert.equal(seenHops[0]!.userContent.includes('"markerKind"'), false);
+  assert.match(seenHops[0]!.userContent, /"sections":\["2"\]/);
+  assert.deepEqual(seenActivityEvents, [
+    { target: "primary", activeToolLabel: "查阅文档" },
+    { target: "primary", activeToolLabel: undefined },
+  ]);
+  assert.equal(snapshotDuringTool?.explanation.activeToolLabel, "查阅文档");
+  assert.equal(saveCallsDuringActivity, 0, "document explanation activity MUST perform zero SQLite writes");
+  assert.ok(doneZeta.processSteps?.some((s) => s.kind === "tool_call" && s.toolName === "read_document_sections" && s.status === "completed"));
+  assert.ok(doneZeta.processSteps?.some((s) => s.kind === "tool_result" && s.toolName === "read_document_sections" && s.status === "completed"));
+  assert.equal(documents.getExplanationSnapshot(explZeta.id).explanation.activeToolLabel, undefined);
+
+  // 2) growExplanation aligns task.id === explanation.id
+  const grownNode = await documents.growExplanation(explZeta.id, "grow-zeta-1");
+  const grownTasks = store.listResearchTasksByNode(grownNode.id);
+  assert.equal(grownTasks.length, 1);
+  assert.equal(grownTasks[0]!.id, explZeta.id, "growExplanation MUST set task.id === explanation.id for diagnostics linkage");
+
+  // 3) Pure manual selection omits category; failure persists finalized processSteps; retry clears processSteps
+  seenHops.length = 0;
+  runBehavior = "fail_after_tool";
+  const plainWord = "高负载";
+  const plainStart = ch3Block.text.indexOf(plainWord);
+  const selPlain = await selections.createSelection(created.document.sessionId, {
+    nodeId: created.document.rootNodeId,
+    anchor: {
+      kind: "snapshot",
+      contentSnapshotId: zhSnap.id,
+      blockId: ch3Block.id,
+      startOffset: plainStart,
+      endOffset: plainStart + plainWord.length,
+      exact: plainWord,
+      location: { contentId: ch3Block.id, bodyVersionId: zhSnap.id, sourceRange: { startOffset: plainStart, endOffset: plainStart + plainWord.length }, exact: plainWord },
+    },
+  }, "sel-plain");
+  const explPlain = await documents.startExplanation(created.document.id, selPlain.selection.id);
+  await waitFor(() => store.getResearchDocumentExplanation(explPlain.id), (item) => item.status === "failed");
+  const failedPlain = store.getResearchDocumentExplanation(explPlain.id)!;
+  assert.equal(seenHops[0]!.userContent.includes('"category"'), false, "pure manual document selection must omit category");
+  assert.equal(failedPlain.processSteps?.length, 2);
+
+  runBehavior = "manual_plain";
+  const retriedPlain = await documents.retryExplanation(explPlain.id);
+  assert.equal(retriedPlain.processSteps, undefined, "retryExplanation MUST clear stale processSteps");
+  await waitFor(() => store.getResearchDocumentExplanation(explPlain.id), (item) => item.status === "completed");
+  assert.equal(store.getResearchDocumentExplanation(explPlain.id)?.processSteps, undefined);
 });

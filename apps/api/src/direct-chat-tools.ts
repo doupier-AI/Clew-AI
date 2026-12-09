@@ -19,7 +19,7 @@ import { isLocalPolicyError, subscriptionAnswerFailure, subscriptionModelAccessF
 import type { DirectChatProvider } from "./direct-chat.js";
 import type { DirectChatTimeContext } from "./direct-chat-time-context.js";
 import type { LearningMemoryService } from "./learning-memory.js";
-import type { NodeContextChatService } from "./node-context-chat.js";
+import type { PreviewToolContext } from "./node-context-chat.js";
 
 /**
  * 100% 跨轮字节静态的原生工具声明表（按固定顺序排列，确保 KV Cache 前缀永不击穿）。
@@ -317,7 +317,8 @@ export interface DirectChatToolExecutorOptions {
   timeContext: DirectChatTimeContext;
   provider: DirectChatProvider;
   contextWindowTokens?: number;
-  nodeContext?: NodeContextChatService;
+  contextReader?: Pick<PreviewToolContext, "readParentRounds" | "readDocumentSections">;
+  maxContextReadChars?: number;
   memory?: LearningMemoryService;
   webSearchMode: "off" | "on_demand" | "required";
   onWebSearchStarted?: (route: WebSearchExecutionRoute, usedFallback: boolean, providerId?: WebSearchProviderId) => void | Promise<void>;
@@ -382,7 +383,7 @@ export class DirectChatToolExecutor {
       const rounds = Array.isArray(args.rounds)
         ? args.rounds.map((v) => Number(v)).filter((n) => Number.isSafeInteger(n) && n >= 1)
         : [];
-      if (!this.options.nodeContext || !rounds.length) {
+      if (!this.options.contextReader || !rounds.length) {
         return {
           kind: "direct",
           outcome: {
@@ -393,8 +394,12 @@ export class DirectChatToolExecutor {
           },
         };
       }
-      const maxChars = resolveContextReadBudgetChars(this.options.task, this.options.provider, this.options.contextWindowTokens);
-      const res = this.options.nodeContext.readParentRounds(this.options.nodeId, rounds, maxChars);
+      const dynamicMaxChars = resolveContextReadBudgetChars(this.options.task, this.options.provider, this.options.contextWindowTokens);
+      const cap = this.options.maxContextReadChars;
+      const maxChars = cap !== undefined && Number.isFinite(cap) && cap > 0
+        ? Math.min(dynamicMaxChars, Math.trunc(cap))
+        : dynamicMaxChars;
+      const res = this.options.contextReader.readParentRounds(rounds, maxChars);
       return {
         kind: "direct",
         outcome: {
@@ -415,7 +420,7 @@ export class DirectChatToolExecutor {
       const sections = Array.isArray(args.sections)
         ? args.sections.map((v) => String(v)).filter((s) => Boolean(s.trim()))
         : [];
-      if (!this.options.nodeContext || !sections.length) {
+      if (!this.options.contextReader || !sections.length) {
         return {
           kind: "direct",
           outcome: {
@@ -426,8 +431,12 @@ export class DirectChatToolExecutor {
           },
         };
       }
-      const maxChars = resolveContextReadBudgetChars(this.options.task, this.options.provider, this.options.contextWindowTokens);
-      const res = this.options.nodeContext.readDocumentSections(this.options.nodeId, sections, maxChars);
+      const dynamicMaxChars = resolveContextReadBudgetChars(this.options.task, this.options.provider, this.options.contextWindowTokens);
+      const cap = this.options.maxContextReadChars;
+      const maxChars = cap !== undefined && Number.isFinite(cap) && cap > 0
+        ? Math.min(dynamicMaxChars, Math.trunc(cap))
+        : dynamicMaxChars;
+      const res = this.options.contextReader.readDocumentSections(sections, maxChars);
       return {
         kind: "direct",
         outcome: {

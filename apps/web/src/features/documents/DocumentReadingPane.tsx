@@ -30,6 +30,7 @@ import {
   applyDocumentExplanationEvent,
   connectDocumentExplanationEvents as defaultConnectDocumentExplanationEvents,
   isExplanationStreamActive,
+  preserveActiveToolLabelOnHydration,
   type TermPreviewEventStream,
 } from "../../api/term-preview-events";
 import { anchorCaption } from "../../app/anchorCaption";
@@ -646,7 +647,7 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
           },
           onEvent: (event) => {
             if (scope !== explanationScopeRef.current) return;
-            const targetId = event.type === "delta" || event.type === "thinking_delta"
+            const targetId = event.type === "delta" || event.type === "thinking_delta" || event.type === "activity"
               ? event.explanationId
               : event.explanation.id;
             if (targetId !== explanation.id) return;
@@ -669,7 +670,10 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
           },
           onTask: (updated) => {
             if (scope !== explanationScopeRef.current || updated.id !== explanation.id) return;
-            updatePreviews((existing) => ({ ...existing, [updated.id]: updated }));
+            updatePreviews((existing) => ({
+              ...existing,
+              [updated.id]: preserveActiveToolLabelOnHydration(existing[updated.id], updated),
+            }));
             if (!isExplanationStreamActive(updated)) closeExplanationStream(explanation.id);
           },
           onReconnecting: () => undefined,
@@ -733,18 +737,21 @@ export const DocumentReadingPane = forwardRef<DocumentReadingPaneHandle, Documen
               continue;
             }
           }
+          const hydrated = preserveActiveToolLabelOnHydration(current, explanation);
           if (
             !current ||
-            explanation.updatedAt !== current.updatedAt ||
-            explanation.conceptNodeId !== current.conceptNodeId ||
-            explanation.status !== current.status ||
-            explanation.content !== current.content ||
-            explanation.mode !== current.mode ||
-            explanation.reasoning !== current.reasoning ||
-            explanation.expanding?.status !== current.expanding?.status ||
-            explanation.expanding?.content !== current.expanding?.content
+            hydrated.updatedAt !== current.updatedAt ||
+            hydrated.conceptNodeId !== current.conceptNodeId ||
+            hydrated.status !== current.status ||
+            hydrated.content !== current.content ||
+            hydrated.mode !== current.mode ||
+            hydrated.reasoning !== current.reasoning ||
+            hydrated.activeToolLabel !== current.activeToolLabel ||
+            hydrated.expanding?.status !== current.expanding?.status ||
+            hydrated.expanding?.content !== current.expanding?.content ||
+            hydrated.expanding?.activeToolLabel !== current.expanding?.activeToolLabel
           ) {
-            next[explanation.id] = explanation;
+            next[explanation.id] = hydrated;
             changed = true;
           } else {
             next[explanation.id] = current;

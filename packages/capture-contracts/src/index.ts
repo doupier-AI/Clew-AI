@@ -2358,6 +2358,8 @@ export interface ResearchExplanationExpansion {
   content: string;
   reasoning?: string;
   searchStatus?: AnswerSearchStatus;
+  /** 流式运行期间当前正在执行的只读工具标签（纯运行态瞬态字段，不落盘）。 */
+  activeToolLabel?: string;
   executionId?: string;
   executionIntent?: ResearchExecutionIntent;
   provider?: string;
@@ -2374,6 +2376,10 @@ export interface ResearchTermPreviewRecord {
   answerInput?: { question: string; paragraph: string; sourceQuestion?: string; explorationQuestion?: string; searchClues: string[] };
   webSearch?: WebSearchResult;
   searchStatus?: AnswerSearchStatus;
+  /** 流式运行期间当前正在执行的只读工具标签（纯运行态瞬态字段，不落盘）。 */
+  activeToolLabel?: string;
+  /** 终态单次落盘的只读工具调用过程步骤（供后台诊断与排障使用）。 */
+  processSteps?: MessageProcessStep[];
   completionMetadata?: ResearchTaskRecord["completionMetadata"];
   executionIntent?: ResearchExecutionIntent;
   /** 弹窗解释模式：compact（紧凑精讲，默认）或 detailed（完整详讲）。 */
@@ -2466,6 +2472,7 @@ export type ResearchTermPreviewEvent =
   | { id?: number; type: "snapshot"; snapshotSeq: number; preview: ResearchTermPreviewRecord; createdAt: string }
   | { id: number; type: "delta"; previewId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt: string }
   | { id: number; type: "thinking_delta"; previewId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt: string }
+  | { id: number; type: "activity"; previewId: string; target: "primary" | "expanding"; activeToolLabel?: string; updatedAt: string; createdAt: string }
   | { id: number; type: "reset_body"; preview: ResearchTermPreviewRecord; createdAt: string }
   | { id: number; type: "completed"; preview: ResearchTermPreviewRecord; createdAt: string }
   | { id: number; type: "failed"; preview: ResearchTermPreviewRecord; createdAt: string };
@@ -2711,7 +2718,7 @@ export interface ResearchDocumentMarkerTaskRecord {
 export interface ResearchDocumentExplanationRecord
   extends Pick<
     ResearchTermPreviewRecord,
-    "executionIntent" | "completionMetadata" | "webSearch" | "searchStatus" | "mode" | "reasoning" | "expanding" | "expansionError"
+    "executionIntent" | "completionMetadata" | "webSearch" | "searchStatus" | "mode" | "reasoning" | "expanding" | "expansionError" | "activeToolLabel" | "processSteps"
   > {
   id: string;
   documentId: string;
@@ -2738,6 +2745,7 @@ export type ResearchDocumentExplanationEvent =
   | { id?: number; type: "snapshot"; snapshotSeq: number; explanation: ResearchDocumentExplanationRecord; createdAt: string }
   | { id: number; type: "delta"; explanationId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt: string }
   | { id: number; type: "thinking_delta"; explanationId: string; target: "primary" | "expanding"; delta: string; offset: number; updatedAt: string; createdAt: string }
+  | { id: number; type: "activity"; explanationId: string; target: "primary" | "expanding"; activeToolLabel?: string; updatedAt: string; createdAt: string }
   | { id: number; type: "reset_body"; explanation: ResearchDocumentExplanationRecord; createdAt: string }
   | { id: number; type: "completed"; explanation: ResearchDocumentExplanationRecord; createdAt: string }
   | { id: number; type: "failed"; explanation: ResearchDocumentExplanationRecord; createdAt: string };

@@ -1,7 +1,6 @@
 import {
   COGNITIVE_DOMAIN_TREE,
   deriveImportRuleChapters,
-  formatCognitiveDomainLevelLines,
   normalizeBodyContent,
   parsePersonalizationPreferences,
   researchBodyVersionId,
@@ -14,15 +13,17 @@ import {
   type CognitiveDomainLevels,
   type PersonalizationEducationLevel,
   type PersonalizationPreferences,
+  type ResearchContentSnapshotRecord,
   type ResearchDocumentRecord,
+  type ResearchMessageBodyRecord,
   type ResearchNodeKind,
   type ResearchNodeRecord,
   type ResearchSelectionRecord,
 } from "@clew/capture-contracts";
 import { markdownStableVisibleText, projectMarkdownDocument, projectMarkdownSourceRange } from "@clew/markdown-projection";
 import {
-  PERSONALIZATION_DETAIL_RULES,
-  PERSONALIZATION_STYLE_RULES,
+  escapePromptUserText,
+  renderNormalizedPersonalizationSection,
 } from "./direct-chat-prompt.js";
 import type { LearningMemoryService } from "./learning-memory.js";
 import { referenceReadingContext } from "./node-context-reference.js";
@@ -105,10 +106,125 @@ export interface NodePreambleRecord {
   renderedText: string;
 }
 
+export interface ReadParentRoundsResult {
+  text: string;
+  items: Array<{ entry: number; nodeId: string; messageId: string; title: string }>;
+}
+
+export interface ReadDocumentSectionsResult {
+  text: string;
+  items: Array<{ title: string; sectionTitle: string }>;
+}
+
+export type PreviewToolAnchor =
+  | { kind: "message"; nodeId: string; messageId: string; selectedText?: string }
+  | { kind: "document"; documentId: string; snapshotId: string; selectedText?: string; currentBlockOrdinal?: number };
+
+export interface PreviewPriorMentions {
+  readonly rounds?: readonly number[];
+  readonly sections?: readonly string[];
+}
+
+export interface PreviewToolContext {
+  readonly documentDirectoryText?: string;
+  readonly parentRoundsDirectoryText?: string;
+  readonly priorMentions?: PreviewPriorMentions;
+  readParentRounds(requestedEntries: readonly number[], maxChars?: number): ReadParentRoundsResult;
+  readDocumentSections(requestedSections: readonly string[], maxChars?: number): ReadDocumentSectionsResult;
+}
+
 const MAX_PARENT_ROUNDS_DIRECTORY = 40;
 const MAX_SECTION_CHARS = 8_000;
 const MAX_PARENT_ROUND_CHARS = 8_000;
 const PARENT_ROUND_TRUNCATION_NOTE = "\n…（父链轮次内容过长已截断）";
+const SECTION_TRUNCATION_NOTE = "\n…（章节过长已截断）";
+const MIN_SHARED_READ_REMAINING_CHARS = PARENT_ROUND_TRUNCATION_NOTE.length + 60;
+const MAX_PRIOR_MENTION_COORDINATES = 3;
+
+interface CandidateRound {
+  nodeId: string;
+  messageId: string;
+  title: string;
+  createdAt: string;
+  isOriginRound: boolean;
+  ancestorDepth: number;
+  orderInNode: number;
+  canonicalId: string;
+}
+
+function isEligibleAssistantMessage(msg: ResearchMessageBodyRecord): boolean {
+  return msg.role === "assistant"
+    && (msg.status === "completed" || msg.status === "stopped")
+    && Boolean(msg.content)
+    && msg.contextEligible !== false;
+}
+
+function buildPriorMentionMatcher(rawSelectedText?: string): ((text: string) => boolean) | undefined {
+  const needle = rawSelectedText?.trim() ?? "";
+  if (!needle || /^[\p{P}\p{S}\p{N}\s]+$/u.test(needle)) return undefined;
+  const hasCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(needle);
+  const minLength = hasCjk ? 2 : 3;
+  if ([...needle].length < minLength) return undefined;
+  if (hasCjk) {
+    const lowerNeedle = needle.toLocaleLowerCase();
+    return (text: string) => text.toLocaleLowerCase().includes(lowerNeedle);
+  }
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const startBoundary = /^[A-Za-z0-9_]/u.test(needle) ? "(?<![A-Za-z0-9_])" : "";
+  const endBoundary = /[A-Za-z0-9_]$/u.test(needle) ? "(?![A-Za-z0-9_])" : "";
+  const regex = new RegExp(`${startBoundary}${escaped}${endBoundary}`, "iu");
+  return (text: string) => regex.test(text);
+}
+
+function renderParentRoundsDirectorySection(
+  directory: readonly FrozenParentRoundEntry[],
+  heading: string,
+  originSuffix: string,
+): string {
+  const dirLines = directory.map(
+    (item) => `- [${item.entry}] ${escapePreambleUserText(item.title)}${item.isOriginRound ? originSuffix : ""}`,
+  );
+  return `${heading}\n${dirLines.join("\n")}`;
+}
+
+function renderDocumentDirectorySection(
+  binding: NonNullable<NodePreambleRecord["documentBinding"]>,
+): string {
+  const tocLines = binding.sections.map((sec) => `- [${sec.index}] ${escapePreambleUserText(sec.title)}`);
+  return `【当前关联文档章节目录：${escapePreambleUserText(binding.title)}（需要查阅其他章节时调用 read_document_sections）】\n${tocLines.join("\n")}`;
+}
+
+function findDocumentSectionPriorMentions(
+  snapshot: ResearchContentSnapshotRecord,
+  originalSnapshot: ResearchContentSnapshotRecord | undefined,
+  binding: NonNullable<NodePreambleRecord["documentBinding"]>,
+  matcher: (text: string) => boolean,
+  currentBlockOrdinal?: number,
+): string[] | undefined {
+  const currentBlockIndex = currentBlockOrdinal !== undefined
+    ? snapshot.blocks.findIndex((blk) => blk.ordinal === currentBlockOrdinal)
+    : -1;
+  const matched: string[] = [];
+  for (const sec of binding.sections) {
+    if (currentBlockIndex >= 0 && currentBlockIndex >= sec.startBlockIndex && currentBlockIndex <= sec.endBlockIndex) {
+      continue;
+    }
+    const sectionText = researchContentText(snapshot.blocks.slice(sec.startBlockIndex, sec.endBlockIndex + 1));
+    const matchedCurrent = Boolean(sectionText) && matcher(sectionText);
+    let matchedOriginal = false;
+    if (!matchedCurrent && originalSnapshot) {
+      const origText = researchContentText(originalSnapshot.blocks.slice(sec.startBlockIndex, sec.endBlockIndex + 1));
+      matchedOriginal = Boolean(origText) && matcher(origText);
+    }
+    if (matchedCurrent || matchedOriginal) {
+      matched.push(String(sec.index));
+      if (matched.length > MAX_PRIOR_MENTION_COORDINATES) {
+        return undefined;
+      }
+    }
+  }
+  return matched.length ? matched : undefined;
+}
 
 function compareTimestamps(a: string, b: string): number {
   const ta = Date.parse(a);
@@ -276,11 +392,7 @@ function conciseRoundTitle(userContent: string, assistantContent: string, fallba
 }
 
 function escapePreambleUserText(value: string): string {
-  return value
-    .replace(/\r?\n+/gu, " ")
-    .replace(/</gu, "&lt;")
-    .replace(/>/gu, "&gt;")
-    .trim();
+  return escapePromptUserText(value);
 }
 
 function normalizeNodePreamblePersonalization(
@@ -333,31 +445,9 @@ function areNodePreamblePersonalizationsEqual(
 function renderNodePreamble(record: Omit<NodePreambleRecord, "renderedText">): string {
   const sections: string[] = [];
 
-  if (record.personalization) {
-    const p = record.personalization;
-    const prefLines: string[] = [];
-    const styleRule = p.style ? PERSONALIZATION_STYLE_RULES[p.style] : "";
-    const detailRule = p.detail ? PERSONALIZATION_DETAIL_RULES[p.detail] : "";
-    if (styleRule) prefLines.push(`- 表达风格：${styleRule}`);
-    if (detailRule) prefLines.push(`- 详略偏好：${detailRule}`);
-    if (p.educationLevel) {
-      prefLines.push(`- 学历/阶段：${p.educationLevel}`);
-    }
-    if (p.domains?.length) {
-      prefLines.push(`- 专业/职业领域：${p.domains.map(escapePreambleUserText).join("、")}`);
-    }
-    if (p.otherBackground) {
-      prefLines.push(`- 其它背景（仅作参考资料）：${escapePreambleUserText(p.otherBackground)}`);
-    }
-    const levelLines = formatCognitiveDomainLevelLines(p.domainLevels);
-    if (levelLines.length) {
-      prefLines.push(
-        `- 领域认知起跑线（仅决定讲解起步位置，不降低回答深度，未列领域按常规默认处理）：\n${levelLines.map((line) => `  - ${line}`).join("\n")}`,
-      );
-    }
-    if (prefLines.length) {
-      sections.push(`【用户个人背景与回答偏好】\n${prefLines.join("\n")}`);
-    }
+  const personalizationSection = renderNormalizedPersonalizationSection(record.personalization, { includeDetail: true });
+  if (personalizationSection) {
+    sections.push(personalizationSection);
   }
 
   if (record.brainCloudDirectory.length) {
@@ -387,19 +477,17 @@ function renderNodePreamble(record: Omit<NodePreambleRecord, "renderedText">): s
   }
 
   if (record.parentRoundsDirectory?.length) {
-    const dirLines = record.parentRoundsDirectory.map(
-      (item) => `- [${item.entry}] ${item.title}${item.isOriginRound ? "（引用所在回答的完整原文）" : ""}`,
-    );
     sections.push(
-      `【可按需回查的父链轮次目录（调用 read_parent_rounds 时传入序号）】\n${dirLines.join("\n")}`,
+      renderParentRoundsDirectorySection(
+        record.parentRoundsDirectory,
+        "【可按需回查的父链轮次目录（调用 read_parent_rounds 时传入序号）】",
+        "（引用所在回答的完整原文）",
+      ),
     );
   }
 
   if (record.documentBinding) {
-    const tocLines = record.documentBinding.sections.map((sec) => `- [${sec.index}] ${sec.title}`);
-    sections.push(
-      `【当前关联文档章节目录：${record.documentBinding.title}（需要查阅其他章节时调用 read_document_sections）】\n${tocLines.join("\n")}`,
-    );
+    sections.push(renderDocumentDirectorySection(record.documentBinding));
   }
 
   if (record.divergentHint) {
@@ -610,18 +698,270 @@ export class NodeContextChatService {
   }
 
   /**
+   * Build an in-memory, read-only tool context anchored to a specific research message or document snapshot.
+   * Never mutates `settings.node_preamble:<nodeId>` and never touches Brain Cloud (`memory`).
+   */
+  buildPreviewToolContext(
+    anchor: PreviewToolAnchor,
+    options?: { maxTotalReadChars?: number },
+  ): PreviewToolContext | undefined {
+    let remainingTotalChars = options?.maxTotalReadChars !== undefined
+      && Number.isFinite(options.maxTotalReadChars)
+      && options.maxTotalReadChars > 0
+      ? Math.trunc(options.maxTotalReadChars)
+      : undefined;
+
+    const withSharedBudget = <T extends { text: string; items: unknown[] }>(
+      requestedMaxChars: number,
+      defaultMaxChars: number,
+      run: (effectiveMaxChars: number) => T,
+    ): T => {
+      const perCallLimit = Number.isFinite(requestedMaxChars) && requestedMaxChars > 0
+        ? Math.trunc(requestedMaxChars)
+        : defaultMaxChars;
+      if (remainingTotalChars !== undefined && remainingTotalChars < MIN_SHARED_READ_REMAINING_CHARS) {
+        return {
+          text: "本次弹窗累计读取原文已达字符上限，请基于已读取内容作答。",
+          items: [],
+        } as unknown as T;
+      }
+      const effective = remainingTotalChars !== undefined
+        ? Math.min(perCallLimit, remainingTotalChars)
+        : perCallLimit;
+      const result = run(effective);
+      if (remainingTotalChars !== undefined && result.items.length > 0) {
+        remainingTotalChars = Math.max(0, remainingTotalChars - result.text.length);
+      }
+      return result;
+    };
+
+    const matcher = buildPriorMentionMatcher(anchor.selectedText);
+
+    if (anchor.kind === "document") {
+      const doc = this.store.getResearchDocument(anchor.documentId);
+      if (!doc) return undefined;
+      if (!this.isSessionActive(doc.sessionId)) return undefined;
+      const snapshot = this.store.getResearchContentSnapshot(anchor.snapshotId);
+      if (!snapshot || snapshot.sessionId !== doc.sessionId || !snapshot.blocks.length) return undefined;
+      const rawOrig = doc.originalSnapshotId && doc.originalSnapshotId !== snapshot.id
+        ? this.store.getResearchContentSnapshot(doc.originalSnapshotId)
+        : undefined;
+      const originalSnapshot = rawOrig && rawOrig.sessionId === doc.sessionId ? rawOrig : undefined;
+      const documentBinding = buildDocumentBinding(this.store, snapshot.id, originalSnapshot?.id);
+      if (!documentBinding) return undefined;
+
+      const sections = matcher
+        ? findDocumentSectionPriorMentions(snapshot, originalSnapshot, documentBinding, matcher, anchor.currentBlockOrdinal)
+        : undefined;
+      const priorMentions: PreviewPriorMentions | undefined = sections ? { sections } : undefined;
+      const sessionId = doc.sessionId;
+
+      return {
+        documentDirectoryText: renderDocumentDirectorySection(documentBinding),
+        ...(priorMentions ? { priorMentions } : {}),
+        readParentRounds: () => ({
+          text: "当前节点没有可回查的父链原文目录，请直接基于现有内容回答。",
+          items: [],
+        }),
+        readDocumentSections: (requestedSections, maxChars = MAX_SECTION_CHARS) =>
+          withSharedBudget(maxChars, MAX_SECTION_CHARS, (budget) =>
+            this.readDocumentSectionsFromBinding(sessionId, documentBinding, requestedSections, budget)),
+      };
+    }
+
+    // anchor.kind === "message"
+    const node = this.store.getResearchNode(anchor.nodeId);
+    if (!node || !this.isSessionActive(node.sessionId)) return undefined;
+    const bodiesByNode = new Map<string, ResearchMessageBodyRecord[]>();
+    const ownBodies = this.getCachedNodeBodies(node.id, bodiesByNode);
+    const originIndex = ownBodies.findIndex((m) => m.id === anchor.messageId);
+    if (originIndex < 0) return undefined;
+
+    const candidates = this.collectNodeAndAncestors(node, anchor.messageId, new Set<string>(), 0, true, bodiesByNode);
+    const parentRoundsDirectory = this.finalizeParentRoundsCandidates(candidates);
+
+    const sessionDoc = this.store.getResearchDocumentBySession(node.sessionId);
+    let documentBinding: NodePreambleRecord["documentBinding"];
+    const existingPreamble = this.getNodePreamble(node.id);
+    if (existingPreamble?.documentBinding) {
+      const boundSnap = this.store.getResearchContentSnapshot(existingPreamble.documentBinding.contentSnapshotId);
+      if (boundSnap && boundSnap.sessionId === node.sessionId) {
+        documentBinding = existingPreamble.documentBinding;
+      }
+    }
+    if (!documentBinding) {
+      const nodeKind = resolveResearchNodeKind(node);
+      if (nodeKind === "focus" && node.originSelectionId) {
+        const sel = this.store.getResearchSelection(node.originSelectionId);
+        if (sel?.anchor.kind === "snapshot") {
+          const snap = this.store.getResearchContentSnapshot(sel.anchor.contentSnapshotId);
+          if (snap && snap.sessionId === node.sessionId) {
+            const origSnap = sessionDoc?.originalSnapshotId && sessionDoc.originalSnapshotId !== snap.id
+              ? this.store.getResearchContentSnapshot(sessionDoc.originalSnapshotId)
+              : undefined;
+            documentBinding = buildDocumentBinding(
+              this.store,
+              snap.id,
+              origSnap && origSnap.sessionId === node.sessionId ? origSnap.id : undefined,
+            );
+          }
+        }
+      }
+    }
+    if (!documentBinding && sessionDoc) {
+      const activeSnapshotId = sessionDoc.currentSnapshotId ?? sessionDoc.originalSnapshotId;
+      if (activeSnapshotId) {
+        const snap = this.store.getResearchContentSnapshot(activeSnapshotId);
+        if (snap && snap.sessionId === node.sessionId) {
+          const origSnap = sessionDoc.originalSnapshotId && sessionDoc.originalSnapshotId !== activeSnapshotId
+            ? this.store.getResearchContentSnapshot(sessionDoc.originalSnapshotId)
+            : undefined;
+          documentBinding = buildDocumentBinding(
+            this.store,
+            activeSnapshotId,
+            origSnap && origSnap.sessionId === node.sessionId ? origSnap.id : undefined,
+          );
+        }
+      }
+    }
+
+    let matchedRounds: number[] | undefined;
+    let matchedSections: string[] | undefined;
+    if (matcher) {
+      if (parentRoundsDirectory.length) {
+        const foundRounds: number[] = [];
+        for (const entry of parentRoundsDirectory) {
+          if (entry.isOriginRound) continue;
+          const nodeBodies = this.getCachedNodeBodies(entry.nodeId, bodiesByNode);
+          const idx = nodeBodies.findIndex((m) => m.id === entry.messageId);
+          const assistant = idx >= 0 ? nodeBodies[idx] : undefined;
+          if (!assistant || !isEligibleAssistantMessage(assistant)) continue;
+          const user = idx > 0
+            ? nodeBodies.slice(0, idx).reverse().find((m) => m.role === "user" && !m.termPreviewId)
+            : undefined;
+          if (matcher(assistant.content) || (user?.content ? matcher(user.content) : false)) {
+            foundRounds.push(entry.entry);
+            if (foundRounds.length > MAX_PRIOR_MENTION_COORDINATES) {
+              foundRounds.length = 0;
+              break;
+            }
+          }
+        }
+        if (foundRounds.length) {
+          matchedRounds = foundRounds;
+        }
+      }
+      if (documentBinding) {
+        const snap = this.store.getResearchContentSnapshot(documentBinding.contentSnapshotId);
+        if (snap && snap.sessionId === node.sessionId) {
+          const rawOrig = documentBinding.originalSnapshotId
+            ? this.store.getResearchContentSnapshot(documentBinding.originalSnapshotId)
+            : undefined;
+          const origSnap = rawOrig && rawOrig.sessionId === node.sessionId ? rawOrig : undefined;
+          matchedSections = findDocumentSectionPriorMentions(snap, origSnap, documentBinding, matcher);
+        }
+      }
+    }
+
+    const priorMentions: PreviewPriorMentions | undefined = matchedRounds || matchedSections
+      ? {
+          ...(matchedRounds ? { rounds: matchedRounds } : {}),
+          ...(matchedSections ? { sections: matchedSections } : {}),
+        }
+      : undefined;
+
+    const parentRoundsDirectoryText = parentRoundsDirectory.length
+      ? renderParentRoundsDirectorySection(
+          parentRoundsDirectory,
+          "【可按需回查的同节点前序与祖先轮次目录（调用 read_parent_rounds 时传入序号）】",
+          "（当前选中所在回答的完整原文）",
+        )
+      : undefined;
+    const documentDirectoryText = documentBinding
+      ? renderDocumentDirectorySection(documentBinding)
+      : undefined;
+    const sessionId = node.sessionId;
+
+    return {
+      ...(documentDirectoryText ? { documentDirectoryText } : {}),
+      ...(parentRoundsDirectoryText ? { parentRoundsDirectoryText } : {}),
+      ...(priorMentions ? { priorMentions } : {}),
+      readParentRounds: (requestedEntries, maxChars = MAX_PARENT_ROUND_CHARS) =>
+        withSharedBudget(maxChars, MAX_PARENT_ROUND_CHARS, (budget) =>
+          this.readParentRoundsFromDirectory(sessionId, parentRoundsDirectory, requestedEntries, budget)),
+      readDocumentSections: (requestedSections, maxChars = MAX_SECTION_CHARS) =>
+        withSharedBudget(maxChars, MAX_SECTION_CHARS, (budget) =>
+          this.readDocumentSectionsFromBinding(sessionId, documentBinding, requestedSections, budget)),
+    };
+  }
+
+  /**
    * Read full pure-body Q&A rounds requested by native tool `read_parent_rounds`.
    */
   readParentRounds(
     nodeId: string,
     requestedEntries: readonly number[],
     maxChars: number = MAX_PARENT_ROUND_CHARS,
-  ): {
-    text: string;
-    items: Array<{ entry: number; nodeId: string; messageId: string; title: string }>;
-  } {
+  ): ReadParentRoundsResult {
+    const node = this.store.getResearchNode(nodeId);
+    if (!node || !this.isSessionActive(node.sessionId)) {
+      return {
+        text: "当前会话已不可用，请直接基于现有内容作答。",
+        items: [],
+      };
+    }
     const preamble = this.getNodePreamble(nodeId);
-    const directory = preamble?.parentRoundsDirectory ?? [];
+    return this.readParentRoundsFromDirectory(node.sessionId, preamble?.parentRoundsDirectory ?? [], requestedEntries, maxChars);
+  }
+
+  /**
+   * Read requested document sections for native tool `read_document_sections`.
+   */
+  readDocumentSections(
+    nodeId: string,
+    requestedSections: readonly string[],
+    maxChars: number = MAX_SECTION_CHARS,
+  ): ReadDocumentSectionsResult {
+    const node = this.store.getResearchNode(nodeId);
+    if (!node || !this.isSessionActive(node.sessionId)) {
+      return {
+        text: "当前会话已不可用，请直接基于现有内容作答。",
+        items: [],
+      };
+    }
+    const preamble = this.getNodePreamble(nodeId);
+    return this.readDocumentSectionsFromBinding(node.sessionId, preamble?.documentBinding, requestedSections, maxChars);
+  }
+
+  private isSessionActive(sessionId: string): boolean {
+    const session = this.store.getResearchSession(sessionId);
+    return Boolean(session && !session.trashedAt && session.status === "active");
+  }
+
+  private getCachedNodeBodies(
+    nodeId: string,
+    cache: Map<string, ResearchMessageBodyRecord[]>,
+  ): ResearchMessageBodyRecord[] {
+    let cached = cache.get(nodeId);
+    if (!cached) {
+      cached = this.store.listResearchMessageBodiesByNode(nodeId);
+      cache.set(nodeId, cached);
+    }
+    return cached;
+  }
+
+  private readParentRoundsFromDirectory(
+    sessionId: string,
+    directory: readonly FrozenParentRoundEntry[],
+    requestedEntries: readonly number[],
+    maxChars: number = MAX_PARENT_ROUND_CHARS,
+  ): ReadParentRoundsResult {
+    if (!this.isSessionActive(sessionId)) {
+      return {
+        text: "当前会话已不可用，请直接基于现有内容作答。",
+        items: [],
+      };
+    }
     if (!directory.length) {
       return {
         text: "当前节点没有可回查的父链原文目录，请直接基于现有内容回答。",
@@ -646,10 +986,12 @@ export class NodeContextChatService {
         truncatedDueToBudget = true;
         break;
       }
+      const entryNode = this.store.getResearchNode(entry.nodeId);
+      if (!entryNode || entryNode.sessionId !== sessionId) continue;
       const nodeMessages = this.store.listResearchMessageBodiesByNode(entry.nodeId);
       const idx = nodeMessages.findIndex((m) => m.id === entry.messageId);
       const assistant = idx >= 0 ? nodeMessages[idx] : undefined;
-      if (!assistant || !assistant.content) continue;
+      if (!assistant || !isEligibleAssistantMessage(assistant)) continue;
       const user = idx > 0
         ? nodeMessages.slice(0, idx).reverse().find((m) => m.role === "user" && !m.termPreviewId)
         : undefined;
@@ -689,19 +1031,18 @@ export class NodeContextChatService {
     return { text, items };
   }
 
-  /**
-   * Read requested document sections for native tool `read_document_sections`.
-   */
-  readDocumentSections(
-    nodeId: string,
+  private readDocumentSectionsFromBinding(
+    sessionId: string,
+    binding: NodePreambleRecord["documentBinding"] | undefined,
     requestedSections: readonly string[],
     maxChars: number = MAX_SECTION_CHARS,
-  ): {
-    text: string;
-    items: Array<{ title: string; sectionTitle: string }>;
-  } {
-    const preamble = this.getNodePreamble(nodeId);
-    const binding = preamble?.documentBinding;
+  ): ReadDocumentSectionsResult {
+    if (!this.isSessionActive(sessionId)) {
+      return {
+        text: "当前会话已不可用，请直接基于现有内容作答。",
+        items: [],
+      };
+    }
     if (!binding) {
       return {
         text: "当前节点未关联导入文档，无其他文档章节可读。",
@@ -709,15 +1050,16 @@ export class NodeContextChatService {
       };
     }
     const snapshot = this.store.getResearchContentSnapshot(binding.contentSnapshotId);
-    if (!snapshot || !snapshot.blocks.length) {
+    if (!snapshot || snapshot.sessionId !== sessionId || !snapshot.blocks.length) {
       return {
         text: "关联文档快照当前不可用，请基于现有片段作答。",
         items: [],
       };
     }
-    const originalSnapshot = binding.originalSnapshotId
+    const rawOriginal = binding.originalSnapshotId
       ? this.store.getResearchContentSnapshot(binding.originalSnapshotId)
       : undefined;
+    const originalSnapshot = rawOriginal && rawOriginal.sessionId === sessionId ? rawOriginal : undefined;
 
     const matched: FrozenDocumentSectionEntry[] = [];
     const seenIdx = new Set<number>();
@@ -759,7 +1101,7 @@ export class NodeContextChatService {
       const sliceBlocks = snapshot.blocks.slice(sec.startBlockIndex, sec.endBlockIndex + 1);
       let sectionText = researchContentText(sliceBlocks);
       if (sectionText.length > remainingChars) {
-        sectionText = `${sectionText.slice(0, remainingChars)}\n…（章节过长已截断）`;
+        sectionText = `${sectionText.slice(0, remainingChars)}${SECTION_TRUNCATION_NOTE}`;
       }
       remainingChars -= sectionText.length;
 
@@ -786,73 +1128,145 @@ export class NodeContextChatService {
     return { text: chunks.join("\n\n---\n\n"), items };
   }
 
-  private collectParentRoundsDirectory(node: ResearchNodeRecord, originMessageId?: string): FrozenParentRoundEntry[] {
-    interface CandidateRound {
-      nodeId: string;
-      messageId: string;
-      title: string;
-      createdAt: string;
-      isOriginRound: boolean;
+  private collectEligibleRoundsInNode(
+    targetNode: ResearchNodeRecord,
+    options: {
+      bodies: readonly ResearchMessageBodyRecord[];
+      maxIndexInclusive: number;
+      originMessageId?: string;
       ancestorDepth: number;
-      orderInNode: number;
-    }
-
-    let anchorCreatedAt: string | undefined;
-    let originMessageIndexOnParent = -1;
-    if (originMessageId && node.parentNodeId) {
-      const parentBodies = this.store.listResearchMessageBodiesByNode(node.parentNodeId);
-      originMessageIndexOnParent = parentBodies.findIndex((m) => m.id === originMessageId);
-      if (originMessageIndexOnParent >= 0) {
-        anchorCreatedAt = parentBodies[originMessageIndexOnParent]!.createdAt;
+    },
+  ): CandidateRound[] {
+    const result: CandidateRound[] = [];
+    const limit = Math.min(options.maxIndexInclusive, options.bodies.length - 1);
+    let pendingUser = "";
+    for (let i = 0; i <= limit; i += 1) {
+      const msg = options.bodies[i]!;
+      if (msg.role === "user") {
+        pendingUser = msg.termPreviewId ? "" : msg.content;
+        continue;
       }
+      if (isEligibleAssistantMessage(msg)) {
+        const isOriginRound = Boolean(options.originMessageId && msg.id === options.originMessageId);
+        result.push({
+          nodeId: targetNode.id,
+          messageId: msg.id,
+          title: conciseRoundTitle(pendingUser, msg.content, targetNode.displayName ?? "来源回答"),
+          createdAt: msg.createdAt,
+          isOriginRound,
+          ancestorDepth: options.ancestorDepth,
+          orderInNode: i,
+          canonicalId: msg.inheritedFrom?.messageId ?? msg.id,
+        });
+      }
+      pendingUser = "";
+    }
+    return result;
+  }
+
+  private candidatesFromFrozenDirectory(
+    entries: readonly FrozenParentRoundEntry[],
+    depth: number,
+    bodiesByNode: Map<string, ResearchMessageBodyRecord[]>,
+  ): CandidateRound[] {
+    return entries.map((item, idx) => {
+      const bodies = this.getCachedNodeBodies(item.nodeId, bodiesByNode);
+      const msg = bodies.find((m) => m.id === item.messageId);
+      return {
+        nodeId: item.nodeId,
+        messageId: item.messageId,
+        title: item.title,
+        createdAt: item.createdAt,
+        isOriginRound: false,
+        ancestorDepth: depth,
+        orderInNode: idx,
+        canonicalId: msg?.inheritedFrom?.messageId ?? item.messageId,
+      };
+    });
+  }
+
+  /**
+   * Collects eligible rounds from `targetNode` up to `anchorMessageId`, plus strictly-upper ancestors
+   * following the deterministic 4-node-kind isolation rules (root/divergent/fork/focus).
+   */
+  private collectNodeAndAncestors(
+    targetNode: ResearchNodeRecord,
+    anchorMessageId: string,
+    visited: Set<string>,
+    depth: number,
+    markOrigin: boolean,
+    bodiesByNode: Map<string, ResearchMessageBodyRecord[]>,
+  ): CandidateRound[] {
+    if (visited.has(targetNode.id)) return [];
+    visited.add(targetNode.id);
+
+    const bodies = this.getCachedNodeBodies(targetNode.id, bodiesByNode);
+    const originIndex = bodies.findIndex((m) => m.id === anchorMessageId);
+    if (originIndex < 0) return [];
+
+    const own = this.collectEligibleRoundsInNode(targetNode, {
+      bodies,
+      maxIndexInclusive: originIndex,
+      originMessageId: markOrigin ? anchorMessageId : undefined,
+      ancestorDepth: depth,
+    });
+
+    const targetKind = resolveResearchNodeKind(targetNode);
+    if (targetKind === "root" || targetKind === "divergent") {
+      return own;
     }
 
-    const candidates: CandidateRound[] = [];
+    const above = this.collectAncestorsAbove(targetNode, visited, depth + 1, bodiesByNode);
+    return [...own, ...above];
+  }
+
+  /**
+   * Collects strictly-upper ancestor rounds above `node` without scanning `node`'s own messages.
+   */
+  private collectAncestorsAbove(
+    node: ResearchNodeRecord,
+    visited: Set<string>,
+    depth: number,
+    bodiesByNode: Map<string, ResearchMessageBodyRecord[]>,
+  ): CandidateRound[] {
+    const nodeKind = resolveResearchNodeKind(node);
+    if (nodeKind === "root" || nodeKind === "divergent") {
+      return [];
+    }
+
+    const frozenPreamble = this.getNodePreamble(node.id);
+    if (frozenPreamble) {
+      return this.candidatesFromFrozenDirectory(frozenPreamble.parentRoundsDirectory ?? [], depth, bodiesByNode);
+    }
+
+    if (nodeKind === "fork") {
+      const sourceNodeId = node.forkOrigin?.sourceNodeId;
+      if (!sourceNodeId || visited.has(sourceNodeId)) return [];
+      const sourceNode = this.store.getResearchNode(sourceNodeId);
+      if (!sourceNode || sourceNode.sessionId !== node.sessionId) return [];
+      visited.add(sourceNode.id);
+      // Never scan mother node's live messages; only fetch strictly-upper ancestors above mother node.
+      return this.collectAncestorsAbove(sourceNode, visited, depth + 1, bodiesByNode);
+    }
+
+    // Unfrozen `focus` node: follow `originSelectionId` deterministically (no cross-layer timestamp cutoff).
+    if (!node.parentNodeId) return [];
+    const selection = node.originSelectionId ? this.store.getResearchSelection(node.originSelectionId) : undefined;
+    if (!selection || selection.anchor.kind !== "message") {
+      return [];
+    }
+    const parentNode = this.store.getResearchNode(node.parentNodeId);
+    if (!parentNode || parentNode.sessionId !== node.sessionId) return [];
+    return this.collectNodeAndAncestors(parentNode, selection.anchor.messageId, visited, depth, false, bodiesByNode);
+  }
+
+  private finalizeParentRoundsCandidates(candidates: readonly CandidateRound[]): FrozenParentRoundEntry[] {
+    const deduped: CandidateRound[] = [];
     const seenCanonicalIds = new Set<string>();
-    const visited = new Set<string>([node.id]);
-    let cursorId: string | undefined = node.parentNodeId;
-    let depth = 0;
-
-    while (cursorId) {
-      if (visited.has(cursorId)) break;
-      visited.add(cursorId);
-      const ancestor = this.store.getResearchNode(cursorId);
-      if (!ancestor || ancestor.sessionId !== node.sessionId) break;
-      const bodies = this.store.listResearchMessageBodiesByNode(ancestor.id);
-      let pendingUser = "";
-      for (let i = 0; i < bodies.length; i += 1) {
-        if (depth === 0 && originMessageIndexOnParent >= 0 && i > originMessageIndexOnParent) {
-          break;
-        }
-        const msg = bodies[i]!;
-        if (msg.role === "user") {
-          pendingUser = msg.termPreviewId ? "" : msg.content;
-          continue;
-        }
-        if (msg.status === "completed" && msg.content && msg.contextEligible !== false) {
-          const isOriginRound = Boolean(originMessageId && msg.id === originMessageId);
-          if (anchorCreatedAt && !isOriginRound && compareTimestamps(msg.createdAt, anchorCreatedAt) > 0) {
-            pendingUser = "";
-            continue;
-          }
-          const canonicalId = msg.inheritedFrom?.messageId ?? msg.id;
-          if (!seenCanonicalIds.has(canonicalId)) {
-            seenCanonicalIds.add(canonicalId);
-            candidates.push({
-              nodeId: ancestor.id,
-              messageId: msg.id,
-              title: conciseRoundTitle(pendingUser, msg.content, ancestor.displayName ?? "来源回答"),
-              createdAt: msg.createdAt,
-              isOriginRound,
-              ancestorDepth: depth,
-              orderInNode: i,
-            });
-          }
-        }
-        pendingUser = "";
-      }
-      cursorId = ancestor.parentNodeId;
-      depth += 1;
+    for (const candidate of candidates) {
+      if (seenCanonicalIds.has(candidate.canonicalId)) continue;
+      seenCanonicalIds.add(candidate.canonicalId);
+      deduped.push(candidate);
     }
 
     const compareChronological = (a: CandidateRound, b: CandidateRound): number =>
@@ -860,12 +1274,12 @@ export class NodeContextChatService {
       || b.ancestorDepth - a.ancestorDepth
       || a.orderInNode - b.orderInNode;
 
-    candidates.sort(compareChronological);
+    deduped.sort(compareChronological);
 
-    let selected = candidates;
-    if (candidates.length > MAX_PARENT_ROUNDS_DIRECTORY) {
-      const originRounds = candidates.filter((c) => c.isOriginRound);
-      const nonOriginRounds = candidates.filter((c) => !c.isOriginRound);
+    let selected = deduped;
+    if (deduped.length > MAX_PARENT_ROUNDS_DIRECTORY) {
+      const originRounds = deduped.filter((c) => c.isOriginRound);
+      const nonOriginRounds = deduped.filter((c) => !c.isOriginRound);
       const recentBudget = Math.max(0, MAX_PARENT_ROUNDS_DIRECTORY - originRounds.length);
       selected = [
         ...originRounds.slice(-MAX_PARENT_ROUNDS_DIRECTORY),
@@ -881,6 +1295,22 @@ export class NodeContextChatService {
       createdAt: item.createdAt,
       ...(item.isOriginRound ? { isOriginRound: true } : {}),
     }));
+  }
+
+  private collectParentRoundsDirectory(node: ResearchNodeRecord, originMessageId?: string): FrozenParentRoundEntry[] {
+    if (!node.parentNodeId || !originMessageId) return [];
+    const parentNode = this.store.getResearchNode(node.parentNodeId);
+    if (!parentNode || parentNode.sessionId !== node.sessionId) return [];
+    const bodiesByNode = new Map<string, ResearchMessageBodyRecord[]>();
+    const candidates = this.collectNodeAndAncestors(
+      parentNode,
+      originMessageId,
+      new Set<string>([node.id]),
+      0,
+      true,
+      bodiesByNode,
+    );
+    return this.finalizeParentRoundsCandidates(candidates);
   }
 
   private firstOwnUserSnippet(nodeId: string): string | undefined {

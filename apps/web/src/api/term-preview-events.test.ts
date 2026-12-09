@@ -7,6 +7,7 @@ import {
   applyTermPreviewEvent,
   connectDocumentExplanationEvents,
   connectTermPreviewEvents,
+  preserveActiveToolLabelOnHydration,
 } from "./term-preview-events";
 
 const preview: ResearchTermPreviewRecord = {
@@ -296,6 +297,107 @@ describe("shared term task event stream", () => {
     expect(stream.mode).toBe("streaming");
     expect(onConnected).toHaveBeenCalledTimes(4);
     stream.close();
+  });
+
+  it("解析并归约 primary 与 expanding 的瞬态 activity 事件，收到正文 delta、reset_body 或终态时清除 activeToolLabel", async () => {
+    vi.useFakeTimers();
+    FakeEventSource.reset();
+    let currentPreview: ResearchTermPreviewRecord | undefined = {
+      ...preview,
+      status: "running",
+      content: "",
+    };
+    const stream = connectTermPreviewEvents({
+      taskId: preview.id,
+      createEventSource: (url) => new FakeEventSource(url),
+      getTask: vi.fn().mockResolvedValue(preview),
+      onEvent: (event) => {
+        currentPreview = applyTermPreviewEvent(currentPreview, event).record;
+      },
+      onTask: vi.fn(),
+    });
+    const es = FakeEventSource.instances[0]!;
+    es.emit("activity", {
+      id: 1,
+      type: "activity",
+      previewId: preview.id,
+      target: "primary",
+      activeToolLabel: "回查父链",
+      updatedAt: "2026-11-04T00:00:02Z",
+      createdAt: "2026-11-04T00:00:02Z",
+    });
+    expect(currentPreview?.activeToolLabel).toBe("回查父链");
+
+    // HTTP hydration with server snapshot lacking activeToolLabel preserves transient label while body is empty
+    const hydrated = preserveActiveToolLabelOnHydration(currentPreview, {
+      ...preview,
+      status: "running",
+      content: "",
+      updatedAt: "2026-11-04T00:00:03Z",
+    });
+    expect(hydrated.activeToolLabel).toBe("回查父链");
+
+    // First body delta clears activeToolLabel automatically
+    es.emit("delta", {
+      id: 2,
+      type: "delta",
+      previewId: preview.id,
+      target: "primary",
+      delta: "第一段正文",
+      offset: 0,
+      updatedAt: "2026-11-04T00:00:04Z",
+      createdAt: "2026-11-04T00:00:04Z",
+    });
+    expect(currentPreview?.content).toBe("第一段正文");
+    expect(currentPreview?.activeToolLabel).toBeUndefined();
+    stream.close();
+
+    // Document explanation expanding activity + explicit clear + completed clear
+    let currentDoc: ResearchDocumentExplanationRecord | undefined = {
+      ...docExplanation,
+      status: "completed",
+      content: "原紧凑版",
+      expanding: { status: "running", content: "", updatedAt: "2026-11-04T00:00:05Z" },
+    };
+    const docStream = connectDocumentExplanationEvents({
+      taskId: docExplanation.id,
+      createEventSource: (url) => new FakeEventSource(url),
+      getTask: vi.fn().mockResolvedValue({ ...docExplanation, status: "completed", content: "详讲版" }),
+      onEvent: (event) => {
+        currentDoc = applyDocumentExplanationEvent(currentDoc, event).record;
+      },
+      onTask: vi.fn(),
+    });
+    const docEs = FakeEventSource.instances[1]!;
+    docEs.emit("activity", {
+      id: 1,
+      type: "activity",
+      explanationId: docExplanation.id,
+      target: "expanding",
+      activeToolLabel: "查阅文档",
+      updatedAt: "2026-11-04T00:00:06Z",
+      createdAt: "2026-11-04T00:00:06Z",
+    });
+    expect(currentDoc?.expanding?.activeToolLabel).toBe("查阅文档");
+    const docHydrated = preserveActiveToolLabelOnHydration(currentDoc, {
+      ...docExplanation,
+      status: "completed",
+      content: "原紧凑版",
+      expanding: { status: "running", content: "", updatedAt: "2026-11-04T00:00:07Z" },
+      updatedAt: "2026-11-04T00:00:07Z",
+    });
+    expect(docHydrated.expanding?.activeToolLabel).toBe("查阅文档");
+
+    docEs.emit("activity", {
+      id: 2,
+      type: "activity",
+      explanationId: docExplanation.id,
+      target: "expanding",
+      updatedAt: "2026-11-04T00:00:08Z",
+      createdAt: "2026-11-04T00:00:08Z",
+    });
+    expect(currentDoc?.expanding?.activeToolLabel).toBeUndefined();
+    docStream.close();
   });
 
   it("404 时通知 onError 并干净关闭连接", async () => {

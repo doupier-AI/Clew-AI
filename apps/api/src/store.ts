@@ -43,6 +43,30 @@ import { assertGenerationAttempt, ResearchConflictError, ResearchNotFoundError, 
 import type { ResearchNodeDeletionPreview } from "@clew/capture-contracts";
 import type { ExplicitResearchChildAccepted } from "@clew/capture-contracts";
 
+/**
+ * 预览任务在失败、停止或异常中断时，将内存中尚未结束的 running 步骤按 kind 窄化收口为终态，
+ * 避免落盘悬挂 running 状态或向 reasoning 写入非法 "failed" 状态。
+ */
+export function finalizePreviewProcessSteps(
+  steps: readonly MessageProcessStep[] | undefined,
+  terminalStatus: "failed" | "stopped",
+  now: string,
+): MessageProcessStep[] | undefined {
+  if (!steps?.length) return undefined;
+  return steps.map((step): MessageProcessStep => {
+    if (step.kind === "tool_call" && step.status === "running") {
+      return { ...step, status: terminalStatus, completedAt: step.completedAt ?? now };
+    }
+    if (step.kind === "stage" && step.status === "running") {
+      return { ...step, status: terminalStatus, completedAt: step.completedAt ?? now };
+    }
+    if (step.kind === "reasoning" && step.status === "running") {
+      return { ...step, status: "stopped", completedAt: step.completedAt ?? now };
+    }
+    return step;
+  });
+}
+
 export interface ExplicitChildSubmission {
   request: string;
   firstTurn?: Pick<ResearchTurnAccepted, "inputMessage" | "outputMessage" | "task">;
@@ -499,7 +523,7 @@ export interface DeepResearchStore extends ResearchTermEntityStore {
   findResearchTermPreview(nodeId: string, markerKey: string): ResearchTermPreviewRecord | undefined;
   listResearchTermPreviewsByNode(nodeId: string): ResearchTermPreviewRecord[];
   createResearchTermPreview(preview: ResearchTermPreviewRecord, selection: ResearchSelectionRecord): Promise<ResearchTermPreviewAccepted>;
-  stopResearchTermPreview(id: string): Promise<void>;
+  stopResearchTermPreview(id: string, processSteps?: MessageProcessStep[]): Promise<void>;
   bindResearchTermPreviewConcept(previewId: string, conceptNodeId: string, selection?: ResearchSelectionRecord): Promise<ResearchTermPreviewRecord>;
   /** 原子领取本处解释任务并登记执行所有权。 */
   claimResearchTermPreview(id: string, provider?: string, model?: string, promptVersion?: string): ResearchTermPreviewRecord | undefined;
@@ -513,9 +537,9 @@ export interface DeepResearchStore extends ResearchTermEntityStore {
   appendResearchTermPreviewThinkingDelta(id: string, delta: string, executionId: string | undefined): Promise<boolean>;
   appendResearchTermPreviewDelta(id: string, delta: string, executionId: string | undefined): Promise<boolean>;
   resetResearchTermPreviewContent(id: string, executionId: string | undefined): Promise<boolean>;
-  updateTermPreviewSearchStatus(id: string, executionId: string | undefined, status: NonNullable<ResearchTermPreviewRecord["searchStatus"]>): Promise<boolean>;
-  completeResearchTermPreview(id: string, executionId: string | undefined, evidence?: Pick<ResearchTermPreviewRecord, "webSearch" | "completionMetadata" | "searchStatus">): Promise<boolean>;
-  failResearchTermPreview(preview: ResearchTermPreviewRecord, error: ResearchTermPreviewError, executionId?: string): Promise<void>;
+  appendResearchTermPreviewActivity(id: string, executionId: string | undefined, activeToolLabel: string | undefined): Promise<boolean>;
+  completeResearchTermPreview(id: string, executionId: string | undefined, evidence?: Pick<ResearchTermPreviewRecord, "webSearch" | "completionMetadata" | "searchStatus" | "processSteps">): Promise<boolean>;
+  failResearchTermPreview(preview: ResearchTermPreviewRecord, error: ResearchTermPreviewError, executionId?: string, processSteps?: MessageProcessStep[]): Promise<void>;
   releaseResearchTermPreviewExecution(executionId: string): void;
   resetResearchTermPreview(preview: ResearchTermPreviewRecord, provider?: string, model?: string, promptVersion?: string, executionIntent?: ResearchExecutionIntent): Promise<ResearchTermPreviewRecord>;
   getResearchTermPreviewSnapshot(id: string): Extract<ResearchTermPreviewEvent, { type: "snapshot" }>;
@@ -3679,46 +3703,56 @@ export class SqliteStore implements ClewStore {
     return reset;
   }
 
-  async updateTermPreviewSearchStatus(id: string, executionId: string | undefined, searchStatus: NonNullable<ResearchTermPreviewRecord["searchStatus"]>): Promise<boolean> {
+  async appendResearchTermPreviewActivity(
+    id: string,
+    executionId: string | undefined,
+    activeToolLabel: string | undefined,
+  ): Promise<boolean> {
     if (!this.ownsTermPreviewExecution(executionId)) return false;
     let accepted = false;
     this.transaction(() => {
       const preview = this.getResearchTermPreview(id);
       if (!preview) return;
+      const now = new Date().toISOString();
       if (preview.expanding?.status === "running" && preview.expanding.executionId === executionId && !preview.conceptNodeId) {
-        accepted = true;
-        if (preview.expanding.searchStatus === searchStatus) return;
-        const now = new Date().toISOString();
-        const updated: ResearchTermPreviewRecord = {
-          ...preview,
-          expanding: { ...preview.expanding, searchStatus, updatedAt: now },
+        this.insertResearchTermPreviewEvent(id, "activity", now, {
+          previewId: id,
+          target: "expanding",
+          ...(activeToolLabel ? { activeToolLabel } : {}),
           updatedAt: now,
-        };
-        this.updateResearchTermPreviewRecordOnly(updated);
-        this.insertResearchTermPreviewEvent(id, "snapshot", now, { preview: updated });
+        });
+        accepted = true;
         return;
       }
       if (preview.status !== "running" || preview.executionId !== executionId) return;
+      this.insertResearchTermPreviewEvent(id, "activity", now, {
+        previewId: id,
+        target: "primary",
+        ...(activeToolLabel ? { activeToolLabel } : {}),
+        updatedAt: now,
+      });
       accepted = true;
-      if (preview.searchStatus === searchStatus) return;
-      const updated = { ...preview, searchStatus, updatedAt: new Date().toISOString() };
-      this.updateResearchTermPreview(updated);
-      this.insertResearchTermPreviewEvent(id, "snapshot", updated.updatedAt, { preview: updated });
     });
     return accepted;
   }
 
-  async completeResearchTermPreview(id: string, executionId: string | undefined, evidence?: Pick<ResearchTermPreviewRecord, "webSearch" | "completionMetadata" | "searchStatus">): Promise<boolean> {
+  async completeResearchTermPreview(
+    id: string,
+    executionId: string | undefined,
+    evidence?: Pick<ResearchTermPreviewRecord, "webSearch" | "completionMetadata" | "searchStatus" | "processSteps">,
+  ): Promise<boolean> {
     if (!this.ownsTermPreviewExecution(executionId)) return false;
     let completed = false;
     this.transaction(() => {
       const preview = this.getResearchTermPreview(id);
       if (!preview) return;
       const now = new Date().toISOString();
+      const nextProcessSteps = evidence?.processSteps?.length ? [...evidence.processSteps] : undefined;
       if (preview.expanding?.status === "running" && preview.expanding.executionId === executionId && !preview.conceptNodeId) {
         const next: ResearchTermPreviewRecord = {
           ...preview,
           ...evidence,
+          processSteps: nextProcessSteps,
           mode: "detailed",
           content: preview.expanding.content,
           reasoning: preview.expanding.reasoning || undefined,
@@ -3739,7 +3773,15 @@ export class SqliteStore implements ClewStore {
         return;
       }
       if (preview.status !== "running" || preview.executionId !== executionId) return;
-      const next: ResearchTermPreviewRecord = { ...preview, ...evidence, status: "completed", retryable: false, updatedAt: now, completedAt: now };
+      const next: ResearchTermPreviewRecord = {
+        ...preview,
+        ...evidence,
+        processSteps: nextProcessSteps,
+        status: "completed",
+        retryable: false,
+        updatedAt: now,
+        completedAt: now,
+      };
       this.updateResearchTermPreview(next);
       this.insertResearchTermPreviewEvent(id, "completed", now, { preview: next });
       this.pruneTerminalTermPreviewEvents(id);
@@ -3749,7 +3791,12 @@ export class SqliteStore implements ClewStore {
     return completed;
   }
 
-  async failResearchTermPreview(preview: ResearchTermPreviewRecord, error: ResearchTermPreviewError, executionId?: string): Promise<void> {
+  async failResearchTermPreview(
+    preview: ResearchTermPreviewRecord,
+    error: ResearchTermPreviewError,
+    executionId?: string,
+    processSteps?: MessageProcessStep[],
+  ): Promise<void> {
     const targetExecutionId = executionId ?? preview.expanding?.executionId ?? preview.executionId;
     if (!this.ownsTermPreviewExecution(targetExecutionId)) return;
     let failed = false;
@@ -3771,7 +3818,16 @@ export class SqliteStore implements ClewStore {
         return;
       }
       if (current.status !== "running" || current.executionId !== targetExecutionId) return;
-      const next: ResearchTermPreviewRecord = { ...current, status: "failed", searchStatus: current.searchStatus === "searching" ? "unverified" : current.searchStatus, retryable: true, error, updatedAt: now, completedAt: now };
+      const next: ResearchTermPreviewRecord = {
+        ...current,
+        status: "failed",
+        searchStatus: current.searchStatus === "searching" ? "unverified" : current.searchStatus,
+        ...(processSteps?.length ? { processSteps: [...processSteps] } : {}),
+        retryable: true,
+        error,
+        updatedAt: now,
+        completedAt: now,
+      };
       this.updateResearchTermPreview(next);
       this.insertResearchTermPreviewEvent(preview.id, "failed", now, { preview: next });
       this.pruneTerminalTermPreviewEvents(preview.id);
@@ -3780,7 +3836,7 @@ export class SqliteStore implements ClewStore {
     if (failed) this.releaseResearchTermPreviewExecution(targetExecutionId!);
   }
 
-  async stopResearchTermPreview(id: string): Promise<void> {
+  async stopResearchTermPreview(id: string, processSteps?: MessageProcessStep[]): Promise<void> {
     this.transaction(() => {
       const current = this.getResearchTermPreview(id);
       if (!current) return;
@@ -3799,8 +3855,15 @@ export class SqliteStore implements ClewStore {
         return;
       }
       if (current.status !== "queued" && current.status !== "running") return;
-      const stopped: ResearchTermPreviewRecord = { ...current, status: "failed", retryable: true,
-        error: { code: "cancelled", message: "解释已停止，已保留收到的内容。" }, updatedAt: now, completedAt: now };
+      const stopped: ResearchTermPreviewRecord = {
+        ...current,
+        status: "failed",
+        ...(processSteps?.length ? { processSteps: [...processSteps] } : {}),
+        retryable: true,
+        error: { code: "cancelled", message: "解释已停止，已保留收到的内容。" },
+        updatedAt: now,
+        completedAt: now,
+      };
       this.updateResearchTermPreview(stopped);
       this.insertResearchTermPreviewEvent(id, "failed", now, { preview: stopped });
       this.pruneTerminalTermPreviewEvents(id);
@@ -3821,7 +3884,7 @@ export class SqliteStore implements ClewStore {
       reset = {
         ...current,
         ...(executionIntent ? { executionIntent: structuredClone(executionIntent) } : {}),
-        status: "queued", content: "", reasoning: undefined, expanding: undefined, expansionError: undefined, retryable: false, provider, model, promptVersion, webSearch: undefined, searchStatus: undefined, completionMetadata: undefined,
+        status: "queued", content: "", reasoning: undefined, expanding: undefined, expansionError: undefined, retryable: false, provider, model, promptVersion, webSearch: undefined, searchStatus: undefined, processSteps: undefined, completionMetadata: undefined,
         generationAttempt: (current.generationAttempt ?? 1) + 1,
         executionId: undefined,
         error: undefined, updatedAt: now, startedAt: undefined, completedAt: undefined,
@@ -3846,7 +3909,7 @@ export class SqliteStore implements ClewStore {
 
   listResearchTermPreviewEvents(id: string, afterId = 0): ResearchTermPreviewEvent[] {
     const rows = this.db().prepare("SELECT sequence, event_type, created_at, data_json FROM research_term_preview_events WHERE preview_id = ? AND sequence > ? ORDER BY sequence")
-      .all(id, afterId) as Array<{ sequence: number; event_type: "snapshot" | "delta" | "thinking_delta" | "reset_body" | "completed" | "failed"; created_at: string; data_json: string }>;
+      .all(id, afterId) as Array<{ sequence: number; event_type: "snapshot" | "delta" | "thinking_delta" | "activity" | "reset_body" | "completed" | "failed"; created_at: string; data_json: string }>;
     return rows.map((row) => {
       const event = { id: row.sequence, type: row.event_type, createdAt: row.created_at, ...JSON.parse(row.data_json) } as ResearchTermPreviewEvent;
       return event.type === "snapshot"
@@ -5826,7 +5889,7 @@ export class SqliteStore implements ClewStore {
   }
 
   private pruneTerminalTermPreviewEvents(previewId: string): void {
-    this.db().prepare("DELETE FROM research_term_preview_events WHERE preview_id = ? AND event_type IN ('delta', 'thinking_delta')").run(previewId);
+    this.db().prepare("DELETE FROM research_term_preview_events WHERE preview_id = ? AND event_type IN ('delta', 'thinking_delta', 'activity')").run(previewId);
   }
 
   private updateResearchTermPreviewRecordOnly(preview: ResearchTermPreviewRecord): void {
@@ -5882,7 +5945,7 @@ export class SqliteStore implements ClewStore {
     }
   }
 
-  private insertResearchTermPreviewEvent(previewId: string, type: "snapshot" | "delta" | "thinking_delta" | "reset_body" | "completed" | "failed", createdAt: string, data: unknown): void {
+  private insertResearchTermPreviewEvent(previewId: string, type: "snapshot" | "delta" | "thinking_delta" | "activity" | "reset_body" | "completed" | "failed", createdAt: string, data: unknown): void {
     this.db().prepare("INSERT INTO research_term_preview_events (preview_id, event_type, created_at, data_json) VALUES (?, ?, ?, ?)")
       .run(previewId, type, createdAt, JSON.stringify(data));
   }

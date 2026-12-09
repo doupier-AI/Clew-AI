@@ -49,6 +49,73 @@ function safeJsonParse(raw: string | null | undefined): Record<string, any> | nu
   }
 }
 
+function resolveAuditThinkingValue(
+  execIntent: Record<string, any> | undefined,
+  fallbackTaskJson?: Record<string, any>,
+): string | null {
+  const controlValue = execIntent?.thinking?.control?.value;
+  if (typeof controlValue === "string" && controlValue.trim()) {
+    return sanitizeAuditText(controlValue, 40);
+  }
+  if (fallbackTaskJson) {
+    if (typeof fallbackTaskJson.thinking === "string" && fallbackTaskJson.thinking.trim()) {
+      return sanitizeAuditText(fallbackTaskJson.thinking, 40);
+    }
+    if (fallbackTaskJson.thinkingEnabled !== undefined) {
+      return sanitizeAuditText(String(Boolean(fallbackTaskJson.thinkingEnabled)), 40);
+    }
+  }
+  if (typeof execIntent?.thinking?.applied === "boolean") {
+    return sanitizeAuditText(String(execIntent.thinking.applied), 40);
+  }
+  return null;
+}
+
+function projectAuditProcessSteps(
+  rawSteps: unknown,
+): NonNullable<AdminDiagnosticBundle["executionSnapshot"]>["processSteps"] {
+  if (!Array.isArray(rawSteps) || !rawSteps.length) return [];
+  const result: NonNullable<AdminDiagnosticBundle["executionSnapshot"]>["processSteps"] = [];
+  for (let idx = 0; idx < rawSteps.length && result.length < MAX_PROCESS_STEPS; idx += 1) {
+    const raw = rawSteps[idx];
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as Record<string, any>;
+    const sj = typeof row.record_json === "string" ? (safeJsonParse(row.record_json) ?? {}) : row;
+    const rawKind = typeof row.kind === "string" ? row.kind : typeof sj.kind === "string" ? sj.kind : "";
+    const rawStatus = typeof row.status === "string" ? row.status : typeof sj.status === "string" ? sj.status : "";
+    if (!rawKind || !rawStatus) continue;
+    const seq = typeof row.seq === "number" && Number.isFinite(row.seq)
+      ? Math.trunc(row.seq)
+      : typeof sj.seq === "number" && Number.isFinite(sj.seq)
+        ? Math.trunc(sj.seq)
+        : idx;
+    const toolName = typeof sj.toolName === "string" ? sanitizeAuditText(sj.toolName, 80, { maskEmails: true }) : undefined;
+    const label = typeof sj.label === "string"
+      ? sanitizeAuditText(sj.label, 160, { maskEmails: true })
+      : typeof sj.title === "string"
+        ? sanitizeAuditText(sj.title, 160, { maskEmails: true })
+        : undefined;
+    const summary = typeof sj.summary === "string"
+      ? sanitizeAuditText(sj.summary, 320, { maskEmails: true })
+      : typeof sj.display?.detail === "string"
+        ? sanitizeAuditText(sj.display.detail, 320, { maskEmails: true })
+        : rawKind === "commentary" && typeof sj.text === "string" && sj.text.trim()
+          ? sanitizeAuditText(sj.text, 320, { maskEmails: true })
+          : undefined;
+    result.push({
+      seq,
+      kind: sanitizeAuditText(rawKind, 40),
+      status: sanitizeAuditText(rawStatus, 32),
+      ...(toolName ? { toolName } : {}),
+      ...(label ? { label } : {}),
+      ...(summary ? { summary } : {}),
+      ...(typeof sj.startedAt === "string" ? { startedAt: sj.startedAt } : {}),
+      ...(typeof sj.completedAt === "string" ? { completedAt: sj.completedAt } : {}),
+    });
+  }
+  return result;
+}
+
 function readShortLivedUserExecutionSnapshot(
   dbPath: string,
   taskId: string,
@@ -126,7 +193,7 @@ function readShortLivedUserExecutionSnapshot(
           }
         }
 
-        const processSteps: NonNullable<AdminDiagnosticBundle["executionSnapshot"]>["processSteps"] = [];
+        let processSteps: NonNullable<AdminDiagnosticBundle["executionSnapshot"]>["processSteps"] = [];
         if (tables.has("research_message_process_steps") && taskRow.output_message_id) {
           const stepRows = userDb.prepare(`
             SELECT seq, kind, status, created_at, updated_at, record_json
@@ -142,30 +209,7 @@ function readShortLivedUserExecutionSnapshot(
             updated_at?: string;
             record_json: string;
           }>;
-          for (const step of stepRows) {
-            const sj = safeJsonParse(step.record_json) ?? {};
-            const toolName = typeof sj.toolName === "string" ? sanitizeAuditText(sj.toolName, 80, { maskEmails: true }) : undefined;
-            const label = typeof sj.label === "string"
-              ? sanitizeAuditText(sj.label, 160, { maskEmails: true })
-              : typeof sj.title === "string"
-                ? sanitizeAuditText(sj.title, 160, { maskEmails: true })
-                : undefined;
-            const summary = typeof sj.summary === "string"
-              ? sanitizeAuditText(sj.summary, 320, { maskEmails: true })
-              : typeof sj.display?.detail === "string"
-                ? sanitizeAuditText(sj.display.detail, 320, { maskEmails: true })
-                : undefined;
-            processSteps.push({
-              seq: step.seq,
-              kind: sanitizeAuditText(step.kind, 40),
-              status: sanitizeAuditText(step.status, 32),
-              ...(toolName ? { toolName } : {}),
-              ...(label ? { label } : {}),
-              ...(summary ? { summary } : {}),
-              ...(typeof sj.startedAt === "string" ? { startedAt: sj.startedAt } : {}),
-              ...(typeof sj.completedAt === "string" ? { completedAt: sj.completedAt } : {}),
-            });
-          }
+          processSteps = projectAuditProcessSteps(stepRows);
         }
 
         const lifecycleEvents: NonNullable<AdminDiagnosticBundle["executionSnapshot"]>["lifecycleEvents"] = [];
@@ -214,13 +258,7 @@ function readShortLivedUserExecutionSnapshot(
           : typeof taskJson.model === "string"
             ? taskJson.model
             : null;
-        const thinking = typeof execIntent?.thinking?.value === "string"
-          ? execIntent.thinking.value
-          : typeof taskJson.thinking === "string"
-            ? taskJson.thinking
-            : taskJson.thinkingEnabled !== undefined
-              ? String(Boolean(taskJson.thinkingEnabled))
-              : null;
+        const thinking = resolveAuditThinkingValue(execIntent, taskJson);
         const webSearchMode = typeof execIntent?.webSearch?.mode === "string"
           ? execIntent.webSearch.mode
           : typeof taskJson.webSearchMode === "string"
@@ -303,7 +341,7 @@ function readShortLivedUserExecutionSnapshot(
           generationAttempt: previewAttempt,
           provider: previewProvider ? sanitizeAuditText(previewProvider, 80) : null,
           model: previewModel ? sanitizeAuditText(previewModel, 120) : null,
-          thinking: typeof pj.executionIntent?.thinking?.value === "string" ? sanitizeAuditText(pj.executionIntent.thinking.value, 40) : null,
+          thinking: resolveAuditThinkingValue(pj.executionIntent),
           webSearchMode: typeof pj.executionIntent?.webSearch?.mode === "string" ? sanitizeAuditText(pj.executionIntent.webSearch.mode, 40) : null,
           webSearchRoute: typeof pj.executionIntent?.webSearch?.route === "string" ? sanitizeAuditText(pj.executionIntent.webSearch.route, 40) : null,
           quotaStopped: pj.completionMetadata?.quotaStopped === true,
@@ -318,7 +356,7 @@ function readShortLivedUserExecutionSnapshot(
           promptTruncated: p ? p.truncated : false,
           responsePreview: r.text,
           responseTruncated: r.truncated,
-          processSteps: [],
+          processSteps: projectAuditProcessSteps(pj.processSteps),
           lifecycleEvents: [],
         };
       }
@@ -366,7 +404,7 @@ function readShortLivedUserExecutionSnapshot(
           generationAttempt: 1,
           provider: expProvider ? sanitizeAuditText(expProvider, 80) : null,
           model: expModel ? sanitizeAuditText(expModel, 120) : null,
-          thinking: typeof ej.executionIntent?.thinking?.value === "string" ? sanitizeAuditText(ej.executionIntent.thinking.value, 40) : null,
+          thinking: resolveAuditThinkingValue(ej.executionIntent),
           webSearchMode: typeof ej.executionIntent?.webSearch?.mode === "string" ? sanitizeAuditText(ej.executionIntent.webSearch.mode, 40) : null,
           webSearchRoute: typeof ej.executionIntent?.webSearch?.route === "string" ? sanitizeAuditText(ej.executionIntent.webSearch.route, 40) : null,
           quotaStopped: ej.completionMetadata?.quotaStopped === true,
@@ -381,7 +419,7 @@ function readShortLivedUserExecutionSnapshot(
           promptTruncated: p ? p.truncated : false,
           responsePreview: r ? r.text : null,
           responseTruncated: r ? r.truncated : false,
-          processSteps: [],
+          processSteps: projectAuditProcessSteps(ej.processSteps),
           lifecycleEvents: [],
         };
       }

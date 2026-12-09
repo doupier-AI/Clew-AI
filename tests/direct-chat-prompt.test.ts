@@ -19,9 +19,11 @@ import {
   FIXED_DIRECT_CHAT_TOOLS,
   directChatSystemPrompt,
   formatDirectChatUserMessage,
+  renderSelectionPersonalizationPreamble,
   resolveDirectChatTimeContext,
   resolveSelectionExplanationGuidance,
 } from "@clew/api";
+import { DEFAULT_PERSONALIZATION, type PersonalizationPreferences } from "@clew/capture-contracts";
 import { PERSONALIZATION_DETAIL_RULES } from "../apps/api/dist/direct-chat-prompt.js";
 import { LEARNING_MAIN_PROMPT, ModelGateway, type ModelProviderRequest, type ModelCallEvent } from "@clew/model-gateway";
 
@@ -121,13 +123,25 @@ test("static core prompt splits shared KV-cache prefix with two-state visualizat
 
   assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /紧凑精讲/);
   assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /不画大型结构图/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /严格忠于所给局部原文/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /运用可靠通用知识/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /priorMentions/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /read_parent_rounds/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /read_document_sections/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /web_search/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /严禁凭拼写推断词源/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /冗余元话语/);
   assert.doesNotMatch(SELECTION_EXPLANATION_COMPACT_GUIDANCE, /mermaid|viz/i);
   assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE_WITH_VISUALIZATION, /不画 Mermaid、viz 或大型结构图/);
+  assert.match(SELECTION_EXPLANATION_COMPACT_GUIDANCE_WITH_VISUALIZATION, /严禁凭拼写推断词源/);
 
   assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE, /完整详讲/);
+  assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE, /priorMentions/);
+  assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE, /严禁凭拼写推断词源/);
   assert.doesNotMatch(SELECTION_EXPLANATION_DETAILED_GUIDANCE, /mermaid|viz/i);
   assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE_WITH_VISUALIZATION, /```mermaid/);
   assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE_WITH_VISUALIZATION, /```viz/);
+  assert.match(SELECTION_EXPLANATION_DETAILED_GUIDANCE_WITH_VISUALIZATION, /严禁凭拼写推断词源/);
 
   const compactOffMsgs = buildDirectChatMessages({
     messages: [{ role: "user", content: "解释卷积" }],
@@ -152,6 +166,50 @@ test("static core prompt splits shared KV-cache prefix with two-state visualizat
   assert.ok(detailedOffMsgs[1]!.content.includes(SELECTION_EXPLANATION_DETAILED_GUIDANCE));
   assert.ok(detailedOnMsgs[1]!.content.includes(SELECTION_EXPLANATION_DETAILED_GUIDANCE_WITH_VISUALIZATION));
   assert.equal(detailedOnMsgs.filter((m) => m.cacheControl === "ephemeral").length, 2);
+
+  // Preview System 2 composes ONE <clew_node_context> after guidance in increasing-volatility order without leaking detail.
+  const prefs: PersonalizationPreferences = {
+    ...DEFAULT_PERSONALIZATION,
+    educationLevel: "硕士",
+    domains: ["软件开发"],
+    style: "professional",
+    detail: "detailed",
+  };
+  const standalonePersonalization = renderSelectionPersonalizationPreamble(prefs);
+  assert.ok(standalonePersonalization?.startsWith("<clew_node_context>\n【用户个人背景与回答偏好】"));
+  assert.ok(standalonePersonalization?.endsWith("\n</clew_node_context>"));
+  assert.doesNotMatch(standalonePersonalization ?? "", /详略偏好/);
+
+  const previewWithDirs = buildDirectChatMessages({
+    messages: [{ role: "user", content: "解释「poteto」" }],
+    isSelectionPreview: true,
+    selectionExplanationMode: "compact",
+    selectionPersonalization: prefs,
+    previewDirectories: {
+      documentDirectoryText: "【当前关联文档章节目录：Spec.md（需要查阅其他章节时调用 read_document_sections）】\n- [1] 第一章",
+      parentRoundsDirectoryText: "【可按需回查的同节点前序与祖先轮次目录（调用 read_parent_rounds 时传入序号）】\n- [1] 介绍 poteto",
+    },
+  });
+  assert.equal(previewWithDirs[0]!.content, DIRECT_CHAT_CORE_PROMPT, "System 1 remains byte-identical");
+  const sys2 = previewWithDirs[1]!.content;
+  assert.equal(sys2.match(/<clew_node_context>/g)?.length, 1, "must wrap in a single <clew_node_context>");
+  assert.equal(sys2.match(/<\/clew_node_context>/g)?.length, 1);
+  assert.doesNotMatch(sys2, /详略偏好/, "selection preview must not leak main-chat detail preference");
+  const idxGuidance = sys2.indexOf("紧凑精讲");
+  const idxPers = sys2.indexOf("【用户个人背景与回答偏好】");
+  const idxDoc = sys2.indexOf("【当前关联文档章节目录");
+  const idxRounds = sys2.indexOf("【可按需回查的同节点前序与祖先轮次目录");
+  assert.ok(idxGuidance >= 0 && idxGuidance < idxPers && idxPers < idxDoc && idxDoc < idxRounds);
+  const assembled = assembleDirectChatPrompt({
+    messages: [{ role: "user", content: "解释「poteto」" }],
+    isSelectionPreview: true,
+    selectionExplanationMode: "compact",
+    selectionPersonalization: prefs,
+    previewDirectories: {
+      parentRoundsDirectoryText: "【可按需回查的同节点前序与祖先轮次目录（调用 read_parent_rounds 时传入序号）】\n- [1] 介绍 poteto",
+    },
+  });
+  assert.ok(assembled.system.includes("【可按需回查的同节点前序与祖先轮次目录"));
 
   // Conditional brain cloud directory wording (no contradiction when brain cloud is empty) and broadened web_search.
   assert.match(DIRECT_CHAT_CORE_BASE, /若节点起点背景中列有用户脑云的知识主题目录/);

@@ -9,8 +9,8 @@ import {
   researchTermPreviewMarkerKey,
   resolveExplanationMode,
   validateResearchTermPreviewInput,
-  type ComposerPreferences,
   type ExplanationMode,
+  type MessageProcessStep,
   type PersonalizationPreferences,
   type ResearchExecutionIntent,
   type ResearchMessageBodyRecord,
@@ -28,24 +28,14 @@ import { referenceReadingContext } from "./node-context-reference.js";
 import { canSearchAnswerText, selectionExplanationQuestion, StreamingWriteCoalescer } from "./direct-chat.js";
 import { AnswerExecutionError, subscriptionAnswerFailure } from "./answer-errors.js";
 import type { DirectChatInputMessage } from "./direct-chat-prompt.js";
-import type { DeepResearchStore } from "./store.js";
+import { finalizePreviewProcessSteps, type DeepResearchStore } from "./store.js";
 import { ParentChainContextService } from "./parent-chain-context.js";
-import { ResearchConflictError, ResearchSessionService, ResearchValidationError, isTrashed } from "./research.js";
+import { ResearchConflictError, ResearchSessionService, isTrashed } from "./research.js";
 import { validateTermMarkers } from "./term-detection.js";
-import { resolveTermPreviewSource, resolveExplanationSelectionSource, sameExplanationPosition } from "./term-preview-source.js";
+import { resolveTermPreviewSource, resolveExplanationSelectionSource, resolveSelectionTermMarker, sameExplanationPosition } from "./term-preview-source.js";
 import { projectMarkdownDocument, projectMarkdownSourceRange } from "@clew/markdown-projection";
 
-export const TERM_PREVIEW_PROMPT_VERSION = "term-preview-v18-optional-viz";
-const RECOVERABLE_PROMPT_VERSIONS = [
-  "term-preview-v4",
-  "term-preview-v5",
-  "term-preview-v6",
-  "term-preview-v14-concepts-and-insights",
-  "term-preview-v15-position",
-  "term-preview-v16-shared-answer",
-  "term-preview-v17-dual-mode-stream",
-  TERM_PREVIEW_PROMPT_VERSION,
-];
+export const TERM_PREVIEW_PROMPT_VERSION = "term-preview-v19-anchor-tools";
 const MAX_CONTEXT_EXCERPT_CHARACTERS = 120;
 
 export class ResearchTermPreviewNotFoundError extends Error {}
@@ -153,7 +143,11 @@ export class ResearchTermPreviewService {
     }
     const source = resolveExplanationSelectionSource(this.store, selection);
     if (!source) throw new ResearchTermPreviewValidationError("Selection source is no longer available");
-    return this.startAt(node, source.message, source.marker, selection, idempotencyKey, "selection");
+    const extracted = resolveSelectionTermMarker(this.store, selection);
+    const mergedMarker: TermMarker = extracted
+      ? { ...extracted, ...source.marker, category: extracted.category }
+      : source.marker;
+    return this.startAt(node, source.message, mergedMarker, selection, idempotencyKey, "selection");
   }
 
   private async startAt(node: ResearchNodeRecord, sourceMessage: ResearchMessageBodyRecord, marker: TermMarker,
@@ -179,7 +173,7 @@ export class ResearchTermPreviewService {
     const nodePreferences = replacedSelection && replacedSelection !== savedNodePreferences.modelSelection
       ? { ...savedNodePreferences, modelSelection: replacedSelection }
       : savedNodePreferences;
-    const executionIntent = await this.resolveModeExecutionIntent(nodePreferences, mode);
+    const executionIntent = await this.options.research.resolveExplanationExecutionIntent(nodePreferences, mode);
     const preview: ResearchTermPreviewRecord = {
       executionIntent,
       mode,
@@ -210,36 +204,6 @@ export class ResearchTermPreviewService {
     return accepted;
   }
 
-  private async resolveModeExecutionIntent(
-    nodePreferences: ComposerPreferences,
-    mode: ExplanationMode,
-    options?: { omitPersonalization?: boolean; omitVisualization?: boolean },
-  ): Promise<ResearchExecutionIntent> {
-    if (mode === "compact") {
-      return this.options.research.resolveDirectChatExecutionIntent(
-        { ...nodePreferences, thinking: undefined, thinkingEnabled: false },
-        { preferDisableThinking: true, ...options },
-      );
-    }
-    const inheritedThinking = nodePreferences.thinking && nodePreferences.thinking !== "off"
-      ? nodePreferences.thinking
-      : undefined;
-    try {
-      return await this.options.research.resolveDirectChatExecutionIntent(
-        { ...nodePreferences, thinking: inheritedThinking, thinkingEnabled: true },
-        { preferDisableThinking: false, ...options },
-      );
-    } catch (error) {
-      if (inheritedThinking && error instanceof ResearchValidationError && error.code === "thinking_unavailable") {
-        return this.options.research.resolveDirectChatExecutionIntent(
-          { ...nodePreferences, thinking: undefined, thinkingEnabled: true },
-          { preferDisableThinking: false, ...options },
-        );
-      }
-      throw error;
-    }
-  }
-
   /** 单向「深度展开」：仅允许未生长子节点的已完成紧凑解释展开为完整详讲，展开期间原紧凑版保持完好。 */
   async expandPreview(id: string): Promise<ResearchTermPreviewRecord> {
     const current = this.getPreview(id);
@@ -267,7 +231,7 @@ export class ResearchTermPreviewService {
     const nodePreferences = replacedSelection && replacedSelection !== savedNodePreferences.modelSelection
       ? { ...savedNodePreferences, modelSelection: replacedSelection }
       : savedNodePreferences;
-    const executionIntent = await this.resolveModeExecutionIntent(nodePreferences, "detailed");
+    const executionIntent = await this.options.research.resolveExplanationExecutionIntent(nodePreferences, "detailed");
     let queued: ResearchTermPreviewRecord;
     try {
       queued = await this.store.queueResearchTermPreviewExpansion(current.id, {
@@ -306,7 +270,25 @@ export class ResearchTermPreviewService {
   }
 
   getTaskSnapshot(id: string): Extract<ResearchTermPreviewEvent, { type: "snapshot" }> {
-    return this.store.getResearchTermPreviewSnapshot(this.getPreview(id).id);
+    const snapshot = this.store.getResearchTermPreviewSnapshot(this.getPreview(id).id);
+    const active = this.activeToolLabels.get(snapshot.preview.id);
+    if (!active) return snapshot;
+    if (active.target === "expanding" && snapshot.preview.expanding?.status === "running") {
+      return {
+        ...snapshot,
+        preview: {
+          ...snapshot.preview,
+          expanding: { ...snapshot.preview.expanding, activeToolLabel: active.label },
+        },
+      };
+    }
+    if (active.target === "primary" && snapshot.preview.status === "running") {
+      return {
+        ...snapshot,
+        preview: { ...snapshot.preview, activeToolLabel: active.label },
+      };
+    }
+    return snapshot;
   }
 
   getTaskEvents(id: string, afterId = 0): ResearchTermPreviewEvent[] {
@@ -325,7 +307,7 @@ export class ResearchTermPreviewService {
     if (current.error?.code === "quota_exhausted") {
       const recovered = await this.options.research.resolveQuotaRecoveryPreferences(current.nodeId);
       if (recovered) {
-        const resolved = await this.resolveModeExecutionIntent(recovered, current.mode ?? "compact", {
+        const resolved = await this.options.research.resolveExplanationExecutionIntent(recovered, current.mode ?? "compact", {
           omitPersonalization: true,
           omitVisualization: true,
         });
@@ -334,7 +316,7 @@ export class ResearchTermPreviewService {
     }
     if (!reroutedIntent && current.executionIntent) {
       reroutedIntent = await this.options.research.refreshStaleModelIntent(current.executionIntent, (prefs) =>
-        this.resolveModeExecutionIntent(prefs, current.mode ?? "compact", {
+        this.options.research.resolveExplanationExecutionIntent(prefs, current.mode ?? "compact", {
           omitPersonalization: true,
           omitVisualization: true,
         }),
@@ -353,12 +335,18 @@ export class ResearchTermPreviewService {
   }
 
   private readonly controllers = new Map<string, AbortController>();
+  private readonly activeToolLabels = new Map<string, { target: "primary" | "expanding"; label: string }>();
+  private readonly activeProcessSteps = new Map<string, MessageProcessStep[]>();
 
   async stopTask(id: string, abortReason: PhysicalAbortReasonCode = "user_cancel"): Promise<void> {
     const preview = this.getPreview(id);
     const activeExpansion = preview.expanding?.status === "queued" || preview.expanding?.status === "running";
     if (preview.status !== "queued" && preview.status !== "running" && !activeExpansion) return;
-    await this.store.stopResearchTermPreview(id);
+    this.activeToolLabels.delete(id);
+    const finalizedSteps = !activeExpansion
+      ? finalizePreviewProcessSteps(this.activeProcessSteps.get(id), "stopped", new Date().toISOString())
+      : undefined;
+    await this.store.stopResearchTermPreview(id, finalizedSteps);
     this.controllers.get(id)?.abort(createAbortReason(abortReason, "term preview stopped"));
     this.options.research.publishTaskEvents(id);
   }
@@ -368,10 +356,8 @@ export class ResearchTermPreviewService {
     if (this.closed) return 0;
     this.activeResumes += 1;
     try {
-      // 正式浮窗兼容上一版排队任务，处理时升级到当前提示词。
-      const interrupted = RECOVERABLE_PROMPT_VERSIONS.reduce((count, version) => count + this.store.failInterruptedResearchTermPreviews(version), 0);
-      const recoverable = this.store.listRecoverableResearchTermPreviews()
-        .filter((preview) => RECOVERABLE_PROMPT_VERSIONS.includes(preview.promptVersion));
+      const interrupted = this.store.failInterruptedResearchTermPreviews();
+      const recoverable = this.store.listRecoverableResearchTermPreviews();
       for (const preview of recoverable) await this.processTask(preview.id);
       return interrupted + recoverable.length;
     } finally {
@@ -416,6 +402,7 @@ export class ResearchTermPreviewService {
       try {
         const claimed = task;
         const runMode: ExplanationMode = isExpanding ? "detailed" : (claimed.mode ?? "compact");
+        const target: "primary" | "expanding" = isExpanding ? "expanding" : "primary";
         const runExecutionIntent = isExpanding
           ? claimed.expanding?.executionIntent ?? claimed.executionIntent
           : claimed.executionIntent;
@@ -424,13 +411,17 @@ export class ResearchTermPreviewService {
         if (!claimed.answerInput && !resolveTermPreviewSource(this.store, claimed, true)) throw new Error("Term preview source is no longer available");
         const input = claimed.answerInput ?? this.answerInput(claimed, node, message);
         const livePersonalization = this.options.personalization?.();
+        const hasExtractedCategory = Boolean(claimed.marker.mentionId || claimed.marker.entityId);
         const materials: NonNullable<DirectChatInputMessage["materials"]> = [
           { title: "选中位置及局部原文语境", source: "selected_answer", content: JSON.stringify({
-            selected: claimed.marker.text, block: claimed.marker.blockOrdinal, start: claimed.marker.startOffset, end: claimed.marker.endOffset,
+            selected: claimed.marker.text,
+            ...(hasExtractedCategory ? { category: claimed.marker.category } : {}),
+            block: claimed.marker.blockOrdinal, start: claimed.marker.startOffset, end: claimed.marker.endOffset,
             paragraph: input.paragraph, sourceQuestion: input.sourceQuestion,
             relatedQuestion: input.explorationQuestion,
           }) },
         ];
+        let latestProcessSteps: MessageProcessStep[] = [];
         controller = new AbortController();
         this.controllers.set(id, controller);
         const checkWrite = (ok: boolean) => {
@@ -449,6 +440,15 @@ export class ResearchTermPreviewService {
             purpose: "term_preview",
             mode: runMode,
             personalization: livePersonalization,
+            anchor: {
+              kind: "message",
+              nodeId: claimed.nodeId,
+              messageId: claimed.messageId,
+              selectedText: claimed.marker.text,
+            },
+            maxToolSteps: runMode === "compact" ? 3 : 5,
+            maxContextReadChars: runMode === "compact" ? 8_000 : undefined,
+            maxTotalContextReadChars: runMode === "compact" ? 12_000 : undefined,
             messages: [{ role: "user", content: input.question, materials }], searchClues: input.searchClues,
             selection: { text: claimed.marker.text, publicParagraph: input.searchClues.includes(input.paragraph) ? input.paragraph : undefined },
             ...(runMode === "detailed"
@@ -461,6 +461,7 @@ export class ResearchTermPreviewService {
                 }
               : {}),
             onDelta: async (text) => {
+              this.activeToolLabels.delete(id);
               await coalescer.push("body", text, async (combined) => {
                 checkWrite(await this.store.appendResearchTermPreviewDelta(claimed.id, combined, runExecutionId));
               });
@@ -469,14 +470,24 @@ export class ResearchTermPreviewService {
               await coalescer.flush();
               checkWrite(await this.store.resetResearchTermPreviewContent(claimed.id, runExecutionId));
             },
-            onSearch: async (status) => {
+            onStepsChange: (steps) => {
+              latestProcessSteps = [...steps];
+              this.activeProcessSteps.set(id, latestProcessSteps);
+            },
+            onToolActivity: async (label) => {
+              if (label) this.activeToolLabels.set(id, { target, label });
+              else this.activeToolLabels.delete(id);
               await coalescer.flush();
-              checkWrite(await this.store.updateTermPreviewSearchStatus(claimed.id, runExecutionId, status));
+              checkWrite(await this.store.appendResearchTermPreviewActivity(claimed.id, runExecutionId, label));
             },
             onComplete: async (metadata, webSearch) => {
+              this.activeToolLabels.delete(id);
               await coalescer.flush();
               checkWrite(await this.store.completeResearchTermPreview(claimed.id, runExecutionId, {
-                completionMetadata: metadata, webSearch, searchStatus: metadata.searchStatus ?? (webSearch?.citations.length ? "cited" : "not_searched"),
+                completionMetadata: metadata,
+                webSearch,
+                searchStatus: metadata.searchStatus ?? (webSearch?.citations.length ? "cited" : "not_searched"),
+                processSteps: latestProcessSteps.length ? latestProcessSteps : undefined,
               }));
             },
           },
@@ -486,6 +497,7 @@ export class ResearchTermPreviewService {
         const saved = latest?.conceptNodeId ? this.store.listResearchTasksByNode(latest.conceptNodeId).find(task => task.id === id) : undefined;
         if (saved?.status === "completed") await this.options.onAnswerCompleted?.(saved).catch(() => undefined);
       } catch (error) {
+        this.activeToolLabels.delete(id);
         if (!controller?.signal.aborted) {
           await coalescer.flush().catch(() => undefined);
         }
@@ -496,6 +508,13 @@ export class ResearchTermPreviewService {
           : publicFailure?.code === "quota_exhausted"
             ? "quota_exhausted"
             : "provider_error";
+        const terminalSteps = !isExpanding
+          ? finalizePreviewProcessSteps(
+              this.activeProcessSteps.get(id),
+              controller?.signal.aborted ? "stopped" : "failed",
+              new Date().toISOString(),
+            )
+          : undefined;
         await this.store.failResearchTermPreview(
           task,
           {
@@ -509,13 +528,18 @@ export class ResearchTermPreviewService {
                 : "AI 生成失败。术语和已生成内容已保留，可以稍后重试。")),
           },
           runExecutionId,
+          terminalSteps,
         );
         this.options.research.publishTaskEvents(id);
       }
     } finally {
       await coalescer.close();
       if (runExecutionId) this.store.releaseResearchTermPreviewExecution(runExecutionId);
-      if (controller && this.controllers.get(id) === controller) this.controllers.delete(id);
+      if (controller && this.controllers.get(id) === controller) {
+        this.controllers.delete(id);
+        this.activeToolLabels.delete(id);
+        this.activeProcessSteps.delete(id);
+      }
       this.active -= 1;
       const terminal = this.store.getResearchTermPreview(id);
       if (terminal && (terminal.status === "completed" || terminal.status === "failed")) {

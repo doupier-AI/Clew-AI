@@ -3096,3 +3096,531 @@ test("term preview freezes visualization on initial/expand and preserves frozen 
   await h.service.termPreviews.processTask(retried.id);
   assert.match(observedPrompts.at(-1)!.sys0, /```viz/);
 });
+
+test("term preview anchor tools: poteto cross-round recall, priorMentions, zero-tool simple concept, maxToolSteps none-cap, required web step-0 auto, and brain cloud block", async (t) => {
+  const seenHops: Array<{
+    stepIndex: number;
+    toolChoice: unknown;
+    system0: string;
+    system1: string;
+    userContent: string;
+    toolMessages: string[];
+    assistantReasoning?: string;
+  }> = [];
+  let scenario: "poteto" | "ast" | "max_steps" | "required_web" | "brain_cloud" = "poteto";
+  let snapshotDuringTool: ReturnType<CaptureService["termPreviews"]["getTaskSnapshot"]> | undefined;
+  let previewIdUnderTest = "";
+  let recordUpdatedAtBeforeTool = "";
+  let recordUpdatedAtDuringTool = "";
+
+  const h = await createHarness({
+    autoRunResearchTasks: false,
+    provider: {
+      provider: "deepseek",
+      model: "deepseek-flash",
+      async resolveTaskRoute(_deep, thinking) {
+        return {
+          provider: "deepseek",
+          model: "deepseek-flash",
+          thinkingEnabled: thinking,
+          thinkingCapability: {
+            status: "supported",
+            protocol: "thinking_type",
+            values: ["off", "low", "high"],
+            defaultValue: "low",
+            canDisable: true,
+            output: "reasoning_content",
+            source: "test",
+          },
+          webSearchRoute: "external_context",
+          searchProvider: "tavily",
+        };
+      },
+      async prepareWebSearchContext(messages) {
+        return {
+          provider: "tavily",
+          call: { id: "web-1", status: "completed", query: messages[0]?.content ?? "poteto" },
+          sources: [{ id: "src-1", title: "Lauren Tan React Core", url: "https://example.com/poteto" }],
+          context: "Lauren Tan (@poteto) worked on React Core and React Compiler.",
+        };
+      },
+      async *generate() { throw new Error("unused"); },
+      async *streamDirectChatStep(input) {
+        const sys = input.messages.filter((m) => m.role === "system");
+        const firstUser = input.messages.find((m) => m.role === "user");
+        const toolMsgs = input.messages.filter((m) => m.role === "tool").map((m) => m.content);
+        const lastAssistant = [...input.messages].reverse().find((m) => m.role === "assistant");
+        seenHops.push({
+          stepIndex: input.stepIndex,
+          toolChoice: input.toolChoice,
+          system0: sys[0]?.content ?? "",
+          system1: sys[1]?.content ?? "",
+          userContent: firstUser?.content ?? "",
+          toolMessages: toolMsgs,
+          assistantReasoning: lastAssistant?.reasoningContent,
+        });
+
+        if (scenario === "poteto") {
+          if (input.stepIndex === 0) {
+            recordUpdatedAtBeforeTool = h.store.getResearchTermPreview(previewIdUnderTest)?.updatedAt ?? "";
+            await input.onToolCall?.({ toolCallId: "tc-parent-1", toolName: "read_parent_rounds", args: { rounds: [1], reason: "核实 poteto 身份" } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          recordUpdatedAtDuringTool = h.store.getResearchTermPreview(previewIdUnderTest)?.updatedAt ?? "";
+          assert.ok(toolMsgs.some((text) => text.includes("Lauren Tan (@poteto)")));
+          yield "poteto 指前文第 1 轮介绍的前 React Core 成员 Lauren Tan（@poteto）。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (scenario === "ast") {
+          yield "AST 是抽象语法树，用于静态分析代码结构。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (scenario === "max_steps") {
+          if (input.stepIndex < 2) {
+            await input.onToolCall?.({ toolCallId: `tc-loop-${input.stepIndex}`, toolName: "read_parent_rounds", args: { rounds: [1] } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          assert.equal(input.toolChoice, "none", "compact mode step 2 (3rd hop) MUST enforce toolChoice: none");
+          yield "末跳强制收口回答。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (scenario === "required_web") {
+          if (input.stepIndex === 0) {
+            assert.equal(input.toolChoice, "auto", "webRequired with preview directory MUST NOT force web_search on step 0");
+            await input.onToolCall?.({ toolCallId: "tc-req-1", toolName: "read_parent_rounds", args: { rounds: [1] } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          if (input.stepIndex === 1) {
+            await input.onToolCall?.({ toolCallId: "tc-req-2", toolName: "web_search", args: { query: "Lauren Tan poteto React" } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          yield "结合前文与检索结果，poteto 是 Lauren Tan。【1】";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+          return;
+        }
+
+        if (scenario === "brain_cloud") {
+          if (input.stepIndex === 0) {
+            await input.onToolCall?.({ toolCallId: "tc-bc-1", toolName: "search_my_knowledge", args: { query: "poteto" } });
+            input.onDone({ model: "deepseek-flash", finishReason: "tool_calls" });
+            return;
+          }
+          assert.ok(toolMsgs.some((text) => text.includes("脑云中暂无可检索的已掌握知识单元")));
+          yield "脑云不可用，基于原文回答。";
+          input.onDone({ model: "deepseek-flash", finishReason: "stop" });
+        }
+      },
+    },
+    termMarkerExtractionProvider: {
+      provider: "extract",
+      model: "extract",
+      async extractTermMarkers(input) {
+        const text = input.blocks.map((b) => b.text).join("\n");
+        const entities: unknown[] = [];
+        if (text.includes("poteto")) {
+          entities.push({
+            entityId: "ent-poteto",
+            markerKind: "concept",
+            name: "poteto",
+            aliases: [],
+            category: "entity",
+            description: "前端工程师",
+            mentions: [{ blockOrdinal: 0, text: "poteto" }],
+          });
+        }
+        if (text.includes("AST")) {
+          entities.push({
+            entityId: "ent-ast",
+            markerKind: "concept",
+            name: "AST",
+            aliases: [],
+            category: "abbreviation",
+            description: "抽象语法树",
+            mentions: [{ blockOrdinal: 0, text: "AST" }],
+          });
+        }
+        return JSON.stringify({ currentTopicNames: [], entities });
+      },
+    },
+  });
+  t.after(() => h.close());
+
+  // Seed two-round root conversation: Round 1 introduces Lauren Tan (@poteto); Round 2 references poteto + AST.
+  const session = await h.service.research.createSession("AI 工程护栏讨论", randomUUID());
+  const now1 = "2026-10-05T00:01:00.000Z";
+  const now2 = "2026-10-05T00:02:00.000Z";
+  await h.store.createResearchTurn(
+    session,
+    { id: "r1-u", sessionId: session.id, nodeId: session.id, role: "user", content: "介绍一下前端圈聊工程护栏的 poteto", status: "completed", createdAt: now1, updatedAt: now1 },
+    { id: "r1-a", sessionId: session.id, nodeId: session.id, role: "assistant", content: "Lauren Tan (@poteto) 是前 React Core / React Compiler 核心成员，提出用 lint 护栏约束 AI coding。", status: "completed", createdAt: now1, updatedAt: now1 },
+    { id: "r1-t", sessionId: session.id, nodeId: session.id, inputMessageId: "r1-u", outputMessageId: "r1-a", idempotencyKey: randomUUID(), status: "completed", retryable: false, promptVersion: "test", createdAt: now1, updatedAt: now1 },
+  );
+  const round2Text = "你上一轮听到 poteto 讲的规则很关键，比如用 AST 做静态约束检查。";
+  await h.store.createResearchTurn(
+    session,
+    { id: "r2-u", sessionId: session.id, nodeId: session.id, role: "user", content: "怎么把这些约束落地？", status: "completed", createdAt: now2, updatedAt: now2 },
+    { id: "r2-a", sessionId: session.id, nodeId: session.id, role: "assistant", content: round2Text, status: "completed", createdAt: now2, updatedAt: now2 },
+    { id: "r2-t", sessionId: session.id, nodeId: session.id, inputMessageId: "r2-u", outputMessageId: "r2-a", idempotencyKey: randomUUID(), status: "completed", retryable: false, promptVersion: "test", createdAt: now2, updatedAt: now2 },
+  );
+  const task2 = h.store.getResearchTask("r2-t")!;
+  await h.service.getResearchNodeView(session.id);
+  await h.service.termMarkers.enqueueForResearchTask(task2, true);
+  const extracted = await h.service.termMarkers.reviewForResearchTask(task2);
+  assert.equal(extracted?.status, "completed");
+  const potetoMarker = extracted!.markers.find((m) => m.text === "poteto")!;
+  const astMarker = extracted!.markers.find((m) => m.text === "AST")!;
+  assert.equal(potetoMarker.category, "entity");
+  assert.equal(astMarker.category, "abbreviation");
+
+  // Capture live activity event and in-memory snapshot overlay during poteto tool call
+  const observedActivities: Array<{ target: string; label?: string }> = [];
+  const origAppendActivity = h.store.appendResearchTermPreviewActivity.bind(h.store);
+  h.store.appendResearchTermPreviewActivity = async (id, execId, label) => {
+    const ok = await origAppendActivity(id, execId, label);
+    if (ok) {
+      observedActivities.push({ target: "recorded", label });
+      if (label) {
+        snapshotDuringTool = h.service.termPreviews.getTaskSnapshot(id);
+      }
+    }
+    return ok;
+  };
+
+  // 1) CUJ 1: poteto weak marker recalls round 1 via read_parent_rounds, emits transient activity, persists terminal processSteps
+  scenario = "poteto";
+  const potetoStarted = await h.service.termPreviews.start(session.id, { messageId: "r2-a", marker: potetoMarker }, randomUUID());
+  previewIdUnderTest = potetoStarted.preview.id;
+  assert.equal(potetoStarted.preview.executionIntent?.thinking.applied, false);
+  assert.equal(potetoStarted.preview.executionIntent?.thinking.control?.value, "off");
+  await h.service.termPreviews.processTask(potetoStarted.preview.id);
+
+  const potetoDone = h.store.getResearchTermPreview(potetoStarted.preview.id)!;
+  assert.equal(potetoDone.status, "completed");
+  assert.match(potetoDone.content, /Lauren Tan/);
+  assert.equal(seenHops.length, 2);
+  assert.match(seenHops[0]!.system1, /【可按需回查的同节点前序与祖先轮次目录/);
+  assert.equal(seenHops[0]!.system1.match(/<clew_node_context>/g)?.length, 1);
+  assert.match(seenHops[0]!.userContent, /"category":"entity"/);
+  assert.equal(seenHops[0]!.userContent.includes('"markerKind"'), false);
+  assert.match(seenHops[0]!.userContent, /选中词在前文或文档目录中的出现坐标/);
+  assert.match(seenHops[0]!.userContent, /"rounds":\[1\]/);
+  assert.deepEqual(observedActivities.map((a) => a.label), ["回查父链", undefined]);
+  assert.equal(snapshotDuringTool?.preview.activeToolLabel, "回查父链");
+  assert.equal(recordUpdatedAtBeforeTool, recordUpdatedAtDuringTool, "activity must not rewrite research_term_previews.record_json");
+  assert.ok(potetoDone.processSteps?.some((s) => s.kind === "tool_call" && s.toolName === "read_parent_rounds" && s.status === "completed"));
+  assert.ok(potetoDone.processSteps?.some((s) => s.kind === "tool_result" && s.toolName === "read_parent_rounds" && s.status === "completed"));
+  // Terminal prune removes transient activity events
+  const remainingEvents = h.service.termPreviews.getTaskEvents(potetoStarted.preview.id, 0);
+  assert.equal(remainingEvents.some((ev) => ev.type === "activity"), false);
+  // Snapshot after completion has no lingering activeToolLabel
+  assert.equal(h.service.termPreviews.getTaskSnapshot(potetoStarted.preview.id).preview.activeToolLabel, undefined);
+  // Must NOT write settings.node_preamble:<nodeId>
+  assert.equal(h.service.nodeContext?.getNodePreamble(session.id), undefined);
+
+  // 2) CUJ 3: Simple local concept AST completes in 1 hop with 0 tools & empty processSteps
+  seenHops.length = 0;
+  scenario = "ast";
+  const astStarted = await h.service.termPreviews.start(session.id, { messageId: "r2-a", marker: astMarker }, randomUUID());
+  await h.service.termPreviews.processTask(astStarted.preview.id);
+  const astDone = h.store.getResearchTermPreview(astStarted.preview.id)!;
+  assert.equal(seenHops.length, 1);
+  assert.equal(astDone.processSteps, undefined);
+  assert.equal(astDone.executionIntent?.thinking.applied, false);
+  assert.match(seenHops[0]!.userContent, /"category":"abbreviation"/);
+  assert.equal(seenHops[0]!.userContent.includes("preview_prior_mentions"), false);
+
+  // 3) Pure manual selection omits category; manual selection matching extracted marker recovers category
+  seenHops.length = 0;
+  scenario = "ast";
+  const manualPhrase = "静态约束检查";
+  const manualStart = round2Text.indexOf(manualPhrase);
+  const manualSel = await h.service.researchSelections.createSelection(session.id, {
+    nodeId: session.id,
+    anchor: {
+      kind: "message",
+      messageId: "r2-a",
+      blockOrdinal: 0,
+      startOffset: manualStart,
+      endOffset: manualStart + manualPhrase.length,
+      exact: manualPhrase,
+      location: {
+        contentId: "r2-a",
+        bodyVersionId: researchBodyVersionId("r2-a", round2Text),
+        sourceRange: { startOffset: manualStart, endOffset: manualStart + manualPhrase.length },
+        exact: manualPhrase,
+      },
+    },
+  }, randomUUID());
+  const manualStarted = await h.service.termPreviews.startSelection(session.id, manualSel.selection.id, randomUUID());
+  await h.service.termPreviews.processTask(manualStarted.preview.id);
+  assert.equal(seenHops[0]!.userContent.includes('"category"'), false, "pure manual selection must omit category");
+
+  // Manual selection landing on extracted weak marker recovers real category
+  seenHops.length = 0;
+  scenario = "max_steps";
+  const potetoIdx = round2Text.indexOf("poteto");
+  const potetoManualSel = await h.service.researchSelections.createSelection(session.id, {
+    nodeId: session.id,
+    anchor: {
+      kind: "message",
+      messageId: "r2-a",
+      blockOrdinal: 0,
+      startOffset: potetoIdx,
+      endOffset: potetoIdx + "poteto".length,
+      exact: "poteto",
+      location: {
+        contentId: "r2-a",
+        bodyVersionId: researchBodyVersionId("r2-a", round2Text),
+        sourceRange: { startOffset: potetoIdx, endOffset: potetoIdx + "poteto".length },
+        exact: "poteto",
+      },
+    },
+  }, randomUUID());
+  // Use a separate selection to test maxToolSteps=3 cap (since poteto position already has a completed preview)
+  const capPhrase = "规则很关键";
+  const capIdx = round2Text.indexOf(capPhrase);
+  const capSel = await h.service.researchSelections.createSelection(session.id, {
+    nodeId: session.id,
+    anchor: {
+      kind: "message",
+      messageId: "r2-a",
+      blockOrdinal: 0,
+      startOffset: capIdx,
+      endOffset: capIdx + capPhrase.length,
+      exact: capPhrase,
+      location: {
+        contentId: "r2-a",
+        bodyVersionId: researchBodyVersionId("r2-a", round2Text),
+        sourceRange: { startOffset: capIdx, endOffset: capIdx + capPhrase.length },
+        exact: capPhrase,
+      },
+    },
+  }, randomUUID());
+  const capStarted = await h.service.termPreviews.startSelection(session.id, capSel.selection.id, randomUUID());
+  await h.service.termPreviews.processTask(capStarted.preview.id);
+  assert.equal(seenHops.length, 3);
+  assert.equal(seenHops[2]!.toolChoice, "none");
+
+  // Reuse potetoManualSel check: startSelection resolves to the extracted marker's real category (reusing poteto preview which has category: "entity")
+  const reusedPoteto = await h.service.termPreviews.startSelection(session.id, potetoManualSel.selection.id, randomUUID());
+  assert.equal(reusedPoteto.preview.marker.category, "entity");
+
+  // 4) webSearchMode: "required" with directory does not force web_search on step 0
+  await h.store.updateResearchNodeComposerPreferences(session.id, { thinkingEnabled: false, webSearchMode: "required" });
+  seenHops.length = 0;
+  scenario = "required_web";
+  const reqPhrase = "你上一轮听到";
+  const reqIdx = round2Text.indexOf(reqPhrase);
+  const reqSel = await h.service.researchSelections.createSelection(session.id, {
+    nodeId: session.id,
+    anchor: {
+      kind: "message",
+      messageId: "r2-a",
+      blockOrdinal: 0,
+      startOffset: reqIdx,
+      endOffset: reqIdx + reqPhrase.length,
+      exact: reqPhrase,
+      location: {
+        contentId: "r2-a",
+        bodyVersionId: researchBodyVersionId("r2-a", round2Text),
+        sourceRange: { startOffset: reqIdx, endOffset: reqIdx + reqPhrase.length },
+        exact: reqPhrase,
+      },
+    },
+  }, randomUUID());
+  const reqStarted = await h.service.termPreviews.startSelection(session.id, reqSel.selection.id, randomUUID());
+  await h.service.termPreviews.processTask(reqStarted.preview.id);
+  assert.equal(seenHops.length, 3);
+  assert.equal(seenHops[0]!.toolChoice, "auto");
+  assert.equal(h.store.getResearchTermPreview(reqStarted.preview.id)?.searchStatus, "cited");
+
+  // 5) Mis-calling search_my_knowledge returns standard empty receipt
+  await h.store.updateResearchNodeComposerPreferences(session.id, { thinkingEnabled: false, webSearchMode: "off" });
+  seenHops.length = 0;
+  scenario = "brain_cloud";
+  const bcPhrase = "静态约束";
+  const bcIdx = round2Text.indexOf(bcPhrase);
+  const bcSel = await h.service.researchSelections.createSelection(session.id, {
+    nodeId: session.id,
+    anchor: {
+      kind: "message",
+      messageId: "r2-a",
+      blockOrdinal: 0,
+      startOffset: bcIdx,
+      endOffset: bcIdx + bcPhrase.length,
+      exact: bcPhrase,
+      location: {
+        contentId: "r2-a",
+        bodyVersionId: researchBodyVersionId("r2-a", round2Text),
+        sourceRange: { startOffset: bcIdx, endOffset: bcIdx + bcPhrase.length },
+        exact: bcPhrase,
+      },
+    },
+  }, randomUUID());
+  const bcStarted = await h.service.termPreviews.startSelection(session.id, bcSel.selection.id, randomUUID());
+  await h.service.termPreviews.processTask(bcStarted.preview.id);
+  assert.equal(h.store.getResearchTermPreview(bcStarted.preview.id)?.status, "completed");
+});
+
+test("term preview terminal processSteps lifecycle: detailed multi-hop reasoning pass-through, expansion rollback/atomic replace, failure/stop finalization, and retry reset", async (t) => {
+  let modeBehavior: "compact_with_tool" | "expand_fail" | "expand_ok_zero_tool" | "fail_after_tool" | "stop_mid_tool" = "compact_with_tool";
+  const seenAssistantReasonings: Array<string | undefined> = [];
+  let releaseToolHang: (() => void) | undefined;
+
+  const h = await createHarness({
+    autoRunResearchTasks: false,
+    provider: {
+      provider: "deepseek",
+      model: "deepseek-reasoner",
+      async resolveTaskRoute(_deep, thinking) {
+        return {
+          provider: "deepseek",
+          model: "deepseek-reasoner",
+          thinkingEnabled: thinking,
+          thinkingCapability: {
+            status: "supported",
+            protocol: "thinking_type",
+            values: ["off", "high"],
+            defaultValue: "high",
+            canDisable: true,
+            output: "reasoning_content",
+            source: "test",
+          },
+        };
+      },
+      async *generate() { throw new Error("unused"); },
+      async *streamDirectChatStep(input) {
+        const lastAssistant = [...input.messages].reverse().find((m) => m.role === "assistant");
+        if (input.stepIndex > 0) seenAssistantReasonings.push(lastAssistant?.reasoningContent);
+
+        if (modeBehavior === "compact_with_tool") {
+          if (input.stepIndex === 0) {
+            // Even when compact omits preview.onThinking, protocol-level hopReasoningText MUST still be captured!
+            await input.onThinking?.("隐式紧凑思考内容", "reasoning_content");
+            await input.onToolCall?.({ toolCallId: "tc-c1", toolName: "read_parent_rounds", args: { rounds: [1] } });
+            input.onDone({ model: "deepseek-reasoner", finishReason: "tool_calls" });
+            return;
+          }
+          yield "紧凑原版解释。";
+          input.onDone({ model: "deepseek-reasoner", finishReason: "stop" });
+          return;
+        }
+
+        if (modeBehavior === "expand_fail") {
+          if (input.stepIndex === 0) {
+            await input.onThinking?.("展开第一步思考", "reasoning_content");
+            await input.onToolCall?.({ toolCallId: "tc-e1", toolName: "read_parent_rounds", args: { rounds: [1] } });
+            input.onDone({ model: "deepseek-reasoner", finishReason: "tool_calls" });
+            return;
+          }
+          throw new Error("simulated expansion failure");
+        }
+
+        if (modeBehavior === "expand_ok_zero_tool") {
+          await input.onThinking?.("详讲最终思考", "reasoning_content");
+          yield "完整详讲零工具替换版。";
+          input.onDone({ model: "deepseek-reasoner", finishReason: "stop" });
+          return;
+        }
+
+        if (modeBehavior === "fail_after_tool") {
+          if (input.stepIndex === 0) {
+            await input.onToolCall?.({ toolCallId: "tc-f1", toolName: "read_parent_rounds", args: { rounds: [1] } });
+            input.onDone({ model: "deepseek-reasoner", finishReason: "tool_calls" });
+            return;
+          }
+          throw new Error("simulated failure after tool");
+        }
+
+        if (modeBehavior === "stop_mid_tool") {
+          if (input.stepIndex === 0) {
+            await input.onToolCall?.({ toolCallId: "tc-s1", toolName: "web_search", args: { query: "slow" } });
+            input.onDone({ model: "deepseek-reasoner", finishReason: "tool_calls" });
+            return;
+          }
+          yield "should not reach";
+          input.onDone({ model: "deepseek-reasoner", finishReason: "stop" });
+        }
+      },
+      async prepareWebSearchContext(_messages, signal) {
+        await new Promise<void>((resolve, reject) => {
+          releaseToolHang = resolve;
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+        return { provider: "tavily", call: { id: "w-stop", status: "completed" }, sources: [], context: "" };
+      },
+    },
+  });
+  t.after(() => {
+    releaseToolHang?.();
+    return h.close();
+  });
+
+  const source = await createCompletedAssistant(h, "REST API 与 HTTP 协议语义在服务端通信中非常常见。");
+  const restMarker = source.markers.find((m) => m.text === "REST")!;
+  const apiMarker = source.markers.find((m) => m.text === "API")!;
+  const httpMarker = source.markers.find((m) => m.text === "HTTP")!;
+
+  // 1) Compact completes with tool + verifies unconditional hopReasoningText capture even without preview.onThinking
+  modeBehavior = "compact_with_tool";
+  const p1 = await h.service.termPreviews.start(source.node.id, { messageId: source.assistant.id, marker: restMarker }, randomUUID());
+  await h.service.termPreviews.processTask(p1.preview.id);
+  const done1 = h.store.getResearchTermPreview(p1.preview.id)!;
+  assert.equal(seenAssistantReasonings[0], "隐式紧凑思考内容", "hopReasoningText MUST pass through even when onThinking is omitted");
+  assert.equal(done1.processSteps?.length, 2);
+  const originalSteps = structuredClone(done1.processSteps);
+
+  // 2) Expansion failure preserves original compact content & processSteps, while multi-hop detailed preserves reasoningContent
+  modeBehavior = "expand_fail";
+  await h.service.termPreviews.expandPreview(p1.preview.id);
+  await h.service.termPreviews.processTask(p1.preview.id);
+  const rolledBack = h.store.getResearchTermPreview(p1.preview.id)!;
+  assert.equal(rolledBack.mode, "compact");
+  assert.equal(rolledBack.content, "紧凑原版解释。");
+  assert.deepEqual(rolledBack.processSteps, originalSteps, "failed expansion MUST keep original compact processSteps intact");
+  assert.equal(seenAssistantReasonings[1], "展开第一步思考", "detailed multi-hop MUST preserve reasoningContent");
+
+  // 3) Expansion success atomically replaces processSteps (even when expanded run uses 0 tools -> undefined)
+  modeBehavior = "expand_ok_zero_tool";
+  await h.service.termPreviews.expandPreview(p1.preview.id);
+  await h.service.termPreviews.processTask(p1.preview.id);
+  const expanded = h.store.getResearchTermPreview(p1.preview.id)!;
+  assert.equal(expanded.mode, "detailed");
+  assert.equal(expanded.content, "完整详讲零工具替换版。");
+  assert.equal(expanded.processSteps, undefined, "successful zero-tool expansion atomically clears previous compact processSteps");
+
+  // 4) Primary failure persists completed/finalized processSteps, and retry clears them
+  modeBehavior = "fail_after_tool";
+  const p2 = await h.service.termPreviews.start(source.node.id, { messageId: source.assistant.id, marker: apiMarker }, randomUUID());
+  await h.service.termPreviews.processTask(p2.preview.id);
+  const failed2 = h.store.getResearchTermPreview(p2.preview.id)!;
+  assert.equal(failed2.status, "failed");
+  assert.equal(failed2.processSteps?.length, 2);
+  const retried2 = await h.service.termPreviews.retryTask(p2.preview.id);
+  assert.equal(retried2.processSteps, undefined, "retryTask MUST clear stale processSteps");
+
+  // 5) Stopping mid-tool finalizes hanging running tool_call step to "stopped" with completedAt
+  await h.store.updateResearchNodeComposerPreferences(source.node.id, { thinkingEnabled: false, webSearchMode: "on_demand" });
+  modeBehavior = "stop_mid_tool";
+  const p3 = await h.service.termPreviews.start(source.node.id, { messageId: source.assistant.id, marker: httpMarker }, randomUUID());
+  const runPromise = h.service.termPreviews.processTask(p3.preview.id);
+  for (let i = 0; i < 100 && !releaseToolHang; i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await h.service.termPreviews.stopTask(p3.preview.id);
+  await runPromise;
+  const stopped3 = h.store.getResearchTermPreview(p3.preview.id)!;
+  assert.equal(stopped3.status, "failed");
+  assert.equal(stopped3.error?.code, "cancelled");
+  assert.ok(stopped3.processSteps?.some((s) => s.kind === "tool_call" && s.toolName === "web_search" && s.status === "stopped" && Boolean(s.completedAt)));
+});

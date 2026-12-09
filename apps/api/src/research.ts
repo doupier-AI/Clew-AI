@@ -15,6 +15,7 @@ import {
   validateResearchMessageInput,
   type ComposerPreferences,
   type DirectChatActivityRecord,
+  type ExplanationMode,
   type ModelSelection,
   type NativeWebSearchCall,
   type ResearchCitationRecord,
@@ -489,6 +490,41 @@ export class ResearchSessionService {
     };
   }
 
+  /**
+   * 合并研究消息弹窗（term_preview）与文档阅读弹窗（document_explanation）的解释模式意图解析：
+   * - compact 维持尽力关闭思考（preferDisableThinking: true）；
+   * - detailed（含单向深度展开）维持启用思考，遇到旧模型残留思考档位 thinking_unavailable 时降级重解析为默认启用档。
+   */
+  async resolveExplanationExecutionIntent(
+    preferences: ComposerPreferences,
+    mode: ExplanationMode,
+    options?: { omitPersonalization?: boolean; omitVisualization?: boolean },
+  ): Promise<ResearchExecutionIntent> {
+    if (mode === "compact") {
+      return this.resolveDirectChatExecutionIntent(
+        { ...preferences, thinking: undefined, thinkingEnabled: false },
+        { preferDisableThinking: true, ...options },
+      );
+    }
+    const inheritedThinking = preferences.thinking && preferences.thinking !== "off"
+      ? preferences.thinking
+      : undefined;
+    try {
+      return await this.resolveDirectChatExecutionIntent(
+        { ...preferences, thinking: inheritedThinking, thinkingEnabled: true },
+        { preferDisableThinking: false, ...options },
+      );
+    } catch (error) {
+      if (inheritedThinking && error instanceof ResearchValidationError && error.code === "thinking_unavailable") {
+        return this.resolveDirectChatExecutionIntent(
+          { ...preferences, thinking: undefined, thinkingEnabled: true },
+          { preferDisableThinking: false, ...options },
+        );
+      }
+      throw error;
+    }
+  }
+
   /** 发布"有事件"裸信号（不带载荷）；SSE 端收到后按游标重读，保证不丢、不重。 */
   publishTaskEvents(taskId: string): void {
     this.taskEvents.emit(taskId);
@@ -516,18 +552,19 @@ export class ResearchSessionService {
   get modelId(): string | undefined { return this.provider?.model; }
 
   async answerSelection(
-    preview: Pick<ResearchTaskRecord, "id" | "sessionId" | "nodeId" | "idempotencyKey" | "provider" | "model" | "promptVersion" | "executionIntent" | "createdAt" | "updatedAt">,
+    preview: Pick<ResearchTaskRecord, "id" | "sessionId" | "nodeId" | "idempotencyKey" | "provider" | "model" | "promptVersion" | "executionIntent" | "generationAttempt" | "createdAt" | "updatedAt">,
     sourceId: string, input: import("./direct-chat.js").PreviewAnswerInput, signal: AbortSignal,
   ): Promise<void> {
     const provider = (this.provider?.streamDirectChatStep || this.provider?.streamDirectChat) ? this.provider as DirectChatProvider : undefined;
     // Execution identity only. The preview never submits a user message or a chat task.
     const task: ResearchTaskRecord = {
       id: preview.id, nodeId: preview.nodeId, sessionId: preview.sessionId, status: "streaming", retryable: false,
+      generationAttempt: preview.generationAttempt ?? 1,
       inputMessageId: sourceId, outputMessageId: preview.id, idempotencyKey: preview.idempotencyKey,
       provider: preview.provider, model: preview.model, webSearchMode: preview.executionIntent?.webSearch.mode,
       executionIntent: preview.executionIntent, promptVersion: preview.promptVersion, createdAt: preview.createdAt, updatedAt: preview.updatedAt,
     };
-    await new DirectChatRunner(this.store, provider).answer(task, signal, input);
+    await new DirectChatRunner(this.store, provider, undefined, undefined, this.options.nodeContext).answer(task, signal, input);
   }
 
   /** 保守核验：模型不可用、未实现、异常或非法响应一律视为不同实体。 */

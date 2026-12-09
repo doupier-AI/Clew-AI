@@ -30,7 +30,7 @@ interface ExplanationView
   extends Partial<
     Pick<
       ResearchTermPreviewRecord,
-      "id" | "updatedAt" | "webSearch" | "searchStatus" | "mode" | "reasoning" | "expanding" | "expansionError" | "error"
+      "id" | "updatedAt" | "webSearch" | "searchStatus" | "activeToolLabel" | "mode" | "reasoning" | "expanding" | "expansionError" | "error"
     >
   > {
   status: "queued" | "running" | "completed" | "failed";
@@ -198,6 +198,17 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
   const displayedReasoning = isExpanding ? (preview?.expanding?.reasoning ?? "") : (preview?.reasoning ?? "");
   const effectiveMode = isExpanding ? "detailed" : (preview?.mode ?? "compact");
   const activeSearchStatus = isExpanding ? preview?.expanding?.searchStatus : preview?.searchStatus;
+  const activeToolLabel = (isExpanding ? preview?.expanding?.activeToolLabel : preview?.activeToolLabel)?.trim() || undefined;
+  const bodyNotStreamingYet = isExpanding ? !showingExpandedStream : !displayedContent;
+  const streamingHint = activeToolLabel && bodyNotStreamingYet
+    ? `正在${activeToolLabel}${isExpanding ? "并深度展开" : ""}，关闭弹窗会继续生成…`
+    : isExpanding
+      ? (activeSearchStatus === "searching" && !showingExpandedStream
+          ? "正在搜索网页并深度展开，关闭弹窗会继续生成…"
+          : "正在深度展开完整解释，关闭弹窗会继续生成…")
+      : (activeSearchStatus === "searching" && !displayedContent
+          ? "正在搜索网页，关闭弹窗会继续生成…"
+          : "正在生成解释，关闭弹窗会继续生成…");
   const evidence = !showingExpandedStream && preview?.id && preview.updatedAt && preview.webSearch
     ? webSearchCitationProjection({ id: preview.id, content: preview.content, updatedAt: preview.updatedAt, webSearch: preview.webSearch })
     : undefined;
@@ -294,6 +305,7 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
     active,
     displayedContent,
     displayedReasoning,
+    streamingHint,
     preview?.status,
     preview?.expanding?.status,
     preview?.expansionError,
@@ -462,14 +474,6 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
     start(found);
   };
 
-  const streamingHint = isExpanding
-    ? (activeSearchStatus === "searching" && !showingExpandedStream
-        ? "正在搜索网页并深度展开，关闭弹窗会继续生成…"
-        : "正在深度展开完整解释，关闭弹窗会继续生成…")
-    : (activeSearchStatus === "searching" && !displayedContent
-        ? "正在搜索网页，关闭弹窗会继续生成…"
-        : "正在生成解释，关闭弹窗会继续生成…");
-
   return <>
     <div
       ref={rootRef}
@@ -523,7 +527,7 @@ export function TermExplanationSurface<T extends ExplanationView = ResearchTermP
                 onClick={() => setThinkingOpen((open) => !open)}
               >
                 <Icon name="chevron-down" size={12} className="explain-thinking__chevron" />
-                <span>{isActivelyStreaming && (!displayedContent || (isExpanding && !showingExpandedStream)) ? "正在思考…" : "思考过程"}</span>
+                <span>{isActivelyStreaming && !activeToolLabel && (!displayedContent || (isExpanding && !showingExpandedStream)) ? "正在思考…" : "思考过程"}</span>
               </button>
               {thinkingOpen ? (
                 <div id={`${popoverId}-thinking`} className="explain-thinking__body">
